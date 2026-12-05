@@ -1,48 +1,9 @@
 // The Pulse device: an ESP32 over USB, or a Raspberry Pi over the local network.
 // One JSON object per line (or per WebSocket message) in both directions.
 // The protocol is written down in device/PROTOCOL.md; change both together.
-import type { Side } from '../signal/reactions'
+import type { DeviceHello, PulseDevice } from './device-types'
 
-export interface DeviceHello {
-  id: string
-  fw: string
-  pulse: boolean
-  gyro: boolean
-  touch: boolean
-  /** True when the device has its own camera and judges blinks and eye movements itself. */
-  camera?: boolean
-  /** True when the device says it is a stand-in with a scripted body (device/pi/fake_device.py). */
-  sim?: boolean
-}
-
-export interface DeviceVerdict {
-  nonce: string
-  pass: boolean
-  score: number
-  bpm: number
-  reactions: number
-  sig: string
-}
-
-export interface DeviceHandlers {
-  onSample?(deviceMs: number, pulse: number, motion: number): void
-  onStimulus?(index: number, side: Side, deviceMs: number): void
-  onReaction?(index: number, ms: number): void
-  onVerdict?(v: DeviceVerdict): void
-  onLost?(): void
-}
-
-export interface PulseDevice {
-  hello: DeviceHello
-  /** True for the in-browser stand-in used while developing without the board. */
-  simulated: boolean
-  /** Replaced by each check with its own handlers. */
-  handlers: DeviceHandlers
-  /** The device's own picture, for showing on screen only. Set by the screen, kept across checks. */
-  onPreview?: (jpegDataUrl: string) => void
-  start(nonce: string, stimuli: number): void
-  close(): Promise<void>
-}
+export type { DeviceHandlers, DeviceHello, DeviceVerdict, PulseDevice } from './device-types'
 
 export const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator
 
@@ -61,7 +22,8 @@ function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) =>
   else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
   else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
   else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
-  else if (m.type === 'verdict') device.handlers.onVerdict?.(m)
+  else if (m.type === 'axes') device.handlers.onAxes?.(m.axes)
+  else if (m.type === 'verdict') device.handlers.onVerdict?.({ ...m, deviceId: m.deviceId ?? device.hello.id })
   else if (m.type === 'frame') device.onPreview?.(`data:image/jpeg;base64,${m.jpg}`)
 }
 
@@ -70,7 +32,7 @@ function blank(send: (obj: object) => void, close: () => Promise<void>): PulseDe
     hello: { id: '', fw: '', pulse: false, gyro: false, touch: false },
     simulated: false,
     handlers: {},
-    start: (nonce, stimuli) => send({ cmd: 'start', nonce, n: stimuli }),
+    start: (nonce, ctx) => send({ cmd: 'start', nonce, ctx }),
     close,
   }
 }

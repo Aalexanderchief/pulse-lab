@@ -4,6 +4,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { DataPanel } from '../components/DataPanel'
 import { Wave } from '../components/Wave'
 import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
+import { DEFAULT_SIM_CAPS } from '../sensors/device-types'
 import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
@@ -185,7 +186,10 @@ export function Verify() {
       tracker: tracker.current,
       phoneSeries: phoneSeries.current,
       device,
+      siteKey: params.get('siteKey') ?? 'pulse-demo',
+      ctx: params.get('ctx') ?? '',
       forge,
+      wrongContext: false,
       replay: contestant === 'replay' ? replay : null,
       onChange: (snapshot) => {
         setS(snapshot)
@@ -198,7 +202,7 @@ export function Verify() {
     session.current = run
     sessionStorage.removeItem('pulse-token')
     await run.start()
-  }, [contestant, device, forge, level, pulseSource, replay])
+  }, [contestant, device, forge, level, params, pulseSource, replay])
 
   const plugIn = async (overNetwork = false) => {
     setDeviceError('')
@@ -387,8 +391,8 @@ export function Verify() {
                   <button onClick={() => void plugIn(true)}>Connect over the network</button>
                   {import.meta.env.DEV && (
                     <>
-                      <button onClick={() => setDevice(simulatedDevice(true))}>Simulated device</button>
-                      <button onClick={() => setDevice(simulatedDevice(false))}>Simulated, sensor empty</button>
+                      <button onClick={() => setDevice(simulatedDevice({ profile: 'living', caps: DEFAULT_SIM_CAPS }))}>Simulated device</button>
+                      <button onClick={() => setDevice(simulatedDevice({ profile: 'deepfake', caps: DEFAULT_SIM_CAPS }))}>Simulated, sensor empty</button>
                     </>
                   )}
                 </span>

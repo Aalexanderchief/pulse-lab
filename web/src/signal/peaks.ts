@@ -88,6 +88,8 @@ export interface PulseReading {
   present: boolean
   /** Why it is not present, in plain words; empty when present. */
   reason: string
+  /** Distinguishes natural variable HRV from flat synthetic/pacemaker rhythm. */
+  rhythm: 'variable' | 'regular' | 'none'
   bpm: number
   rmssdMs: number
   cv: number
@@ -102,6 +104,7 @@ export interface PulseReading {
 const EMPTY: PulseReading = {
   present: false,
   reason: 'Not enough signal yet',
+  rhythm: 'none',
   bpm: 0,
   rmssdMs: 0,
   cv: 0,
@@ -123,7 +126,12 @@ export function analysePulse(t: readonly number[], v: readonly number[]): PulseR
   const spec = spectrum(wave, fs, CONFIG.bandLowHz, CONFIG.bandHighHz)
   const base = { bpm: stats.bpm, rmssdMs: stats.rmssdMs, cv: stats.cv, snr: spec.snr, beatTimesMs, wave, startMs }
 
-  const fail = (reason: string): PulseReading => ({ ...base, present: false, reason })
+  const fail = (reason: string, rhythm: PulseReading['rhythm'] = 'none'): PulseReading => ({
+    ...base,
+    present: false,
+    reason,
+    rhythm,
+  })
   if (std(even) === 0) return fail('The signal is flat')
   if (spec.snr < CONFIG.minSnr) return fail('No steady rhythm in the signal')
   if (stats.beats < CONFIG.minBeats) return fail('Too few beats')
@@ -132,8 +140,8 @@ export function analysePulse(t: readonly number[], v: readonly number[]): PulseR
     return fail('Beats and rhythm disagree')
   }
   if (stats.cv > CONFIG.maxIntervalCv) return fail('Beat intervals too irregular')
-  if (stats.rmssdMs < CONFIG.minRmssdMs) return fail('Rhythm too perfect to be a heart')
-  return { ...base, present: true, reason: '' }
+  if (stats.rmssdMs < CONFIG.minRmssdMs) return fail('Rhythm too perfect to be a heart', 'regular')
+  return { ...base, present: true, reason: '', rhythm: 'variable' }
 }
 
 /** Mean heart rate from the beats that fall inside [fromMs, toMs]; null with fewer than 3 beats. */

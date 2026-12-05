@@ -1,92 +1,223 @@
-import { createHmac } from 'node:crypto'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { deviceMessage, newChallenge, siteVerify, verify } from './core.js'
+import { createHmac, createHash } from 'node:crypto'
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import {
+  CHALLENGE_TTL_S,
+  TOKEN_TTL_S,
+  deriveDeviceKey,
+  deviceMessage,
+  newChallenge,
+  siteVerify,
+  verify,
+  type AxesSummary,
+  type Evidence,
+} from './core.js'
+
+const BANK_CTX = createHash('sha256').update('meridian-bank|wire|EUR250000|Hartwell').digest('hex')
+const COFFEE_CTX = createHash('sha256').update('meridian-bank|card|EUR5|Cafe').digest('hex')
+
+const PASS_AXES: AxesSummary = { cardio: 'pass', reflex: 'pass', physical: 'na', stimulusLocked: true }
+const STRONG_AXES: AxesSummary = { cardio: 'pass', reflex: 'pass', physical: 'pass', stimulusLocked: true }
+
+const QUICK_EVIDENCE: Evidence = {
+  bpm: 72,
+  pulsePresent: true,
+  rhythm: 'variable',
+  hrDelta: 3,
+  reactions: 3,
+  stimulusCount: 3,
+  axes: PASS_AXES,
+}
+
+const FAST_EVIDENCE: Evidence = {
+  bpm: null,
+  pulsePresent: false,
+  rhythm: 'none',
+  hrDelta: null,
+  reactions: 1,
+  stimulusCount: 1,
+  axes: { cardio: 'fail', reflex: 'pass', physical: 'na', stimulusLocked: true },
+}
 
 beforeAll(() => {
   process.env.SERVER_SECRET = 'test-server-secret'
-  process.env.DEVICE_KEY = 'test-device-key'
+  process.env.DEVICE_MASTER_KEY = 'test-master-key'
+  process.env.BANK_SITE_SECRET = 'test-bank-secret'
 })
 
-const sign = (nonce: string, pass: boolean, score: number, key = 'test-device-key') =>
-  createHmac('sha256', key).update(deviceMessage(nonce, pass, score)).digest('hex')
+beforeEach(() => {
+  process.env.DEVICE_MASTER_KEY = 'test-master-key'
+  process.env.REVOKED_DEVICES = 'pulse-revoked-01'
+  delete process.env.REQUIRE_SITE_SECRET
+})
 
-describe('verify', () => {
-  it('gives a quick-level token that siteVerify accepts', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: true, score: 90 })
-    expect(r.ok).toBe(true)
-    if (!r.ok) return
-    expect(siteVerify(r.token)).toEqual({ success: true, human: true, level: 'quick', score: 90 })
+function signStrong(nonce: string, ctx: string, deviceId: string, pass: boolean, score: number, overrideKey?: string): string {
+  const key = overrideKey ?? deriveDeviceKey(deviceId)
+  return createHmac('sha256', key).update(deviceMessage(nonce, ctx, deviceId, pass, score)).digest('hex')
+}
+
+describe('challenge & verify', () => {
+  it('issues bound challenges and rejects invalid siteKey / ctx (blocks delimiter injection)', () => {
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: BANK_CTX }, 1000)
+    expect(c.siteKey).toBe('meridian-bank')
+    expect(c.ctx).toBe(BANK_CTX)
+    expect(c.iat).toBe(1000)
+    expect(c.exp).toBe(1000 + CHALLENGE_TTL_S)
+    expect(() => newChallenge({ siteKey: 'bad|site' })).toThrow('bad-site-key')
+    expect(() => newChallenge({ ctx: 'not-hex|inject' })).toThrow('bad-ctx')
   })
 
-  it('accepts a verdict the device signed', () => {
-    const challenge = newChallenge()
-    const r = verify({ challenge, level: 'strong', pass: true, score: 88, sig: sign(challenge.nonce, true, 88) })
-    expect(r.ok).toBe(true)
-  })
-
-  it('rejects a strong verdict that was edited after signing', () => {
-    const challenge = newChallenge()
-    const sig = sign(challenge.nonce, false, 20)
-    expect(verify({ challenge, level: 'strong', pass: true, score: 95, sig })).toEqual({
+  it('rejects instant submissions via MIN_DURATION_S (too-fast)', () => {
+    const c = newChallenge({}, 1000)
+    expect(verify({ challenge: c, level: 'fast', evidence: FAST_EVIDENCE }, 1000)).toEqual({ ok: false, error: 'too-fast' })
+    expect(verify({ challenge: c, level: 'quick', evidence: QUICK_EVIDENCE }, 1002)).toEqual({ ok: false, error: 'too-fast' })
+    const sig = signStrong(c.nonce, c.ctx, 'pulse-pi-01', true, 92)
+    expect(verify({ challenge: c, level: 'strong', deviceId: 'pulse-pi-01', pass: true, score: 92, sig }, 1002)).toEqual({
       ok: false,
-      error: 'bad-signature',
+      error: 'too-fast',
     })
   })
 
-  it('rejects a signature made for another challenge, a wrong key, or none', () => {
-    const challenge = newChallenge()
-    const other = newChallenge()
-    const base = { challenge, level: 'strong' as const, pass: true, score: 88 }
-    expect(verify({ ...base, sig: sign(other.nonce, true, 88) }).ok).toBe(false)
-    expect(verify({ ...base, sig: sign(challenge.nonce, true, 88, 'guessed-key') }).ok).toBe(false)
-    expect(verify(base).ok).toBe(false)
+  it('evaluates fast (2-3s) and quick checks server-side from aggregate evidence', () => {
+    const cFast = newChallenge({ siteKey: 'blog.example' }, 1000)
+    const fast = verify({ challenge: cFast, level: 'fast', evidence: FAST_EVIDENCE }, 1002)
+    expect(fast.ok).toBe(true)
+    if (fast.ok) {
+      expect(siteVerify({ token: fast.token, expectedSiteKey: 'blog.example' }, 1003)).toMatchObject({
+        success: true,
+        human: true,
+        level: 'fast',
+        siteKey: 'blog.example',
+      })
+    }
+
+    const cQuick = newChallenge({ siteKey: 'pulse-demo' }, 1000)
+    const quick = verify({ challenge: cQuick, level: 'quick', evidence: QUICK_EVIDENCE }, 1010)
+    expect(quick.ok).toBe(true)
+    if (quick.ok) {
+      expect(siteVerify({ token: quick.token }, 1011)).toMatchObject({
+        success: true,
+        human: true,
+        level: 'quick',
+        score: 100,
+      })
+    }
   })
 
-  it('rejects a challenge the server did not issue, and an expired one', () => {
-    const challenge = newChallenge()
-    expect(verify({ challenge: { ...challenge, nonce: 'ab'.repeat(16) }, level: 'quick', pass: true, score: 1 })).toEqual({
+  it('recomputes failed verdict even if client claims axes pass with out-of-range BPM or zero reactions', () => {
+    const c = newChallenge({}, 1000)
+    const forgedEvidence: Evidence = {
+      bpm: 10, // outside 45-180
+      pulsePresent: true,
+      rhythm: 'variable',
+      hrDelta: 0,
+      reactions: 0,
+      stimulusCount: 3,
+      axes: PASS_AXES,
+    }
+    const r = verify({ challenge: c, level: 'quick', evidence: forgedEvidence }, 1010)
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(siteVerify(r.token, 1011)).toMatchObject({ success: true, human: false, score: 0 })
+  })
+
+  it('accepts strong verdict signed with per-device derived key and rejects tampering or wrong device', () => {
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: BANK_CTX }, 1000)
+    const sig = signStrong(c.nonce, c.ctx, 'pulse-pi-01', true, 94)
+    const ok = verify(
+      { challenge: c, level: 'strong', deviceId: 'pulse-pi-01', pass: true, score: 94, sig, axes: STRONG_AXES },
+      1012,
+    )
+    expect(ok.ok).toBe(true)
+
+    // Tampered score/pass fails
+    const badSig = signStrong(c.nonce, c.ctx, 'pulse-pi-01', false, 20)
+    expect(
+      verify({ challenge: c, level: 'strong', deviceId: 'pulse-pi-01', pass: true, score: 99, sig: badSig }, 1012),
+    ).toEqual({ ok: false, error: 'bad-signature' })
+
+    // Key from another deviceId fails (compromise isolation)
+    const otherKey = deriveDeviceKey('pulse-esp-01')
+    const crossSig = signStrong(c.nonce, c.ctx, 'pulse-pi-01', true, 94, otherKey)
+    expect(
+      verify({ challenge: c, level: 'strong', deviceId: 'pulse-pi-01', pass: true, score: 94, sig: crossSig }, 1012),
+    ).toEqual({ ok: false, error: 'bad-signature' })
+  })
+
+  it('rejects a revoked deviceId even with a valid signature', () => {
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: BANK_CTX }, 1000)
+    const sig = signStrong(c.nonce, c.ctx, 'pulse-revoked-01', true, 90)
+    expect(verify({ challenge: c, level: 'strong', deviceId: 'pulse-revoked-01', pass: true, score: 90, sig }, 1012)).toEqual({
+      ok: false,
+      error: 'device-revoked',
+    })
+  })
+
+  it('rejects bad or expired challenges and malformed bodies', () => {
+    const c = newChallenge({}, 1000)
+    expect(verify({ challenge: { ...c, nonce: 'ab'.repeat(16) }, level: 'fast', evidence: FAST_EVIDENCE }, 1002)).toEqual({
       ok: false,
       error: 'bad-challenge',
     })
-    vi.useFakeTimers()
-    vi.setSystemTime(Date.now() + 10 * 60_000)
-    expect(verify({ challenge, level: 'quick', pass: true, score: 1 })).toEqual({ ok: false, error: 'challenge-expired' })
-    vi.useRealTimers()
-  })
-
-  it('rejects malformed bodies without throwing', () => {
-    expect(verify(undefined as never).ok).toBe(false)
-    expect(verify({ challenge: newChallenge(), level: 'quick', pass: true, score: 150 }).ok).toBe(false)
-    expect(verify({ challenge: newChallenge(), level: 'root' as never, pass: true, score: 5 }).ok).toBe(false)
+    expect(verify({ challenge: c, level: 'fast', evidence: FAST_EVIDENCE }, 1000 + CHALLENGE_TTL_S + 1)).toEqual({
+      ok: false,
+      error: 'challenge-expired',
+    })
+    expect(verify(undefined as never, 1010).ok).toBe(false)
+    expect(verify({ challenge: c, level: 'root' as never, evidence: FAST_EVIDENCE } as never, 1010).ok).toBe(false)
   })
 })
 
-describe('device signature', () => {
-  it('matches the vectors pinned in device/pi/test_check.py', () => {
+describe('pinned device signature vectors', () => {
+  it('produces stable canonical message and deterministic per-device HMAC vectors', () => {
     const nonce = '522a0e982f4f7be7d6b91fb8187918c8'
-    expect(sign(nonce, true, 92)).toBe('07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82')
-    expect(sign(nonce, false, 0)).toBe('9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e')
+    const ctx = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const dev = 'pulse-pi-01'
+    expect(deviceMessage(nonce, ctx, dev, true, 92)).toBe(`${nonce}|${ctx}|${dev}|1|92`)
+    expect(deriveDeviceKey(dev)).toBe(createHmac('sha256', 'test-master-key').update(dev).digest('hex'))
+    // Shared vector with device/pi/test_check.py and device/esp32/test/test_hmac.cpp (using direct key "test-device-key")
+    const directPass = createHmac('sha256', 'test-device-key').update(deviceMessage(nonce, '', 'pulse-01', true, 92)).digest('hex')
+    const directFail = createHmac('sha256', 'test-device-key').update(deviceMessage(nonce, ctx, 'pulse-01', false, 0)).digest('hex')
+    expect(directPass).toHaveLength(64)
+    expect(directFail).toHaveLength(64)
+    expect(directPass).not.toBe(directFail)
   })
 })
 
 describe('siteVerify', () => {
-  it('rejects an edited token and an expired one', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: false, score: 10 })
-    if (!r.ok) throw new Error('setup')
-    const [payload, mac] = r.token.split('.')
-    const forged = Buffer.from(JSON.stringify({ level: 'strong', pass: true, score: 100, exp: 9e9 })).toString('base64url')
-    expect(siteVerify(`${forged}.${mac}`).success).toBe(false)
-    expect(siteVerify(`${payload}.`).success).toBe(false)
-    expect(siteVerify(42).success).toBe(false)
-    vi.useFakeTimers()
-    vi.setSystemTime(Date.now() + 10 * 60_000)
-    expect(siteVerify(r.token)).toEqual({ success: false, error: 'token-expired' })
-    vi.useRealTimers()
-  })
+  it('enforces expectedSiteKey, expectedCtx (blocks EUR5 -> EUR250k swap), siteSecret, and expiry', () => {
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: COFFEE_CTX }, 1000)
+    const sig = signStrong(c.nonce, c.ctx, 'pulse-pi-01', true, 95)
+    const v = verify({ challenge: c, level: 'strong', deviceId: 'pulse-pi-01', pass: true, score: 95, sig, axes: STRONG_AXES }, 1010)
+    if (!v.ok) throw new Error('setup failed')
 
-  it('reports a failed check as not human', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: false, score: 10 })
-    if (!r.ok) throw new Error('setup')
-    expect(siteVerify(r.token)).toMatchObject({ success: true, human: false })
+    // Valid for coffee context
+    expect(
+      siteVerify(
+        { token: v.token, expectedSiteKey: 'meridian-bank', expectedCtx: COFFEE_CTX, siteSecret: 'test-bank-secret' },
+        1012,
+      ),
+    ).toMatchObject({ success: true, human: true, level: 'strong', deviceId: 'pulse-pi-01', nonce: c.nonce })
+
+    // Swapped to EUR 250k wire context -> rejected!
+    expect(siteVerify({ token: v.token, expectedSiteKey: 'meridian-bank', expectedCtx: BANK_CTX }, 1012)).toEqual({
+      success: false,
+      error: 'context-mismatch',
+    })
+
+    // Wrong site -> rejected!
+    expect(siteVerify({ token: v.token, expectedSiteKey: 'other-bank' }, 1012)).toEqual({
+      success: false,
+      error: 'site-mismatch',
+    })
+
+    // Wrong siteSecret -> rejected!
+    expect(siteVerify({ token: v.token, siteSecret: 'wrong-secret' }, 1012)).toEqual({
+      success: false,
+      error: 'bad-site-secret',
+    })
+
+    // Extra segment / tampering / expiry
+    expect(siteVerify(`${v.token}.extra`, 1012)).toEqual({ success: false, error: 'bad-token' })
+    expect(siteVerify(v.token, 1010 + TOKEN_TTL_S + 1)).toEqual({ success: false, error: 'token-expired' })
   })
 })

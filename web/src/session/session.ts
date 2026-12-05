@@ -1,90 +1,43 @@
 // One run of the check, from "Start" to the server's answer. Knows nothing about React:
 // the screen passes in its sensors and redraws whenever onChange fires.
 import { API_BASE } from '../api'
+import type { Challenge } from '../../server/protocol'
 import { CONFIG } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
 import { blinkOnsets, gazeShift, latencyAfter, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
-import { decide, type StimulusEvidence, type Verdict } from '../signal/verdict'
-import type { DeviceVerdict, PulseDevice } from '../sensors/device'
-import type { FaceTracker } from '../sensors/face'
+import { decide, type StimulusEvidence } from '../signal/verdict'
+import type { DeviceVerdict } from '../sensors/device-types'
 import { ClockMap, Series } from '../sensors/series'
+import {
+  IDLE,
+  initialPipeline,
+  type NetEntry,
+  type ReplayData,
+  type ServerAnswer,
+  type SessionOptions,
+  type Snapshot,
+} from './types'
 
-export type Level = 'quick' | 'strong'
-export type Contestant = 'human' | 'fake' | 'replay'
-export type PulseSourceKind = 'face' | 'phone' | 'device'
-export type Phase = 'idle' | 'starting' | 'baseline' | 'stimuli' | 'deciding' | 'done' | 'error'
-
-export interface NetEntry {
-  direction: 'sent' | 'received'
-  what: string
-  body: string
-  bytes: number
-}
-
-export interface ServerAnswer {
-  ok: boolean
-  error?: string
-  token?: string
-}
-
-export interface Snapshot {
-  phase: Phase
-  message: string
-  /** 0 to 1 through the run. */
-  progress: number
-  faceFound: boolean
-  framesAnalysed: number
-  pulse: PulseReading | null
-  stimuli: StimulusEvidence[]
-  flash: Side | null
-  verdict: Verdict | null
-  /** Strong level: what the device signed, before anything in the browser touched it. */
-  deviceVerdict: DeviceVerdict | null
-  server: ServerAnswer | null
-  net: NetEntry[]
-}
-
-/** A recorded run, replayed by the "replay" attacker. Times are ms from the start of that run. */
-export interface ReplayData {
-  durationMs: number
-  source: PulseSourceKind
-  frames: { t: number[]; blink: number[]; gazeX: number[]; red: number[]; green: number[]; blue: number[] }
-  pulse: { t: number[]; v: number[] }
-}
-
-export interface SessionOptions {
-  level: Level
-  contestant: Contestant
-  pulseSource: PulseSourceKind
-  video: HTMLVideoElement
-  tracker: FaceTracker
-  /** Filled by the phone link when pulseSource is 'phone'. */
-  phoneSeries: Series | null
-  device: PulseDevice | null
-  /** Strong level demo: edit the device's verdict in the browser before sending it. */
-  forge: boolean
-  replay: ReplayData | null
-  onChange(s: Snapshot): void
-}
+export { IDLE, initialPipeline } from './types'
+export type {
+  AxesSummary,
+  Challenge,
+  Contestant,
+  Level,
+  NetEntry,
+  Phase,
+  PipelineStage,
+  PipelineStep,
+  PulseSourceKind,
+  ReplayData,
+  ServerAnswer,
+  SessionOptions,
+  Snapshot,
+} from './types'
 
 /** A strong check ends by itself when the device has not signed a verdict by then. */
 const DEVICE_TIMEOUT_MS = 60_000
-
-export const IDLE: Snapshot = {
-  phase: 'idle',
-  message: '',
-  progress: 0,
-  faceFound: false,
-  framesAnalysed: 0,
-  pulse: null,
-  stimuli: [],
-  flash: null,
-  verdict: null,
-  deviceVerdict: null,
-  server: null,
-  net: [],
-}
 
 function randomBetween(min: number, max: number): number {
   const r = crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32
@@ -119,11 +72,12 @@ export class CheckSession {
   private raf = 0
   private stopped = false
   private audio: AudioContext | null = null
-  private challenge: { nonce: string; exp: number; mac: string } | null = null
+  private challenge: Challenge | null = null
   private readonly o: SessionOptions
 
   constructor(options: SessionOptions) {
     this.o = options
+    this.s = { ...IDLE, level: options.level, pipeline: initialPipeline(), net: [], stimuli: [] }
   }
 
   get snapshot(): Snapshot {
@@ -206,7 +160,7 @@ export class CheckSession {
       onVerdict: (v) => void this.finishStrong(v),
       onLost: () => this.fail(new Error('The Pulse device was unplugged')),
     }
-    device.start(this.challenge!.nonce, CONFIG.stimulusCount)
+    device.start(this.challenge!.nonce, this.challenge!.ctx)
     this.deviceDeadline = this.startMs + DEVICE_TIMEOUT_MS
   }
 
@@ -378,13 +332,21 @@ export class CheckSession {
       this.set({ phase: 'deciding', message: 'Deciding', flash: null, progress: 1 })
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
-      const verdict = decide(reading, stimuli)
-      this.set({ pulse: reading, stimuli, verdict })
+      const level = this.o.level === 'fast' ? 'fast' : 'quick'
+      const verdict = decide(reading, stimuli, { level })
+      this.set({ pulse: reading, stimuli, verdict, axes: verdict.axes })
       const answer: ServerAnswer = await this.call('POST', '/api/verify', {
         challenge: this.challenge,
-        level: 'quick',
-        pass: verdict.pass,
-        score: verdict.score,
+        level,
+        evidence: {
+          bpm: reading.present || reading.rhythm === 'regular' ? reading.bpm : null,
+          pulsePresent: reading.present || reading.rhythm === 'regular',
+          rhythm: reading.rhythm,
+          hrDelta: stimuli.reduce<number | null>((best, st) => (st.heartRateDelta !== null && (best === null || st.heartRateDelta > best) ? st.heartRateDelta : best), null),
+          reactions: verdict.reactions,
+          stimulusCount: stimuli.length || 1,
+          axes: verdict.axes,
+        },
       })
       this.finish(answer)
     } catch (e) {
@@ -403,11 +365,18 @@ export class CheckSession {
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
         `Signed by ${this.o.device?.hello.id ?? 'the device'}`,
       ]
+      const axes = v.axes ?? {
+        cardio: v.bpm > 0 ? 'pass' : 'fail',
+        reflex: v.reactions >= 2 ? 'pass' : 'fail',
+        physical: 'na',
+        stimulusLocked: v.reactions >= 2,
+      }
       this.set({
         pulse: reading,
         stimuli,
+        axes,
         deviceVerdict: v,
-        verdict: { pass: v.pass, score: v.score, reactions: v.reactions, reasons },
+        verdict: { level: 'strong', pass: v.pass, score: v.score, reactions: v.reactions, axes, reasons },
       })
       // The forge switch plays an attacker who controls the browser: it rewrites the verdict
       // but cannot produce the device's signature for the new one.
@@ -415,7 +384,9 @@ export class CheckSession {
       const answer: ServerAnswer = await this.call('POST', '/api/verify', {
         challenge: this.challenge,
         level: 'strong',
+        deviceId: v.deviceId || this.o.device?.hello.id || 'unknown',
         ...sent,
+        axes,
         sig: v.sig,
       })
       this.finish(answer)
@@ -448,6 +419,6 @@ export class CheckSession {
   }
 
   private log(direction: NetEntry['direction'], what: string, body: string): void {
-    this.set({ net: [...this.s.net, { direction, what, body, bytes: new TextEncoder().encode(body).length }] })
+    this.set({ net: [...this.s.net, { direction, what, url: what, body, bytes: new TextEncoder().encode(body).length }] })
   }
 }

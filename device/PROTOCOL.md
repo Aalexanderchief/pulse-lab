@@ -8,37 +8,46 @@ USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser sid
 
 | Message | Meaning |
 |---|---|
-| `{"cmd":"hello"}` | Introduce yourself. |
-| `{"cmd":"start","nonce":"<32 hex>","n":3}` | Run one check with `n` stimuli. The nonce comes from the server and must be signed back. |
+| `{"cmd":"hello","token":"<optional pairing token>"}` | Introduce yourself (Pi requires valid Origin + pairing token before streaming frames or accepting `start`). |
+| `{"cmd":"start","nonce":"<32 hex>","ctx":"<64 hex or empty>"}` | Run one check. The device **always hardcodes 3 stimuli** (any `n` from the browser is ignored to prevent stimulus-count bypass). `nonce` and `ctx` come from the server and must be strict lowercase hex (blocks `|` delimiter injection). |
 
 ## Device to browser
 
 | Message | Meaning |
 |---|---|
-| `{"type":"hello","id":"pulse-01","fw":"0.1","pulse":true,"gyro":false,"touch":true,"camera":false}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen labels it. |
-| `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi sends one per camera frame while a check runs. `t` = device clock in ms, `p` = raw pulse value, `m` = motion size (0 when there is no gyroscope). For display only. |
-| `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes that half of the screen and beeps at once. |
+| `{"type":"hello","id":"pulse-pi-01","fw":"0.2","pulse":true,"gyro":true,"touch":false,"camera":true,"ir":true,"leds":true}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen always labels it as simulated. |
+| `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi forwards contact samples or camera frames while a check runs. `t` = device clock in ms, `p` = pulse value, `m` = gyro motion magnitude (0 when there is no gyroscope). For display only. |
+| `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R` (and its own GPIO LEDs/flash when wired). The browser flashes that half of the screen and beeps at once. |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
-| `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |
-| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. |
+| `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, sent only after authentication. Stays on the local link and is never sent to the server. |
+| `{"type":"verdict","nonce":"<32 hex>","ctx":"<64 hex or empty>","deviceId":"pulse-pi-01","pass":true,"score":92,"bpm":71,"reactions":3,"axes":{"cardio":"pass","reflex":"pass","physical":"pass","stimulusLocked":true},"sig":"<64 hex>"}` | The device's 3-axis decision and its per-device HMAC signature. Ends the check. |
 
 ## Rules the device must keep
 
-1. **The device chooses the moments and the sides.** After `start` it waits a baseline of 12 s,
-   then fires each stimulus after a random gap of 3.5 to 7 s, from its hardware random source.
-   The browser never tells it when.
-2. **The device decides.** `pass` and `score` come from what the device measured itself. Nothing
-   the browser sends after `start` may change them.
-3. **The signature** is HMAC-SHA256 with the device key over the exact text
-   `<nonce>|<1 or 0>|<score>`, written as 64 lowercase hex characters. `score` is a whole number
-   from 0 to 100. Example text: `522a0e982f4f7be7d6b91fb8187918c8|1|92`.
+1. **The device chooses the moments, the sides, and the stimulus count.** The device always runs
+   **3 stimuli** (never trusting a browser-supplied count). After `start` it waits a baseline
+   (supplemented by its pre-warmed sensor buffer), then fires each stimulus after a random gap
+   from its hardware random source (`secrets` / `esp_random`).
+2. **The device validates inputs before signing.** `nonce` must be exactly 32 hex chars; `ctx` must
+   be empty or exactly 64 hex chars. No `|` characters are ever signed.
+3. **The device decides.** `pass`, `score`, and `axes` come solely from what the device measured.
+   Nothing the browser sends after `start` may change them.
+4. **Per-device key & canonical signature.** Each device is provisioned with its own unique key
+   `K_dev = HMAC-SHA256(DEVICE_MASTER_KEY, deviceId)` (never the master key itself, so compromising
+   one device cannot forge verdicts for another). The signature is HMAC-SHA256 with `K_dev` over
+   the exact text:
+   `<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>`
+   written as 64 lowercase hex characters (`score` is an integer `0..100`).
+   Example: `522a0e982f4f7be7d6b91fb8187918c8||pulse-pi-01|1|92`.
    The server builds the same text in `deviceMessage()` in `web/server/core.ts`.
-4. The verdict must arrive within 60 s of `start`, or the browser gives up.
-5. Lines that do not start with `{` are ignored by the browser, so boot messages are harmless.
+5. The verdict must arrive within 60 s of `start`, or the browser gives up.
+6. Lines that do not start with `{` are ignored by the browser, so boot messages are harmless.
 
-## What "pass" means on the device
+## What "pass" means on the device (3-axis quorum)
 
-A pulse is present (45 to 180 beats a minute, at least 6 beats, intervals that vary a little but
-not wildly) **and** the body reacted to at least 2 of the 3 stimuli within 60 to 700 ms. Which
-reaction is measured depends on the sensors: a flinch on the gyroscope, a touch on the touch pin,
-or (Raspberry Pi with the camera) a blink or an eye movement toward the stimulus side.
+The device evaluates three independent physiological axes:
+- **Cardiovascular (`cardio`)**: pulse present (45–180 BPM, ≥6 beats, SNR ≥ 0.24, variable HRV; steady rhythm with low RMSSD is marked `warn` to accommodate 2080 pacemakers/implants) + optional stimulus-locked HR startle delta (≥ +2 BPM).
+- **Involuntary Reflex (`reflex`)**: reacted to ≥2 of 3 stimuli within 60–700 ms (blink, directional gaze, gyro micro-flinch, IR pupil, or button fallback).
+- **Physicality (`physical`)**: hardware anti-spoof integrity (IR anti-screen reflectance / live micro-motion / contact-sensor physics).
+
+**Pass rule**: at least **2 independent axes** must pass **and** at least 1 stimulus-locked response must be present (so a pre-recorded human replay with a pulse cannot pass without reacting to unpredictable stimuli, while an augmented human with a pacemaker still passes on Reflex + Physicality).
