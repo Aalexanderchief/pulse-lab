@@ -16,45 +16,62 @@ import json
 import os
 import time
 
-from websockets.asyncio.server import serve
-
-from check import Check
+from check import PREWARM_MS, Check, parse_start
 from test_check import ScriptedBody
+
+DEVICE_ID = "pulse-fake"
 
 
 class RealClock:
+    """Starts at PREWARM_MS, as if the sensors had been watching for that long already."""
+
     def __init__(self):
         self.start = time.monotonic()
 
     @property
     def t(self) -> float:
-        return (time.monotonic() - self.start) * 1000
+        return PREWARM_MS + (time.monotonic() - self.start) * 1000
+
+
+def make_handler(key: str, dead: bool, new_clock=RealClock):
+    async def handler(ws) -> None:
+        async def send(message: dict) -> None:
+            await ws.send(json.dumps(message))
+
+        async for raw in ws:
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            if m.get("cmd") == "hello":
+                await send({"type": "hello", "id": DEVICE_ID, "fw": "fake", "pulse": True, "gyro": False,
+                            "touch": False, "camera": False, "ir": False, "leds": False, "sim": True})
+            elif m.get("cmd") == "start":
+                start = parse_start(m)
+                if start is None:
+                    continue  # a malformed nonce or ctx is never signed
+                clock = new_clock()
+                body = ScriptedBody(clock, pulse=not dead, reacts=not dead)
+                sleep = getattr(clock, "sleep", asyncio.sleep)
+                check = Check(key=key, device_id=DEVICE_ID, body=body, send=send, now_ms=lambda: clock.t, sleep=sleep)
+                await send(await check.run(*start))
+
+    return handler
 
 
 async def main() -> None:
+    from websockets.asyncio.server import serve  # not needed by the tests
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--dead", action="store_true")
     args = parser.parse_args()
     key = os.environ.get("DEVICE_KEY") or "dev-device-key-change-me"
 
-    async def handler(ws) -> None:
-        async def send(message: dict) -> None:
-            await ws.send(json.dumps(message))
-
-        async for raw in ws:
-            m = json.loads(raw)
-            if m.get("cmd") == "hello":
-                await send({"type": "hello", "id": "pulse-fake", "fw": "fake", "pulse": True, "gyro": False,
-                            "touch": False, "camera": False, "sim": True})
-            elif m.get("cmd") == "start":
-                clock = RealClock()
-                body = ScriptedBody(clock, pulse=not args.dead, reacts=not args.dead)
-                check = Check(key=key, body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep)
-                await send(await check.run(m["nonce"], int(m.get("n", 3))))
-
     print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")
-    async with serve(handler, "0.0.0.0", args.port):
+    async with serve(make_handler(key, args.dead), "0.0.0.0", args.port):
         await asyncio.Future()
 
 
