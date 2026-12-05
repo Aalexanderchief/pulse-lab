@@ -72,6 +72,9 @@ diode across the two coil pins, stripe toward battery +     (not optional)
 The two coil pins read a few hundred ohms on a multimeter; leave the two switch pins unconnected.
 Never let the 9 V touch an ESP32 pin. Unplug the battery when not testing: it is small.
 
+To test the relay circuit alone (no MPU6050 needed), type `{"cmd":"click"}` and Enter in
+`pio device monitor`: the relay clicks once and the board answers `{"type":"click"}`.
+
 Try it by hand first. In `pio device monitor` type `{"cmd":"knock"}` and Enter; the answer is
 `{"type":"knock","peak":<mg>,"ring":<percent>}`. Do it ten times with a hand resting on the plate
 and ten times with the plate on the table, and write the numbers down. **If the two sets do not

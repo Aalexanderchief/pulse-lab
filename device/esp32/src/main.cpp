@@ -449,6 +449,12 @@ static void handleLine(const String &line) {
     const String n = field(line, "nonce");
     // Only a nonce in the server's own shape is ever signed.
     if (isHex32(n)) startCheck(n, field(line, "n").toInt());
+  } else if (cmd == "click" && !running && PIN_RELAY >= 0) {
+    // For testing the relay circuit alone, with no MPU6050: type {"cmd":"click"} in the serial monitor.
+    digitalWrite(PIN_RELAY, HIGH);
+    delay(150);
+    digitalWrite(PIN_RELAY, LOW);
+    Serial.println("{\"type\":\"click\"}");
   } else if (cmd == "knock" && !running) {
     // For trying the knock by hand: type {"cmd":"knock"} in the serial monitor.
     const Knock k = knock();
