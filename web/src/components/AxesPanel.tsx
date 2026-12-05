@@ -1,0 +1,139 @@
+import type { ReactNode } from 'react'
+import type { AxesSummary, AxisState, Level } from '../../server/protocol'
+import type { DeviceVerdict } from '../sensors/device-types'
+import { LEVELS } from '../signal/config'
+import type { PulseReading } from '../signal/peaks'
+import { reacted, type StimulusEvidence } from '../signal/verdict'
+
+const STATE_TEXT: Record<AxisState | 'pending', string> = {
+  pass: 'PASS',
+  warn: 'WARN',
+  fail: 'FAIL',
+  na: 'N/A',
+  pending: 'PENDING',
+}
+
+interface Props {
+  level: Level
+  axes: AxesSummary | null
+  pulse: PulseReading | null
+  stimuli: readonly StimulusEvidence[]
+  deviceVerdict: DeviceVerdict | null
+  /** Names of the physical sensors the Strong device reports; empty in browser-only checks. */
+  physicalSensors: readonly string[]
+}
+
+function Card({ title, state, children }: { title: string; state: AxisState | 'pending'; children: ReactNode }) {
+  return (
+    <article className={`axis axis-${state}`}>
+      <header>
+        <h3>{title}</h3>
+        <span className="axis-state">{STATE_TEXT[state]}</span>
+      </header>
+      {children}
+    </article>
+  )
+}
+
+/** Live evidence on the three independent axes, and how close they are to a quorum. */
+export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physicalSensors }: Props) {
+  // The device's own reading is the one that counts once it has decided.
+  const bpm = deviceVerdict ? deviceVerdict.bpm : pulse && (pulse.present || pulse.rhythm === 'regular') ? pulse.bpm : 0
+  const deltas = stimuli.map((s) => s.heartRateDelta).filter((d): d is number => d !== null)
+  const startle = deltas.length ? Math.max(...deltas) : null
+  const reactions = stimuli.filter(reacted).length
+  const expected = LEVELS[level].stimulusCount
+  const physicalState: AxisState | 'pending' = axes?.physical ?? (level === 'strong' ? 'pending' : 'na')
+
+  // After signing, the rhythm line follows the device too, or it could contradict the card's state.
+  const rhythm =
+    axes?.cardio === 'warn' || (!axes && pulse?.rhythm === 'regular')
+      ? 'Rhythm: steady, flat HRV'
+      : deviceVerdict
+        ? axes?.cardio === 'pass'
+          ? 'Rhythm: accepted by the device'
+          : 'Rhythm: no pulse accepted by the device'
+        : pulse?.present
+          ? `Rhythm: variable, RMSSD ${Math.round(pulse.rmssdMs)} ms`
+          : (pulse?.reason ?? 'No reading yet')
+
+  const passed = axes ? [axes.cardio, axes.reflex, axes.physical].filter((a) => a === 'pass').length : 0
+  const met = axes ? (level === 'fast' ? axes.reflex === 'pass' : passed >= 2 && axes.stimulusLocked) : false
+  const quorumText =
+    level === 'fast'
+      ? `Fast ${axes?.reflex === 'pass' ? 1 : 0}/1 reflex`
+      : `${passed}/3 axes${axes?.stimulusLocked ? ' + stimulus-locked' : ''}`
+
+  return (
+    <section className="panel axes-panel" aria-label="Three-axis evidence">
+      <div className="panel-head">
+        <h2>Evidence on three axes</h2>
+        <span className={`badge ${!axes ? '' : met ? 'badge-good' : 'badge-bad'}`} role="status">
+          {quorumText} · {!axes ? 'awaiting evidence' : met ? 'quorum met' : 'quorum not met'}
+        </span>
+      </div>
+      <p className="muted small">
+        {level === 'fast'
+          ? 'Needed: the one unpredictable stimulus gets an involuntary answer.'
+          : 'Needed: at least 2 passing axes and at least 1 response locked to an unpredictable stimulus.'}
+        {level === 'strong' && ' The device decides; what this page measures is for display only.'}
+      </p>
+
+      <div className="axes">
+        <Card title="Cardiovascular" state={axes?.cardio ?? 'pending'}>
+          <p className="axis-reading">{bpm ? `${Math.round(bpm)} BPM` : '-- BPM'}</p>
+          <p>{rhythm}</p>
+          <p>Heart-rate startle: {startle === null ? 'not read' : `${startle >= 0 ? '+' : ''}${startle.toFixed(1)} BPM`}</p>
+          {axes?.notes?.cardio && <p className="muted">{axes.notes.cardio}</p>}
+        </Card>
+
+        <Card title="Involuntary reflex" state={axes?.reflex ?? 'pending'}>
+          <p className="axis-reading">
+            {deviceVerdict ? deviceVerdict.reactions : reactions}/{stimuli.length || expected} reacted
+          </p>
+          {stimuli.length === 0 ? (
+            <p className="muted">
+              {expected === 1 ? 'One stimulus' : `${expected} stimuli`} will come at moments nobody can predict.
+            </p>
+          ) : (
+            <ol className="evidence">
+              {stimuli.map((e, i) => (
+                <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
+                  <span className="ev-name">
+                    #{i + 1} {e.side === 'L' ? 'left' : 'right'}
+                  </span>
+                  <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                  <span>
+                    {e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward' : 'wrong way'}` : 'eyes still'}
+                  </span>
+                  {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
+                </li>
+              ))}
+            </ol>
+          )}
+          {axes?.notes?.reflex && <p className="muted">{axes.notes.reflex}</p>}
+        </Card>
+
+        <Card title="Physicality" state={physicalState}>
+          <p className="axis-reading">{level === 'strong' ? 'Anti-screen + motion' : 'Hardware only'}</p>
+          <p>
+            {level !== 'strong'
+              ? 'A browser camera cannot prove this. Use Strong Enclave.'
+              : physicalSensors.length
+                ? `Sensors: ${physicalSensors.join(', ')}`
+                : 'No IR or motion sensor attached.'}
+          </p>
+          {axes?.notes?.physical && <p className="muted">{axes.notes.physical}</p>}
+        </Card>
+      </div>
+
+      {axes?.cardio === 'warn' && (
+        <p className="callout callout-warn">
+          <strong>2080: the augmented human.</strong> A steady rhythm with flat heart-rate variability can be a pacemaker or implant, or
+          a synthetic signal. So cardio is marked WARN: it neither counts nor condemns.{' '}
+          {level === 'fast' ? 'The reflex decides.' : 'The other axes and a stimulus-locked response must carry the quorum.'}
+        </p>
+      )}
+    </section>
+  )
+}
