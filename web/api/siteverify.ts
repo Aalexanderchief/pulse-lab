@@ -1,0 +1,9 @@
+import { json, readJson, siteVerify } from '../server/core.js'
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    if (request.method !== 'POST') return json({ success: false, error: 'post-only' }, 405)
+    const body = await readJson(request)
+    return json(siteVerify(body?.token))
+  },
+}

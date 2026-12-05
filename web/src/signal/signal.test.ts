@@ -1,0 +1,246 @@
+import { describe, expect, it } from 'vitest'
+import { CONFIG } from './config'
+import { analysePulse, heartRateBetween, intervalStats } from './peaks'
+import { blinkOnsets, gazeShift, latencyAfter } from './reactions'
+import { decide, type StimulusEvidence } from './verdict'
+
+/** Small seeded random source so a failing test fails the same way every run. */
+function rng(seed: number) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let x = Math.imul(a ^ (a >>> 15), 1 | a)
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function gauss(rand: () => number) {
+  return Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand())
+}
+
+/** A camera-like recording: uneven frame times, a slow drift, noise, and a pulse made of real beats. */
+function recording(opts: {
+  seconds: number
+  bpm: number
+  jitterMs: number // beat-to-beat variation
+  noise: number
+  amplitude: number
+  seed: number
+}) {
+  const rand = rng(opts.seed)
+  const beats: number[] = []
+  for (let b = 0; b < opts.seconds * 1000 + 2000; ) {
+    beats.push(b)
+    b += 60_000 / opts.bpm + gauss(rand) * opts.jitterMs
+  }
+  const t: number[] = []
+  const v: number[] = []
+  for (let time = 0; time < opts.seconds * 1000; time += 33.3 + (rand() - 0.5) * 6) {
+    let k = 0
+    while (k < beats.length - 2 && beats[k + 1] <= time) k++
+    const phase = (time - beats[k]) / (beats[k + 1] - beats[k])
+    const wave = Math.cos(2 * Math.PI * phase) + 0.3 * Math.cos(4 * Math.PI * phase)
+    t.push(time)
+    v.push(120 + 0.002 * time + opts.amplitude * wave + opts.noise * gauss(rand))
+  }
+  return { t, v }
+}
+
+describe('analysePulse', () => {
+  it('finds a 72 bpm pulse under noise and drift', () => {
+    const { t, v } = recording({ seconds: 14, bpm: 72, jitterMs: 25, noise: 0.3, amplitude: 1, seed: 1 })
+    const r = analysePulse(t, v)
+    expect(r.reason).toBe('')
+    expect(r.present).toBe(true)
+    expect(r.bpm).toBeGreaterThan(68)
+    expect(r.bpm).toBeLessThan(76)
+  })
+
+  it('finds slow and fast hearts', () => {
+    for (const bpm of [52, 95, 130]) {
+      const { t, v } = recording({ seconds: 14, bpm, jitterMs: 15, noise: 0.2, amplitude: 1, seed: bpm })
+      const r = analysePulse(t, v)
+      expect(r.present, `${bpm}: ${r.reason}`).toBe(true)
+      expect(Math.abs(r.bpm - bpm)).toBeLessThan(4)
+    }
+  })
+
+  it('rejects a flat line', () => {
+    const t = Array.from({ length: 400 }, (_, i) => i * 33)
+    const r = analysePulse(t, t.map(() => 100))
+    expect(r.present).toBe(false)
+  })
+
+  it('rejects pure noise, whatever the seed', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const { t, v } = recording({ seconds: 14, bpm: 72, jitterMs: 0, noise: 1, amplitude: 0, seed })
+      const r = analysePulse(t, v)
+      expect(r.present, `seed ${seed} read ${r.bpm.toFixed(0)} bpm, snr ${r.snr.toFixed(2)}`).toBe(false)
+    }
+  })
+
+  it('rejects a perfect sine: no heart is that regular', () => {
+    const t = Array.from({ length: 450 }, (_, i) => i * 33.3)
+    const v = t.map((ms) => 100 + Math.sin((2 * Math.PI * 1.2 * ms) / 1000))
+    const r = analysePulse(t, v)
+    expect(r.present).toBe(false)
+    expect(r.reason).toMatch(/too perfect/i)
+  })
+
+  it('waits for five seconds of signal', () => {
+    const { t, v } = recording({ seconds: 3, bpm: 72, jitterMs: 20, noise: 0.1, amplitude: 1, seed: 3 })
+    expect(analysePulse(t, v).present).toBe(false)
+  })
+})
+
+describe('beat helpers', () => {
+  it('computes rate and variation from beat times', () => {
+    const s = intervalStats([0, 800, 1620, 2400, 3230])
+    expect(s.bpm).toBeGreaterThan(73)
+    expect(s.bpm).toBeLessThan(75)
+    expect(s.rmssdMs).toBeGreaterThan(20)
+  })
+
+  it('reads the heart rate inside a window', () => {
+    const beats = Array.from({ length: 20 }, (_, i) => i * 750) // 80 bpm
+    expect(heartRateBetween(beats, 3000, 9000)).toBeCloseTo(80, 5)
+    expect(heartRateBetween(beats, 0, 1000)).toBeNull()
+  })
+})
+
+describe('reactions', () => {
+  const frames = (fn: (ms: number) => number) => {
+    const t = Array.from({ length: 150 }, (_, i) => i * 33)
+    return { t, y: t.map(fn) }
+  }
+
+  it('times a blink after a stimulus', () => {
+    const { t, y } = frames((ms) => (ms >= 2200 && ms < 2400 ? 0.8 : 0.1))
+    const onsets = blinkOnsets(t, y)
+    expect(onsets).toHaveLength(1)
+    const latency = latencyAfter(onsets, 2000)
+    expect(latency).toBeGreaterThanOrEqual(200)
+    expect(latency).toBeLessThan(240)
+  })
+
+  it('ignores a blink that came before the stimulus or far too late', () => {
+    expect(latencyAfter([1900], 2000)).toBeNull()
+    expect(latencyAfter([2000 + CONFIG.reactionMaxMs + 50], 2000)).toBeNull()
+  })
+
+  it('counts one blink for one closure, however long the eyes stay shut', () => {
+    const { t, y } = frames((ms) => (ms >= 1000 && ms < 3000 ? 0.9 : 0.05))
+    expect(blinkOnsets(t, y)).toHaveLength(1)
+  })
+
+  it('sees the eyes move toward the stimulus side', () => {
+    const { t, y } = frames((ms) => (ms >= 2250 ? 0.3 : 0.02))
+    const right = gazeShift(t, y, 2000, 'R')
+    expect(right.toward).toBe(true)
+    expect(right.latencyMs).toBeGreaterThanOrEqual(240)
+    expect(gazeShift(t, y, 2000, 'L').toward).toBe(false)
+  })
+
+  it('reports no shift when the eyes stay still', () => {
+    const { t, y } = frames(() => 0.05)
+    expect(gazeShift(t, y, 2000, 'R').latencyMs).toBeNull()
+  })
+})
+
+describe('decide', () => {
+  const pulse = (() => {
+    const { t, v } = recording({ seconds: 14, bpm: 70, jitterMs: 25, noise: 0.2, amplitude: 1, seed: 7 })
+    return analysePulse(t, v)
+  })()
+  const noPulse = analysePulse(
+    Array.from({ length: 400 }, (_, i) => i * 33),
+    Array.from({ length: 400 }, () => 100),
+  )
+  const stim = (over: Partial<StimulusEvidence>): StimulusEvidence => ({
+    atMs: 0,
+    side: 'L',
+    blinkMs: null,
+    gazeMs: null,
+    gazeToward: false,
+    deviceMs: null,
+    heartRateDelta: null,
+    ...over,
+  })
+
+  it('passes a pulse with two reactions out of three', () => {
+    const v = decide(pulse, [stim({ blinkMs: 180 }), stim({ gazeMs: 220, gazeToward: true }), stim({})])
+    expect(v.pass).toBe(true)
+    expect(v.reactions).toBe(2)
+  })
+
+  it('fails a body with no pulse even when it reacts', () => {
+    const v = decide(noPulse, [stim({ blinkMs: 180 }), stim({ blinkMs: 200 }), stim({ blinkMs: 190 })])
+    expect(v.pass).toBe(false)
+    expect(v.reasons[0]).toMatch(/no pulse/i)
+  })
+
+  it('fails a replay: real pulse, reactions at the wrong moments', () => {
+    const v = decide(pulse, [stim({}), stim({ gazeMs: 300, gazeToward: false }), stim({})])
+    expect(v.pass).toBe(false)
+    expect(v.reasons.join(' ')).toMatch(/wrong way/)
+  })
+
+  it('never requires a heart-rate jump', () => {
+    const calm = decide(pulse, [stim({ blinkMs: 150 }), stim({ blinkMs: 160 }), stim({ blinkMs: 170 })])
+    const jumpy = decide(pulse, [
+      stim({ blinkMs: 150, heartRateDelta: 8 }),
+      stim({ blinkMs: 160, heartRateDelta: 5 }),
+      stim({ blinkMs: 170, heartRateDelta: 6 }),
+    ])
+    expect(calm.pass).toBe(true)
+    expect(jumpy.score).toBeGreaterThan(calm.score)
+  })
+})
+
+describe('skinPulse', () => {
+  /** Skin colour over time: a weak pulse in blood's colour proportions under strong lighting flicker. */
+  function face(seed: number, withPulse: boolean) {
+    const rand = rng(seed)
+    const t: number[] = []
+    const r: number[] = []
+    const g: number[] = []
+    const b: number[] = []
+    let light = 1
+    for (let ms = 0; ms < 14_000; ms += 33.3 + (rand() - 0.5) * 6) {
+      light += 0.004 * gauss(rand) - 0.02 * (light - 1) // lighting and head movement wander together
+      const beat = withPulse ? Math.sin((2 * Math.PI * 1.2 * ms) / 1000 + 0.4 * Math.sin(ms / 1500)) : 0
+      t.push(ms)
+      r.push(light * 150 * (1 + 0.0010 * beat) + 0.05 * gauss(rand))
+      g.push(light * 110 * (1 + 0.0023 * beat) + 0.05 * gauss(rand))
+      b.push(light * 90 * (1 + 0.0016 * beat) + 0.05 * gauss(rand))
+    }
+    return { t, r, g, b }
+  }
+
+  it('finds a pulse that green alone loses under lighting flicker', async () => {
+    const { skinPulse } = await import('./skin')
+    let found = 0
+    let greenFound = 0
+    for (let seed = 1; seed <= 10; seed++) {
+      const f = face(seed, true)
+      const s = skinPulse(f.t, f.r, f.g, f.b)
+      const reading = analysePulse(s.t, s.v)
+      if (reading.present && Math.abs(reading.bpm - 72) < 5) found++
+      if (analysePulse(f.t, f.g).present) greenFound++
+    }
+    expect(found).toBeGreaterThanOrEqual(9)
+    expect(greenFound).toBeLessThan(found)
+  })
+
+  it('does not invent a pulse from lighting flicker alone', async () => {
+    const { skinPulse } = await import('./skin')
+    let invented = 0
+    for (let seed = 1; seed <= 20; seed++) {
+      const f = face(seed, false)
+      const s = skinPulse(f.t, f.r, f.g, f.b)
+      if (analysePulse(s.t, s.v).present) invented++
+    }
+    expect(invented).toBe(0)
+  })
+})

@@ -1,0 +1,87 @@
+# pulse-lab
+
+Working repository for **Pulse**, a proof-of-body CAPTCHA (Deutsche Bank HackITall 2026). This is
+the messy one. The tidy `pulse` repository is built from it at the code freeze.
+
+Pulse tests what a person cannot help doing. It reads a pulse, fires a flash and a beep at a moment
+and on a side nobody can predict, and checks that eyes and heart answer within human reflex time.
+The claim is "faking this needs a body", never "AI cannot fake this".
+
+## Run it
+
+```
+cd web
+npm install
+cp .env.example .env.local     # then fill in the three values below
+npm run dev                    # http://localhost:5173
+npm test
+```
+
+`.env.local` (never committed):
+
+```
+SERVER_SECRET=any-long-random-string
+DEVICE_KEY=the-same-key-that-is-flashed-into-the-device
+VITE_DEV_DEVICE_KEY=the-same-key-again     # dev only: lets the stand-in device sign
+```
+
+Use Chrome or Edge on the laptop. A phone needs the deployed https address: browsers give a page
+no camera over plain http, except on localhost.
+
+## The screens
+
+| Address | What it is |
+|---|---|
+| `/#/` | Landing page |
+| `/#/verify?level=quick` | Quick check: camera only, verdict decided in the browser |
+| `/#/verify?level=strong` | Strong check: the device measures, decides and signs |
+| `/#/phone` | Opened on a phone from the QR code: fingertip pulse sensor |
+| `/#/bank` | Demo bank that asks for a living signature before a large payment |
+
+In `npm run dev` the strong check offers two stand-in devices ("Simulated device" and "Simulated,
+sensor empty") so the screen can be worked on without the hardware. They do not exist in the
+deployed site.
+
+## Where things are
+
+```
+web/src/signal/      the maths: filters, beat detection, reactions, verdict. Pure functions, tested.
+web/src/signal/config.ts   EVERY threshold. Tune here at the venue, nowhere else.
+web/src/sensors/     camera face tracker, phone finger sensor, phone pairing, device link
+web/src/session/     one run of the check, start to server answer
+web/src/screens/     the four screens
+web/server/core.ts   challenge, verify, siteverify. No database: everything is signed and handed back.
+web/api/             the three Vercel functions (thin wrappers over server/core.ts)
+web/public/attackers/  the simulated attackers' recordings (see the README there)
+device/PROTOCOL.md   the messages between the browser and the Pulse device
+```
+
+## State on 2026-12-05, 14:15
+
+Checked in a browser on one laptop:
+- Strong check with the stand-in device: signed verdict accepted, bank approves the payment.
+- Forged verdict (the "change the device's verdict" switch): the server rejects it.
+- Quick check on a real webcam: runs to a verdict; blinks and eye movements were detected.
+
+Not working or not checked yet:
+- **The face pulse did not read** on two casual tries with a person who was not sitting still.
+  It needs a still, evenly lit face and threshold tuning. Until then a real person fails the
+  quick check on "no pulse". Use the phone finger sensor as the pulse source to compare.
+- The phone finger sensor and the phone pairing have never run on a phone.
+- The USB device link has never met a real board. No firmware exists yet.
+- The eye-direction sign (`gazeSign` in config.ts) is derived from the tracker's documentation, not
+  yet confirmed on a face: look left and right on purpose and check the evidence rows.
+- Nothing is deployed.
+
+## Deploy (Vercel)
+
+Import the repository in Vercel with **Root Directory = `web`**, framework preset Vite. Set the
+environment variables `SERVER_SECRET` and `DEVICE_KEY` (not the `VITE_` one). The files in
+`web/api/` become the functions.
+
+## Rules
+
+- No secrets in git. The device key lives in `.env.local`, in Vercel's settings and in the
+  device's own git-ignored secrets file.
+- Simulated attackers are always labelled as simulated, on screen and on stage.
+- Raw frames and pulse samples never go to the server. If a change would send them, stop and talk.

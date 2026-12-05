@@ -1,0 +1,24 @@
+node_modules/
+dist/
+.vercel/
+.env
+.env.*
+!.env.example
+.claude/
+CLAUDE.md
+.playwright-mcp/
+
+# Copied from node_modules by `npm run assets`
+web/public/mediapipe/
+
+# The device key. Copy secrets.example.h to secrets.h and fill it in.
+firmware/include/secrets.h
+device/secrets.env
+.pio/
+__pycache__/
+*.pyc
+.venv/
+
+# Raw attacker footage stays out of git; put the files in web/public/attackers/ by hand.
+web/public/attackers/*
+!web/public/attackers/README.md
