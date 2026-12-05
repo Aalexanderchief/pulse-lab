@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pupilResponse, pupilSize } from './pupil'
+import { flashStrength, pupilEdgeFit, pupilPhases, pupilResponse, pupilSize } from './pupil'
 
 const SIDE = 48
 const IRIS = 18 // iris radius in patch pixels
@@ -51,6 +51,94 @@ describe('pupilSize', () => {
     const m = pupilSize(eye(0.45, { iris: 28, dark: 22 }), SIDE, IRIS)
     expect(m.size).toBeNull()
     expect(m.reason).toMatch(/alike/)
+  })
+})
+
+/** The drawn eye, plus what a real one adds: a big reflection, an upper lid, camera noise. */
+function realEye(
+  pupil: number,
+  o: { reflection?: [number, number, number, number]; lid?: number; noise?: number; seed?: number } = {},
+): Float32Array {
+  const out = eye(pupil)
+  const c = (SIDE - 1) / 2
+  let s = o.seed ?? 3
+  const rand = () => (s = (s * 9301 + 49297) % 233280) / 233280
+  for (let y = 0; y < SIDE; y++) {
+    for (let x = 0; x < SIDE; x++) {
+      const i = y * SIDE + x
+      if (o.reflection) {
+        const [rx, ry, w, h] = o.reflection // offset from the centre and size, in pixels
+        if (x >= c + rx && x < c + rx + w && y >= c + ry && y < c + ry + h) out[i] = 250
+      }
+      if (o.lid !== undefined && y < c - o.lid * IRIS) out[i] = 190 // skin from above, down to `lid` iris radii above the centre
+      if (o.noise) {
+        // Roughly normal: the sum of three uniforms.
+        out[i] += o.noise * (rand() + rand() + rand() - 1.5) * 2
+      }
+    }
+  }
+  return out
+}
+
+describe('pupilEdgeFit', () => {
+  it('measures the pupil as a share of the iris', () => {
+    for (const p of [0.25, 0.35, 0.45, 0.55]) {
+      const m = pupilEdgeFit(eye(p), SIDE, IRIS)
+      expect(m.size, m.reason).not.toBeNull()
+      expect(m.size!).toBeGreaterThan(p - 0.02)
+      expect(m.size!).toBeLessThan(p + 0.02)
+    }
+  })
+
+  it('moves with a change of a quarter of a pixel', () => {
+    const a = pupilEdgeFit(eye(0.4), SIDE, IRIS).size!
+    const b = pupilEdgeFit(eye(0.4 - 0.25 / IRIS), SIDE, IRIS).size!
+    expect(a - b).toBeGreaterThan(0.1 / IRIS)
+    expect(a - b).toBeLessThan(0.4 / IRIS)
+  })
+
+  it('is not fooled by a big reflection of the screen inside the pupil, where the area measure is', () => {
+    // The white screen mirrored on the cornea: a bright block over part of the pupil.
+    const lit = realEye(0.45, { reflection: [-4, -5, 7, 5] })
+    const fit = pupilEdgeFit(lit, SIDE, IRIS)
+    expect(fit.size, fit.reason).not.toBeNull()
+    expect(Math.abs(fit.size! - 0.45)).toBeLessThan(0.02)
+    const area = pupilSize(lit, SIDE, IRIS)
+    expect(Math.abs(area.size! - 0.45)).toBeGreaterThan(Math.abs(fit.size! - 0.45))
+  })
+
+  it('leaves out the edge a reflection sits on, and still fits the rest', () => {
+    const m = pupilEdgeFit(realEye(0.4, { reflection: [5, -2, 4, 4] }), SIDE, IRIS)
+    expect(m.size, m.reason).not.toBeNull()
+    expect(Math.abs(m.size! - 0.4)).toBeLessThan(0.02)
+  })
+
+  it('copes with the upper lid over the top of the iris', () => {
+    const m = pupilEdgeFit(realEye(0.4, { lid: 0.5 }), SIDE, IRIS)
+    expect(m.size, m.reason).not.toBeNull()
+    expect(Math.abs(m.size! - 0.4)).toBeLessThan(0.025)
+  })
+
+  it('jitters less than the area measure on a noisy camera', () => {
+    const fits: number[] = []
+    const areas: number[] = []
+    for (let seed = 1; seed <= 40; seed++) {
+      const img = realEye(0.4, { noise: 8, seed })
+      fits.push(pupilEdgeFit(img, SIDE, IRIS).size!)
+      areas.push(pupilSize(img, SIDE, IRIS).size!)
+    }
+    const sd = (x: number[]) => {
+      const m = x.reduce((a, b) => a + b, 0) / x.length
+      return Math.sqrt(x.reduce((a, b) => a + (b - m) ** 2, 0) / x.length)
+    }
+    expect(fits.every(Number.isFinite)).toBe(true)
+    expect(sd(fits)).toBeLessThan(0.01)
+    console.info(`noise 8: edge fit sd ${sd(fits).toFixed(4)}, area sd ${sd(areas).toFixed(4)}`)
+  })
+
+  it('gives up when iris and pupil look alike', () => {
+    const m = pupilEdgeFit(eye(0.45, { iris: 28, dark: 22 }), SIDE, IRIS)
+    expect(m.size).toBeNull()
   })
 })
 
@@ -111,5 +199,75 @@ describe('pupilResponse', () => {
   it('needs the eyes measured before the flash', () => {
     const { t, v } = run(reflex, 0.004, [-600, 0])
     expect(pupilResponse(t, v, FLASH).reason).toMatch(/before the flash/)
+  })
+})
+
+describe('pupilPhases', () => {
+  const FLASH = 3_000
+  function run(shape: (d: number) => number, jitter = 0.004) {
+    const t: number[] = []
+    const v: number[] = []
+    let s = 11
+    for (let x = 0; x <= 6_500; x += 33) {
+      s = (s * 9301 + 49297) % 233280
+      t.push(x)
+      v.push(shape(x - FLASH) + jitter * (s / 233280 - 0.5) * 2)
+    }
+    return { t, v }
+  }
+
+  it('a real pupil is still smaller after the light goes off', () => {
+    // Shrinks from 300 ms, smallest around 900 ms, widens again over two seconds.
+    const real = (d: number) => (d < 300 ? 0.5 : d < 900 ? 0.5 - 0.06 * ((d - 300) / 600) : 0.44 + 0.06 * Math.min(1, (d - 900) / 2_000))
+    const { t, v } = run(real)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.seen).toBe(true)
+    expect(p.after.drop!).toBeGreaterThan(0.05)
+    expect(p.after.recovered).toBe(true)
+  })
+
+  it('a camera fooled by the light: smaller only while the screen is white', () => {
+    const fooled = (d: number) => (d >= 100 && d < 600 ? 0.43 : 0.5)
+    const { t, v } = run(fooled)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.lit.seen).toBe(true)
+    expect(p.after.seen).toBe(false)
+  })
+
+  it('a noisy webcam (2–3% jitter a frame) still sees a real pupil, and not a photo', () => {
+    // As in the recordings: the pupil about 6% smaller after the light, back within two seconds.
+    const real = (d: number) => (d < 300 ? 0.5 : d < 900 ? 0.5 - 0.035 * ((d - 300) / 600) : 0.465 + 0.035 * Math.min(1, (d - 900) / 1_200))
+    const live = run(real, 0.02)
+    expect(pupilPhases(live.t, live.v, FLASH, 500).after.seen).toBe(true)
+    const photo = run(() => 0.5, 0.02)
+    expect(pupilPhases(photo.t, photo.v, FLASH, 500).after.seen).toBe(false)
+  })
+
+  it('a phone that moved: smaller after the light, but it stays that way', () => {
+    const moved = (d: number) => (d < 700 ? 0.5 : 0.46)
+    const { t, v } = run(moved)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.drop!).toBeGreaterThan(0.05)
+    expect(p.after.recovered).toBe(false)
+    expect(p.after.seen).toBe(false)
+  })
+
+  it('a photo: no change in either phase', () => {
+    const { t, v } = run(() => 0.5)
+    const p = pupilPhases(t, v, FLASH, 1_000)
+    expect(p.lit.seen).toBe(false)
+    expect(p.after.seen).toBe(false)
+  })
+})
+
+describe('flashStrength', () => {
+  const t = Array.from({ length: 90 }, (_, i) => i * 33)
+  it('reads how much brighter the face got while the screen was white', () => {
+    const skin = t.map((x) => (x >= 1_000 && x < 1_500 ? 120 : 100))
+    expect(flashStrength(t, skin, 1_000, 500)).toBeCloseTo(0.2, 5)
+  })
+  it('leaves out frames without a face, and gives NaN when too few are left', () => {
+    const skin = t.map((x) => (x < 1_000 ? NaN : 120))
+    expect(flashStrength(t, skin, 1_000, 500)).toBeNaN()
   })
 })

@@ -21,8 +21,10 @@
   --shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 12px 32px rgb(0 0 0 / 6%);
   --radius: 14px;
   --muted: #b9bbc0; /* the idle wave line (read by Wave.tsx) */
-  --sans: 'Manrope Variable', 'Manrope', 'Segoe UI', system-ui, -apple-system, sans-serif;
-  --mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Consolas, monospace;
+  --sans:
+    "Manrope Variable", "Manrope", "Segoe UI", system-ui, -apple-system,
+    sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   color-scheme: light;
 }
@@ -426,8 +428,20 @@ input.address {
   width: 100%;
   height: 80px;
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
-  mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent,
+    #000 15%,
+    #000 85%,
+    transparent
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent,
+    #000 15%,
+    #000 85%,
+    transparent
+  );
 }
 
 .heartline svg {
@@ -651,7 +665,7 @@ input.address {
 
 /* The progress ring: a conic fill masked down to a thin band around the oval. */
 @property --p {
-  syntax: '<angle>';
+  syntax: "<angle>";
   inherits: false;
   initial-value: 0deg;
 }
@@ -1020,7 +1034,7 @@ input.address {
 
 .evidence .hit strong::before,
 .evidence .miss strong::before {
-  content: '';
+  content: "";
   display: inline-block;
   width: 7px;
   height: 7px;
@@ -1032,6 +1046,32 @@ input.address {
 
 .evidence .miss strong::before {
   background: var(--pulse);
+}
+
+.pupil-curve {
+  flex-basis: 100%;
+  max-width: 100%;
+  height: auto;
+  margin-top: 4px;
+}
+.pupil-curve-flash {
+  fill: var(--line);
+  opacity: 0.6;
+}
+.pupil-curve-base {
+  stroke: var(--text-muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.5;
+}
+.pupil-curve-line {
+  fill: none;
+  stroke: var(--pulse);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+.pupil-curve-line.hit {
+  stroke: var(--good);
 }
 
 .verdict {
@@ -1085,7 +1125,7 @@ input.address {
 }
 
 .verdict li::before {
-  content: '—';
+  content: "—";
   margin-right: 8px;
   color: var(--faint);
 }
@@ -1192,7 +1232,7 @@ input.address {
 }
 
 .privacy-title::after {
-  content: '';
+  content: "";
   width: 8px;
   height: 8px;
   border-right: 2px solid var(--text-muted);
@@ -1490,7 +1530,6 @@ input.address {
   .actions .big {
     width: 100%;
   }
-
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1685,5 +1724,453 @@ input.address {
   .lab-grid {
     grid-template-columns: 1fr;
     padding: 0 16px;
+  }
+}
+
+.lab-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.lab-table th {
+  text-align: left;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.lab-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* "3, 2, 1" before a check or a series of flashes. */
+.cam-countdown,
+.lab-countdown {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: clamp(5rem, 14vw, 9rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  text-shadow: 0 4px 30px rgb(0 0 0 / 45%);
+  pointer-events: none;
+  z-index: 5;
+  animation: countdown-tick 1s var(--ease) both;
+}
+.lab-countdown {
+  position: fixed;
+  z-index: 40;
+  /* Small and dim: the screen's brightness must not change before a flash. */
+  font-size: 2.2rem;
+  color: rgb(255 255 255 / 45%);
+  text-shadow: none;
+  place-items: start center;
+  padding-top: 18vh;
+}
+@keyframes countdown-tick {
+  from {
+    opacity: 0;
+    transform: scale(1.4);
+  }
+  30% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0.85;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cam-countdown,
+  .lab-countdown {
+    animation: none;
+  }
+}
+
+/* The check screen fits the window: nothing scrolls, on any screen. Every size here is relative:
+   vh/vw/% follow the window, rem follows the reader's text size; no fixed pixels. The camera and the
+   panel share the height between the top bar and the privacy bar; only the list of what was seen
+   may scroll inside the panel, on a very short window. */
+.verify {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  padding-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.verify .topbar {
+  flex: none;
+  max-width: 92vw;
+  padding: clamp(0.5rem, 2vh, 1.25rem) 0;
+}
+
+.verify .stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 92vw;
+  max-width: 92vw;
+  padding: 0;
+  align-items: stretch;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(1rem, 2.4vw, 2rem);
+}
+
+.verify .cam {
+  aspect-ratio: auto;
+  max-height: none;
+  height: 100%;
+  min-height: 0;
+  border-radius: clamp(1rem, 2.4vmin, 1.75rem);
+}
+
+.verify .cam-oval {
+  width: auto;
+  height: 72%;
+  aspect-ratio: 4 / 5;
+  max-width: 86%;
+}
+
+.verify .panel {
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: clamp(1rem, 2.4vmin, 1.75rem);
+  padding: clamp(1rem, 3vh, 2rem) clamp(1.1rem, 2.4vw, 2rem);
+  gap: clamp(0.6rem, 2.2vh, 1.5rem);
+}
+
+.verify .panel > * {
+  flex: none;
+}
+
+.verify .headline h1 {
+  font-size: clamp(1.4rem, min(3.2vw, 4.6vh), 2.6rem);
+}
+
+.verify .headline p {
+  font-size: clamp(0.85rem, 1.9vh, 1.02rem);
+}
+
+.verify .pulse {
+  border-radius: clamp(0.8rem, 2vmin, 1.4rem);
+  padding: clamp(0.6rem, 1.6vh, 1rem) clamp(0.8rem, 1.4vw, 1.1rem);
+}
+
+.verify .bpm {
+  font-size: clamp(2.2rem, min(7vw, 8vh), 5.6rem);
+}
+
+.verify .wave {
+  height: clamp(2.2rem, 8vh, 5rem);
+  margin-top: 1vh;
+}
+
+.verify .pulse-compact {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.25rem 1rem;
+}
+
+.verify .pulse-compact .pulse-head {
+  display: none;
+}
+
+.verify .pulse-compact .bpm {
+  font-size: clamp(1.8rem, 5vh, 2.8rem);
+}
+
+.verify .pulse-compact .bpm-row {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.verify .pulse-compact .caption {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.verify .verdict {
+  border-radius: clamp(0.8rem, 2vmin, 1.4rem);
+  padding: clamp(0.8rem, 2.4vh, 1.4rem) clamp(1rem, 2vw, 1.5rem);
+}
+
+.verify .verdict h1 {
+  font-size: clamp(1.3rem, min(3vw, 4.2vh), 2.3rem);
+}
+
+.verify .verdict-icon {
+  width: clamp(2.4rem, 6vh, 3.4rem);
+  height: clamp(2.4rem, 6vh, 3.4rem);
+}
+
+.verify .verdict ul {
+  font-size: clamp(0.8rem, 1.7vh, 0.9rem);
+  margin-top: 0.4rem;
+  padding-top: 0.5rem;
+}
+
+/* After a check, what was seen covers the camera picture: the camera's job is done, and the panel
+   keeps only the verdict. */
+.verify .cam-evidence {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 1.6vh;
+  padding: clamp(1rem, 3vh, 1.75rem) clamp(1rem, 2vw, 1.5rem);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  backdrop-filter: blur(1.2rem);
+  animation: rise 0.45s var(--ease) both;
+}
+
+.verify .cam-evidence h2 {
+  flex: none;
+  font-size: clamp(1rem, 2.4vh, 1.25rem);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.verify .cam-evidence .evidence {
+  flex: 1 1 auto;
+  font-size: clamp(0.78rem, 1.8vh, 0.9rem);
+  gap: 1vh;
+}
+
+.verify .cam-evidence .pupil-curve {
+  width: 100%;
+  height: clamp(1.8rem, 6vh, 3.4rem);
+}
+
+.verify .pupil-curve * {
+  vector-effect: non-scaling-stroke;
+}
+
+/* What was seen: the one part allowed to shrink, scrolling inside the panel if it must. */
+.verify .evidence {
+  flex: 0 1 auto;
+  min-height: 3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  align-content: start;
+}
+
+.verify .evidence li {
+  padding: 0.45rem 0.75rem;
+}
+
+/* The privacy bar: one line at the bottom; opened, it unfolds upward over the page. */
+.verify .privacy {
+  flex: none;
+  position: relative;
+  width: 92vw;
+  max-width: 92vw;
+  margin: clamp(0.5rem, 1.6vh, 1rem) auto;
+}
+
+.verify .privacy summary {
+  padding: clamp(0.5rem, 1.4vh, 0.9rem) clamp(1rem, 2vw, 1.4rem);
+}
+
+.verify .privacy-body {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 1vh);
+  max-height: 55vh;
+  overflow-y: auto;
+  padding: 1.1rem 1.4rem;
+  background: var(--card);
+  border-radius: clamp(0.8rem, 2vmin, 1.25rem);
+  box-shadow: var(--shadow);
+  z-index: 5;
+}
+
+/* Wide screens: the content keeps a readable width instead of stretching edge to edge. */
+@media (min-aspect-ratio: 16 / 10) and (min-width: 1400px) {
+  .verify .topbar,
+  .verify .stage,
+  .verify .privacy {
+    width: min(92vw, 150vh);
+    max-width: min(92vw, 150vh);
+  }
+}
+
+/* Tall, narrow screens (phones, tablets upright): camera on top, panel below. */
+@media (max-aspect-ratio: 4 / 5), (max-width: 760px) {
+  .verify .stage {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 36fr) minmax(0, 64fr);
+    gap: 1.5vh;
+  }
+
+  .verify .panel {
+    overflow-y: auto;
+    gap: 1.6vh;
+  }
+
+  .verify .steps {
+    display: none;
+  }
+
+  .verify .headline {
+    gap: 0.6vh;
+  }
+
+  .verify .headline h1 {
+    font-size: clamp(1.3rem, 6vw, 2rem);
+  }
+
+  .verify .headline p {
+    font-size: clamp(0.8rem, 3.6vw, 0.95rem);
+    line-height: 1.45;
+  }
+
+  /* The pulse on one row, its wave thin underneath. */
+  .verify .pulse {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.4vh 1rem;
+  }
+
+  .verify .pulse .pulse-head {
+    display: none;
+  }
+
+  .verify .pulse .bpm {
+    font-size: clamp(1.8rem, 9vw, 2.8rem);
+  }
+
+  .verify .pulse .bpm-row {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .verify .pulse .caption {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .verify .pulse .wave {
+    grid-column: 1 / -1;
+    height: clamp(1.6rem, 5vh, 3rem);
+    margin-top: 0;
+  }
+
+  .verify .checks {
+    gap: 0.4rem;
+  }
+
+  .verify .check-item {
+    font-size: 0.78rem;
+    padding: 0.25rem 0.7rem 0.25rem 0.25rem;
+  }
+
+  .verify .check-item .marker-dot {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+}
+
+/* Results on a stacked screen: the verdict takes the height it needs, the evidence the rest. */
+@media (max-aspect-ratio: 4 / 5), (max-width: 760px) {
+  .verify.results .stage {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .verify.results .cam-evidence {
+    gap: 1vh;
+  }
+
+  .verify.results .cam-evidence .evidence {
+    gap: 0.7vh;
+  }
+
+  .verify.results .evidence li {
+    padding: 0.35rem 0.7rem;
+  }
+
+  .verify.results .cam-evidence .pupil-curve {
+    height: clamp(1.4rem, 3.4vh, 2.4rem);
+  }
+}
+
+@media (max-width: 600px) {
+  .verify .privacy-counts span:not(:first-child) {
+    display: none;
+  }
+
+  /* Phones, before a check: the pulse card and the chips are empty until it runs. */
+  .verify.phase-idle .pulse,
+  .verify.phase-idle .checks {
+    display: none;
+  }
+
+  /* Phones: the verdict says pass or fail; the list above gives the pulse, each instruction and each
+     flash, so the verdict's own reasons, the pulse card and the curves give way. */
+  .verify.results .pulse,
+  .verify.results .pupil-curve,
+  .verify.results .verdict ul {
+    display: none;
+  }
+
+  .verify.results .verdict-icon {
+    width: 2.2rem;
+    height: 2.2rem;
+    font-size: 1.2rem;
+  }
+}
+
+/* Quick check, after the instructions: a dot just under the camera to look at while the flashes come.
+   Above the white flash too, so the eyes stay on it; the pupils face the camera and the head stays still. */
+.look-dot {
+  position: fixed;
+  top: clamp(0.4rem, 1.2vh, 0.9rem);
+  left: 50%;
+  width: clamp(0.8rem, 1.6vmin, 1.2rem);
+  aspect-ratio: 1;
+  margin-left: calc(clamp(0.8rem, 1.6vmin, 1.2rem) / -2);
+  border-radius: 50%;
+  background: var(--pulse);
+  box-shadow:
+    0 0 0 0.2rem #fff,
+    0 0 0 0.3rem rgb(0 0 0 / 25%);
+  z-index: 51;
+  pointer-events: none;
+  animation: look-dot 1.6s ease-in-out infinite;
+}
+
+@keyframes look-dot {
+  50% {
+    box-shadow:
+      0 0 0 0.2rem #fff,
+      0 0 0 0.3rem rgb(0 0 0 / 25%),
+      0 0 0 1rem rgb(255 90 110 / 18%);
+  }
+}
+
+/* Nothing else up there while the eyes should be on the dot (on a phone the dot sits where the level switch is). */
+.verify.look-here .topbar .seg {
+  visibility: hidden;
+}
+
+.look-prompt .cam-prompt-icon {
+  font-weight: 900;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .look-dot {
+    animation: none;
   }
 }

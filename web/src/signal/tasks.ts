@@ -2,7 +2,7 @@
 // A recording cannot know which instructions will come, or when. Pure functions over the frames.
 import { CONFIG } from './config'
 import { median } from './filters'
-import { blinkOnsets } from './reactions'
+import { blinkOnsetsEyes } from './reactions'
 
 export type TaskKind = 'blink' | 'left' | 'right' | 'nod' | 'tilt'
 
@@ -29,6 +29,9 @@ export const TASK_NAME: Record<TaskKind, string> = {
 export interface PoseFrames {
   t: readonly number[]
   blink: readonly number[]
+  /** Each eye's closure, when known (the subject's right, then left). */
+  blinkR?: readonly number[]
+  blinkL?: readonly number[]
   yaw: readonly number[]
   pitch: readonly number[]
   roll: readonly number[]
@@ -95,7 +98,7 @@ export function judgeTask(kind: TaskKind, f: PoseFrames, atMs: number): TaskResu
   if (frames.length === 0) return fail(kind, atMs, 'no face seen')
 
   if (kind === 'blink') {
-    const blinks = blinkOnsets(f.t, f.blink).filter((b) => b - atMs >= CONFIG.taskMinMs && b - atMs <= CONFIG.taskWindowMs)
+    const blinks = blinkOnsetsEyes(f.t, f.blink, f.blinkR, f.blinkL).filter((b) => b - atMs >= CONFIG.taskMinMs && b - atMs <= CONFIG.taskWindowMs)
     if (blinks.length >= CONFIG.taskBlinks) {
       return pass(kind, atMs, blinks[0] - atMs, `${blinks.length} blinks, first after ${Math.round(blinks[0] - atMs)} ms`)
     }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CONFIG } from './config'
 import { analysePulse, heartRateBetween, intervalStats } from './peaks'
-import { blinkOnsets, gazeShift, latencyAfter } from './reactions'
+import { blinkOnsets, blinkOnsetsEyes, gazeShift, latencyAfter, outside } from './reactions'
 import { decide, type StimulusEvidence } from './verdict'
 
 /** Small seeded random source so a failing test fails the same way every run. */
@@ -115,6 +115,15 @@ describe('reactions', () => {
     return { t, y: t.map(fn) }
   }
 
+  it('does not take a blink that "Blink twice" asked for as a reaction to a flash', () => {
+    // The instruction is on screen from 1000 to 4800 ms; its second blink lands 250 ms after a flash at 2000.
+    const onsets = [1600, 2250, 5300]
+    expect(latencyAfter(onsets, 2000)).toBe(250)
+    expect(latencyAfter(outside(onsets, [[1000, 4800]]), 2000)).toBeNull()
+    // A startled blink after the instruction is over still counts.
+    expect(latencyAfter(outside(onsets, [[1000, 4800]]), 5000)).toBe(300)
+  })
+
   it('times a blink after a stimulus', () => {
     const { t, y } = frames((ms) => (ms >= 2200 && ms < 2400 ? 0.8 : 0.1))
     const onsets = blinkOnsets(t, y)
@@ -127,6 +136,37 @@ describe('reactions', () => {
   it('ignores a blink that came before the stimulus or far too late', () => {
     expect(latencyAfter([1900], 2000)).toBeNull()
     expect(latencyAfter([2000 + CONFIG.reactionMaxMs + 50], 2000)).toBeNull()
+  })
+
+  it('sees a weak blink that peaks well under 0.5, as many real ones do', () => {
+    // From a recording: resting near 0.1, blinks peaking at 0.35.
+    const { t, y } = frames((ms) => (ms >= 2200 && ms < 2330 ? 0.35 : 0.1))
+    expect(latencyAfter(blinkOnsets(t, y), 2000)).not.toBeNull()
+  })
+
+  it('does not take a face that rests high (0.3) and wobbles for blinks', () => {
+    const { t, y } = frames((ms) => 0.3 + 0.05 * Math.sin(ms / 70))
+    expect(blinkOnsets(t, y)).toHaveLength(0)
+  })
+
+  it('sees both blinks of a quick "blink twice"', () => {
+    const { t, y } = frames((ms) => ((ms >= 2000 && ms < 2130) || (ms >= 2400 && ms < 2530) ? 0.45 : 0.1))
+    expect(blinkOnsets(t, y)).toHaveLength(2)
+  })
+
+  it("sees a blink in one eye that the other eye's high resting level would hide", () => {
+    // The right eye rests at 0.35 and barely moves; the left rests at 0.1 and closes to 0.4.
+    const { t } = frames(() => 0)
+    const right = t.map(() => 0.35)
+    const left = t.map((ms) => (ms >= 2200 && ms < 2330 ? 0.4 : 0.1))
+    const combined = t.map((_, i) => Math.max(right[i], left[i]))
+    expect(blinkOnsets(t, combined)).toHaveLength(0)
+    expect(blinkOnsetsEyes(t, combined, right, left)).toHaveLength(1)
+  })
+
+  it('counts a blink of both eyes once', () => {
+    const { t, y } = frames((ms) => (ms >= 2200 && ms < 2330 ? 0.8 : 0.1))
+    expect(blinkOnsetsEyes(t, y, y, y.map((v, i) => (i % 2 ? v : v * 0.98)))).toHaveLength(1)
   })
 
   it('counts one blink for one closure, however long the eyes stay shut', () => {
@@ -185,6 +225,35 @@ describe('decide', () => {
     const v = decide(pulse, [stim({}), stim({ gazeMs: 300, gazeToward: true }), stim({})])
     expect(v.pass).toBe(false)
     expect(v.reasons.join(' ')).toMatch(/only 0 of 3/)
+  })
+
+  const pupil = (drop: number, recovered: boolean): StimulusEvidence['pupil'] => ({
+    base: 0.4,
+    lit: { seen: false, drop: 0, ratio: 0 },
+    after: { seen: drop >= 0.03 && recovered, drop, ratio: drop * 100, recovered, lateDrop: recovered ? 0 : drop },
+  })
+
+  it('takes a pupil that shrank and widened again as a reaction, without a blink', () => {
+    const v = decide(pulse, [stim({ pupil: pupil(0.06, true) }), stim({ pupil: pupil(0.01, true) })])
+    expect(v.pass, v.reasons.join('; ')).toBe(true)
+    expect(v.reactions).toBe(1)
+    expect(v.reasons.join(' ')).toContain('Pupils shrank and widened again after 1 of 2 flashes')
+  })
+
+  it('fails a screen held up to the camera: its pupil shrinks but never widens again', () => {
+    const v = decide(pulse, [stim({ pupil: pupil(0.05, false) }), stim({ pupil: pupil(0.0, true) })])
+    expect(v.pass).toBe(false)
+    expect(v.reasons.join(' ')).toContain('No pupil reflex after any of 2 flashes')
+  })
+
+  it('says when the flash barely reached the eyes, from how much it lit the face', () => {
+    const bright = decide(pulse, [stim({ pupil: pupil(0.01, true), flashStrength: 0.05 }), stim({ pupil: pupil(0.0, true), flashStrength: 0.07 })])
+    expect(bright.reasons.join(' ')).toContain('only 5% brighter, so the screen barely reached your eyes')
+    const dim = decide(pulse, [stim({ pupil: pupil(0.01, true), flashStrength: 0.2 }), stim({ pupil: pupil(0.0, true), flashStrength: 0.24 })])
+    expect(dim.reasons.join(' ')).not.toContain('barely reached')
+    // A pupil that did react needs no advice.
+    const seen = decide(pulse, [stim({ pupil: pupil(0.06, true), flashStrength: 0.05 }), stim({ flashStrength: 0.05 })])
+    expect(seen.reasons.join(' ')).not.toContain('barely reached')
   })
 
   it('never requires a heart-rate jump', () => {

@@ -7,15 +7,55 @@ export type Side = 'L' | 'R'
 export function blinkOnsets(t: readonly number[], score: readonly number[]): number[] {
   const onsets: number[] = []
   let open = true
+  let reopenAt = 0
+  let from = 0
   for (let i = 0; i < t.length; i++) {
-    if (open && score[i] >= CONFIG.blinkHigh) {
-      onsets.push(t[i])
+    // The resting level: a low percentile of the stretch before, leaving out the last 100 ms.
+    while (from < i && t[from] < t[i] - CONFIG.blinkBaselineMs) from++
+    const before: number[] = []
+    for (let j = from; j < i && t[j] < t[i] - 100; j++) before.push(score[j])
+    // Until the resting level is known, only an unmistakable closure counts.
+    let rest: number = CONFIG.blinkHigh
+    if (before.length >= 5) {
+      before.sort((a, b) => a - b)
+      rest = before[Math.floor(CONFIG.blinkBaselineQuantile * (before.length - 1))]
+    }
+    const shut = Math.min(CONFIG.blinkHigh, Math.max(CONFIG.blinkMinPeak, rest + CONFIG.blinkRise))
+    if (open && score[i] >= shut) {
+      if (onsets.length === 0 || t[i] - onsets[onsets.length - 1] >= CONFIG.blinkRefractoryMs) onsets.push(t[i])
       open = false
-    } else if (!open && score[i] <= CONFIG.blinkLow) {
+      reopenAt = (rest + shut) / 2
+    } else if (!open && score[i] <= reopenAt) {
       open = true
     }
   }
   return onsets
+}
+
+/**
+ * Blinks from each eye's own score when the tracker gives them, merged: one eye's high resting level
+ * cannot hide the other eye's closing (about 15% more blinks found in a #/pupil recording, every one
+ * confirmed by both pupils vanishing). Falls back to the combined score for older recordings.
+ */
+export function blinkOnsetsEyes(
+  t: readonly number[],
+  combined: readonly number[],
+  right?: readonly number[],
+  left?: readonly number[],
+): number[] {
+  if (!right || !left || right.length !== t.length || left.length !== t.length) return blinkOnsets(t, combined)
+  const all = [...blinkOnsets(t, right), ...blinkOnsets(t, left)].sort((a, b) => a - b)
+  const merged: number[] = []
+  for (const at of all) if (merged.length === 0 || at - merged[merged.length - 1] >= CONFIG.blinkRefractoryMs) merged.push(at)
+  return merged
+}
+
+/**
+ * The events outside the given [from, to] windows. Blinks made while "Blink twice" is on screen were
+ * asked for: they say nothing about a flash, so they never count as a reaction to one.
+ */
+export function outside(eventsMs: readonly number[], windows: readonly (readonly [number, number])[]): number[] {
+  return eventsMs.filter((e) => !windows.some(([from, to]) => e >= from && e <= to))
 }
 
 /** Delay from the stimulus to the first event inside the reaction window; null when none. */

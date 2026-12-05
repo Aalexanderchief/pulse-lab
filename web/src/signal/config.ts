@@ -13,9 +13,15 @@ export const CONFIG = {
   maxBpmDisagreement: 0.15, // beats counted against the spectrum's peak
   pulseWindowMs: 12_000,
 
-  // Blink
-  blinkHigh: 0.5,
-  blinkLow: 0.3,
+  // Blink: the tracker's eye-closure score (0 open, 1 shut). Its resting level differs from face to face
+  // (0.1 for some, near 0.3 for others) and many real blinks peak at only 0.3 to 0.5. So a blink is a
+  // jump above the face's own resting level, not a fixed level (tuned on recordings from #/pupil).
+  blinkRise: 0.15, // above the resting level by at least this ...
+  blinkMinPeak: 0.3, // ... and at least this high ...
+  blinkHigh: 0.5, // ... though reaching this always counts, whatever the resting level
+  blinkBaselineMs: 1_500, // the resting level: a low percentile of this stretch before ...
+  blinkBaselineQuantile: 0.25, // (low, so the blink before in a "blink twice" does not raise it)
+  blinkRefractoryMs: 200, // two closures closer than this are one blink seen twice
   // Measured from the stimulus to the blink as the camera sees it, so it includes camera delay.
   reactionMinMs: 60,
   reactionMaxMs: 700,
@@ -40,7 +46,8 @@ export const CONFIG = {
   nodThreshold: 0.07, // change in pitch (share of the eyes-to-chin distance)
   tiltThresholdDeg: 10,
 
-  // Pupil light reflex (experiment: not part of the verdict yet). Sizes are pupil radius / iris radius.
+  // Pupil light reflex: after a flash a real pupil shrinks, then widens again. Sizes are pupil radius / iris radius.
+  // The check judges it by the two phases below; the #/pupil lab shows every number.
   pupilMinContrast: 10, // red-channel levels between iris and pupil; less and the pupil cannot be told apart
   pupilBaselineMs: 500, // the size before the flash: median of this stretch
   pupilFromMs: 250, // the smallest size is looked for from here (the flash's own reflection is gone by then) ...
@@ -49,17 +56,69 @@ export const CONFIG = {
   pupilOnsetMinMs: 150, // a pupil starts to shrink 200 to 500 ms after a flash
   pupilOnsetMaxMs: 700,
   pupilMinSnr: 3, // the drop is at least this many times the jitter before the flash
+  // The two phases of a flash, judged apart. While the screen is white its light can fool the camera;
+  // after it goes dark only a real pupil is still smaller (it takes a second or two to widen again).
+  pupilAfterFromMs: 150, // after the flash ends: from here ...
+  pupilAfterToMs: 800, // ... to here
+  pupilPhaseMinDrop: 0.03, // smaller than before by at least this share
+  // and surely so: by at least this many times the uncertainty of the two medians compared (from the
+  // frame-to-frame jitter before the flash and how many frames each median has)
+  pupilPhaseMinRatio: 3,
+  // A real pupil widens again within a second or two; a phone that moved, or a tracker that slipped,
+  // stays changed. So between the after window and here (after the flash ends) it must surely grow again.
+  pupilLateFromMs: 1_500,
+  pupilLateToMs: 2_500,
+  pupilRecoverMinRatio: 2,
+  // How much brighter the face gets while the screen is white. Ordinary lit rooms gave +13% to +24%, and
+  // the reflex was still caught there (four people, 2026-12-05: the first three flashes of each series,
+  // 12 of 12). Below this the screen barely reaches the eyes (dim screen, lamp in the face, far away)
+  // and the result says so.
+  flashWeakBelow: 0.1,
+
+  // The face before and during the check.
+  // Iris radius in camera pixels: at least this, or the pupil is too few pixels for its reflex to show.
+  // In the recordings, 15 px caught the reflex on 6 of 6 flashes and 11 px on 2 of 6 (about 30-35 cm from a 720p webcam).
+  faceMinIrisPx: 12,
+  // From this size on the face chip stops asking to come closer. At 16 px (about 30 cm from a 720p
+  // webcam) the reflex moved the pupil's edge by only 0.3-0.7 px; closer gives it more pixels.
+  faceGoodIrisPx: 18,
+  faceMaxOffCentre: 0.22, // the nose may be this far (share of the picture) from its middle
+  faceSteadyMs: 700, // in place this long before the check can start
+  faceLostMaxMs: 2_000, // out of the picture this long during the check, and it stops
 
   // Session
+  countdownS: 3, // "3, 2, 1" after Start, before the first instruction: time to settle and look at the screen
   baselineMs: 12_000, // the device waits this long before its first stimulus (device/PROTOCOL.md)
-  stimulusCount: 1,
-  stimulusGapMinMs: 3_500,
-  stimulusGapMaxMs: 7_000,
-  // Quick check: the surprise lands at a random moment this long after the last instruction.
+  stimulusCount: 1, // what the device is asked for (strong level)
+  quickFlashCount: 2, // the quick check's surprise flashes: one real pupil reflex in two is expected about 94% of the time
+  // One more flash when neither got a reaction (a real pupil answers about 3 flashes in 4; with a third,
+  // about 98% of people pass), or when a flash gave no pupil reading (eyes shut, face turned) while the
+  // camera does measure this person's pupils. Never more than this many in all.
+  quickFlashMax: 3, // the extra one keeps the same gap from the one before
+  // Between flashes: the pupil must have widened again, and the next flash needs a calm stretch before it.
+  stimulusGapMinMs: 4_000,
+  stimulusGapMaxMs: 6_000,
+  // Simulated device: its surprise lands at a random moment this long after the last instruction.
   flashAfterTasksMinMs: 300,
   flashAfterTasksMaxMs: 1_800,
-  tailMs: 2_000,
+  // Quick check: every flash comes after the instructions, while the subject looks at a dot under the
+  // camera with the head still. During a nod the eyelids cover the iris and the head moves through the
+  // pupil's size before the flash; during "blink twice" the asked-for blinks could pass for a startled
+  // one. The first flash is due this long after the last instruction ends; the next stimulusGap later.
+  flashAfterTasksQuickMinMs: 800,
+  flashAfterTasksQuickMaxMs: 2_200,
+  // A due flash waits until the eyes are ready: over the last flashReadyMs the face was seen, the head
+  // held still (yaw and pitch moved less than these), no blink began, and the pupils were measured in
+  // most frames (when this camera measures them at all). So the 500 ms before the flash, the pupil's
+  // size to compare with, is clean. Past flashReadyMaxWaitMs it fires anyway, so a check always ends.
+  // The stillness limits are a guess (the tracker's own jitter is about 0.01): check them on a face.
+  flashReadyMs: 600,
+  flashStillYaw: 0.08,
+  flashStillPitch: 0.035,
+  flashReadyPupilShare: 0.7,
+  flashReadyMaxWaitMs: 3_000,
+  tailMs: 3_200, // after the last flash: long enough to see the pupil widen again (flashMs + pupilLateToMs)
   flashMs: 500, // long enough to shrink the pupils too, for the pupil reflex (see #/pupil)
-  minReactions: 2, // of stimulusCount
+  minReactions: 1, // flashes that must get a reaction (a pupil reflex, a blink or the device's flinch)
   heartRateWindowMs: 6_000,
 } as const

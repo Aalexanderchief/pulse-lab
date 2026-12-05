@@ -3,12 +3,13 @@
 import { API_BASE } from '../api'
 import { CONFIG } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
-import { blinkOnsets, gazeShift, latencyAfter, type Side } from '../signal/reactions'
+import { flashStrength, framePupilSize, pupilPhases, REACTION_WINDOW_MS } from '../signal/pupil'
+import { blinkOnsetsEyes, gazeShift, latencyAfter, outside, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
 import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
-import { decide, type StimulusEvidence, type Verdict } from '../signal/verdict'
+import { decide, pupilMeasured, pupilReason, reacted, type StimulusEvidence, type Verdict } from '../signal/verdict'
 import type { DeviceVerdict, PulseDevice } from '../sensors/device'
-import type { FaceTracker } from '../sensors/face'
+import { EYE_PATCH_PX, type FaceTracker } from '../sensors/face'
 import { ClockMap, Series } from '../sensors/series'
 
 export type Level = 'quick' | 'strong'
@@ -47,6 +48,10 @@ export interface Snapshot {
   /** How many instructions this run will give. */
   taskTotal: number
   flash: Side | null
+  /** Before the check begins: 3, 2, 1, then null. */
+  countdown: number | null
+  /** Quick level, after the instructions: the flashes are coming, look at the dot under the camera. */
+  lookHere: boolean
   verdict: Verdict | null
   /** Strong level: what the device signed, before anything in the browser touched it. */
   deviceVerdict: DeviceVerdict | null
@@ -68,6 +73,9 @@ export interface ReplayData {
   frames: {
     t: number[]
     blink: number[]
+    /** Each eye's closure; missing in older recordings. */
+    blinkR?: number[]
+    blinkL?: number[]
     gazeX: number[]
     red: number[]
     green: number[]
@@ -76,6 +84,8 @@ export interface ReplayData {
     yaw?: number[]
     pitch?: number[]
     roll?: number[]
+    /** Pupil size per frame, NaN when not measured; missing in older recordings. */
+    pupil?: number[]
   }
   pulse: { t: number[]; v: number[] }
 }
@@ -113,6 +123,8 @@ export const IDLE: Snapshot = {
   tasks: [],
   taskTotal: 0,
   flash: null,
+  countdown: null,
+  lookHere: false,
   verdict: null,
   deviceVerdict: null,
   server: null,
@@ -124,11 +136,79 @@ function randomBetween(min: number, max: number): number {
   return min + r * (max - min)
 }
 
+/** The frames eyesReady looks at: time, eye closure, head pose and pupil size, one entry per frame with a face. */
+export interface ReadyFrames {
+  t: readonly number[]
+  blink: readonly number[]
+  blinkR?: readonly number[]
+  blinkL?: readonly number[]
+  yaw: readonly number[]
+  pitch: readonly number[]
+  pupil: readonly number[]
+}
+
+/**
+ * Whether a flash may fire now: over the last flashReadyMs the face was seen the whole time, the head
+ * held still, no blink began, and (when this camera measures this person's pupils at all) the pupils were
+ * measured in most frames. Then the stretch before the flash, its pupil size to compare with, is clean.
+ */
+export function eyesReady(f: ReadyFrames, now: number): boolean {
+  const from = now - CONFIG.flashReadyMs
+  let i = f.t.length
+  while (i > 0 && f.t[i - 1] >= from) i--
+  const n = f.t.length - i
+  // Seen the whole stretch: enough frames, the first near its start and the last just now.
+  if (n < 5 || f.t[i] - from > 150 || now - f.t[f.t.length - 1] > 150) return false
+  const range = (x: readonly number[]): number => {
+    let lo = Infinity
+    let hi = -Infinity
+    for (let k = i; k < x.length; k++) {
+      if (!Number.isFinite(x[k])) continue
+      lo = Math.min(lo, x[k])
+      hi = Math.max(hi, x[k])
+    }
+    return hi >= lo ? hi - lo : 0
+  }
+  if (range(f.yaw) > CONFIG.flashStillYaw || range(f.pitch) > CONFIG.flashStillPitch) return false
+  // A blink that began in this stretch (or just before it) leaves the eyelid over the pupil.
+  let look = i
+  while (look > 0 && f.t[look - 1] >= from - CONFIG.blinkBaselineMs - 600) look--
+  const sl = <T,>(x: readonly T[] | undefined): T[] | undefined => x?.slice(look)
+  const onsets = blinkOnsetsEyes(f.t.slice(look), f.blink.slice(look), sl(f.blinkR), sl(f.blinkL))
+  if (onsets.some((at) => at >= from - 100)) return false
+  if (f.pupil.some(Number.isFinite)) {
+    let measured = 0
+    for (let k = i; k < f.pupil.length; k++) if (Number.isFinite(f.pupil[k])) measured++
+    if (measured < CONFIG.flashReadyPupilShare * n) return false
+  }
+  return true
+}
+
+/**
+ * Quick level, once flash i is judged: why one more flash is needed, or null. "no pupil" when this flash
+ * gave no pupil reading (eyes shut, face turned) while the camera does measure this person's pupils;
+ * "no reaction" when the last planned flash is judged and none got a reaction. Never past quickFlashMax.
+ */
+export function extraFlashReason(
+  i: number,
+  stimuli: readonly StimulusEvidence[],
+  planned: number,
+  pupilsSeen: boolean,
+): 'no pupil' | 'no reaction' | null {
+  if (planned >= CONFIG.quickFlashMax) return null
+  const s = stimuli[i]
+  if (pupilsSeen && s && !pupilMeasured(s) && !reacted(s)) return 'no pupil'
+  if (i === planned - 1 && !stimuli.some(reacted)) return 'no reaction'
+  return null
+}
+
 export class CheckSession {
   private s: Snapshot = { ...IDLE, net: [], stimuli: [], tasks: [] }
   private frames = {
     t: [] as number[],
     blink: [] as number[],
+    blinkR: [] as number[],
+    blinkL: [] as number[],
     gazeX: [] as number[],
     red: [] as number[],
     green: [] as number[],
@@ -136,11 +216,14 @@ export class CheckSession {
     yaw: [] as number[],
     pitch: [] as number[],
     roll: [] as number[],
+    pupil: [] as number[],
   }
   private taskPlan: { kind: TaskKind; offsetMs: number }[] = []
   private nextTask = 0
   private judged: TaskResult[] = []
   private deviceTaskKinds = new Map<number, TaskKind>()
+  /** When each "Blink twice" was on screen: blinks then were asked for, not startled. */
+  private blinkTaskWindows: [number, number][] = []
   private ownPulse = new Series()
   private deviceClock = new ClockMap()
   private deviceReactions = new Map<number, number>()
@@ -156,6 +239,7 @@ export class CheckSession {
   private replayLoops = 0
   private frameCount = 0
   private fingerNow: boolean | null = null
+  private lastFaceAt = 0
   private deviceDeadline = Infinity
   private raf = 0
   private stopped = false
@@ -187,6 +271,11 @@ export class CheckSession {
     return this.o.level === 'strong' && !!this.o.device?.hello.tasks
   }
 
+  /** Strong level with a device that has its own camera: the laptop's camera is not the one that counts. */
+  private get deviceSeesFace(): boolean {
+    return this.o.level === 'strong' && !!this.o.device?.hello.camera
+  }
+
   /** Must be called from a click, so the browser lets the page make sound. */
   async start(): Promise<void> {
     try {
@@ -197,8 +286,16 @@ export class CheckSession {
       this.set({ message: 'Loading the face tracker' })
       await this.o.tracker.init()
       if (this.stopped) return
+      // A moment to settle and look at the screen. The flashes still come at moments nobody knows.
+      for (let n = CONFIG.countdownS; n > 0; n--) {
+        this.set({ countdown: n, message: `Starting in ${n}` })
+        await new Promise((done) => setTimeout(done, 1_000))
+        if (this.stopped) return
+      }
+      this.set({ countdown: null })
 
       this.startMs = performance.now()
+      this.lastFaceAt = this.startMs
       // When the device gives the tasks, the browser plans none and only shows what the device sends.
       if (!this.deviceGivesTasks) this.planTasks()
       const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
@@ -232,21 +329,26 @@ export class CheckSession {
 
   private fail(e: unknown): void {
     this.stop()
-    this.set({ phase: 'error', message: e instanceof Error ? e.message : String(e), flash: null })
+    this.set({ phase: 'error', message: e instanceof Error ? e.message : String(e), flash: null, lookHere: false })
   }
 
-  /** The instructions and their moments. Both levels give them; the screen shows each in turn. */
+  /** The instructions and their moments, in any order. Both levels give them; the screen shows each in turn. */
   private planTasks(): void {
     const kinds = pickTasks(CONFIG.taskCount, () => randomBetween(0, 1))
     this.taskPlan = kinds.map((kind, i) => ({ kind, offsetMs: CONFIG.taskFirstMs + i * (CONFIG.taskWindowMs + CONFIG.taskGapMs) }))
   }
 
-  /** Quick level: the surprise lands at a random moment after the last instruction. */
+  /**
+   * Quick level: the moments the flashes become due. The first comes a random moment after the last
+   * instruction ends, the next a few seconds after that. A due flash still waits for the eyes to be
+   * ready (see eyesReady), and the ones after it move back by as long as it waited.
+   */
   private planStimuli(): void {
     const last = this.taskPlan[this.taskPlan.length - 1]
-    const tasksEnd = last ? last.offsetMs + CONFIG.taskWindowMs : CONFIG.baselineMs
-    let at = tasksEnd + randomBetween(CONFIG.flashAfterTasksMinMs, CONFIG.flashAfterTasksMaxMs)
-    for (let i = 0; i < CONFIG.stimulusCount; i++) {
+    let at = last
+      ? last.offsetMs + CONFIG.taskWindowMs + randomBetween(CONFIG.flashAfterTasksQuickMinMs, CONFIG.flashAfterTasksQuickMaxMs)
+      : CONFIG.baselineMs
+    for (let i = 0; i < CONFIG.quickFlashCount; i++) {
       this.plan.push({ offsetMs: at, side: randomBetween(0, 1) < 0.5 ? 'L' : 'R' })
       at += randomBetween(CONFIG.stimulusGapMinMs, CONFIG.stimulusGapMaxMs)
     }
@@ -268,6 +370,7 @@ export class CheckSession {
         const now = performance.now()
         const total = Math.max(this.s.taskTotal, i + 1)
         this.deviceTaskKinds.set(i, kind)
+        if (kind === 'blink') this.blinkTaskWindows.push([now, now + windowMs])
         this.set({ task: { kind, index: i, atMs: now, untilMs: now + windowMs }, taskTotal: total, message: 'Follow the instruction' })
       },
       onTaskDone: (i, done, ms, detail) => {
@@ -291,9 +394,22 @@ export class CheckSession {
     this.beep()
     this.set({
       flash: side,
-      message: 'Keep looking at the screen',
+      message: 'Keep looking at the dot',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
     })
+  }
+
+  /** Quick level: one more flash when a judged flash calls for it (see extraFlashReason). */
+  private maybeAddFlash(i: number, stimuli: StimulusEvidence[], elapsed: number): void {
+    if (this.o.level !== 'quick') return
+    const reason = extraFlashReason(i, stimuli, this.plan.length, this.frames.pupil.some(Number.isFinite))
+    if (!reason) return
+    // The same 4-6 s gap as between the others, and never before this moment.
+    const last = this.plan[this.plan.length - 1].offsetMs
+    const offsetMs = Math.max(elapsed + 300, last + randomBetween(CONFIG.stimulusGapMinMs, CONFIG.stimulusGapMaxMs))
+    this.plan.push({ offsetMs, side: randomBetween(0, 1) < 0.5 ? 'L' : 'R' })
+    this.endMs = this.startMs + offsetMs + CONFIG.tailMs
+    this.set({ message: reason === 'no pupil' ? 'One more flash: the last one could not see your pupils' : 'One more flash: keep your eyes open' })
   }
 
   private beep(): void {
@@ -311,7 +427,7 @@ export class CheckSession {
   }
 
   private emptyEvidence(atMs: number, side: Side): StimulusEvidence {
-    return { atMs, side, blinkMs: null, gazeMs: null, gazeToward: false, deviceMs: null, heartRateDelta: null }
+    return { atMs, side, blinkMs: null, gazeMs: null, gazeToward: false, deviceMs: null, heartRateDelta: null, pupil: null }
   }
 
   private loop = (): void => {
@@ -326,6 +442,8 @@ export class CheckSession {
         if (frame.found) {
           this.frames.t.push(frame.t)
           this.frames.blink.push(frame.blink)
+          this.frames.blinkR.push(frame.blinkEyes?.[0] ?? frame.blink)
+          this.frames.blinkL.push(frame.blinkEyes?.[1] ?? frame.blink)
           this.frames.gazeX.push(frame.gazeX)
           this.frames.red.push(frame.red)
           this.frames.green.push(frame.green)
@@ -333,27 +451,44 @@ export class CheckSession {
           this.frames.yaw.push(frame.yaw)
           this.frames.pitch.push(frame.pitch)
           this.frames.roll.push(frame.roll)
+          // Both eyes, cut from this same frame at full resolution: the pupil reflex.
+          const eyes = this.o.tracker.eyes?.(this.o.video) ?? []
+          this.frames.pupil.push(framePupilSize(eyes, EYE_PATCH_PX))
         }
         this.frameCount++
         if (frame.found !== this.s.faceFound) this.set({ faceFound: frame.found })
+        // The check needs the face the whole time: a face that leaves for long stops it.
+        if (frame.found) this.lastFaceAt = now
+        else if (now - this.lastFaceAt > CONFIG.faceLostMaxMs && !this.deviceSeesFace) {
+          this.fail(new Error('Your face left the camera, so the check stopped. Keep your face in the oval and run again.'))
+          return
+        }
       }
     }
 
     this.runTasks(now, elapsed)
 
-    if (this.o.level === 'quick' && this.nextPlanned < this.plan.length && elapsed >= this.plan[this.nextPlanned].offsetMs) {
-      this.fire(this.plan[this.nextPlanned++].side)
+    if (this.o.level === 'quick' && this.nextPlanned < this.plan.length) {
+      const due = this.plan[this.nextPlanned].offsetMs
+      // Due, and the eyes are ready (or it has waited long enough): fire, and move the rest back by the wait.
+      if (elapsed >= due && (elapsed - due >= CONFIG.flashReadyMaxWaitMs || eyesReady(this.frames, now))) {
+        const waited = elapsed - due
+        for (let k = this.nextPlanned + 1; k < this.plan.length; k++) this.plan[k].offsetMs += waited
+        this.endMs = this.startMs + this.plan[this.plan.length - 1].offsetMs + CONFIG.tailMs
+        this.fire(this.plan[this.nextPlanned++].side)
+      }
     }
     if (this.s.flash && now >= this.flashUntil) this.set({ flash: null })
 
     // Settle each stimulus once its reaction window has closed.
     for (let i = 0; i < this.stimulusTimes.length; i++) {
       const st = this.stimulusTimes[i]
-      if (!st.settled && now > st.atMs + CONFIG.reactionMaxMs + 150) {
+      if (!st.settled && now > st.atMs + REACTION_WINDOW_MS + 150) {
         st.settled = true
         const stimuli = [...this.s.stimuli]
         stimuli[i] = this.evidenceFor(i, null)
         this.set({ stimuli })
+        this.maybeAddFlash(i, stimuli, elapsed)
       }
     }
 
@@ -389,6 +524,8 @@ export class CheckSession {
       const i = this.replayIndex
       this.frames.t.push(base + r.frames.t[i])
       this.frames.blink.push(r.frames.blink[i])
+      this.frames.blinkR.push(r.frames.blinkR?.[i] ?? r.frames.blink[i])
+      this.frames.blinkL.push(r.frames.blinkL?.[i] ?? r.frames.blink[i])
       this.frames.gazeX.push(r.frames.gazeX[i])
       this.frames.red.push(r.frames.red[i])
       this.frames.green.push(r.frames.green[i])
@@ -396,6 +533,7 @@ export class CheckSession {
       this.frames.yaw.push(r.frames.yaw?.[i] ?? 0)
       this.frames.pitch.push(r.frames.pitch?.[i] ?? 0)
       this.frames.roll.push(r.frames.roll?.[i] ?? 0)
+      this.frames.pupil.push(r.frames.pupil?.[i] ?? NaN)
       this.frameCount++
     }
     for (; this.replayPulseIndex < r.pulse.t.length && r.pulse.t[this.replayPulseIndex] <= at; this.replayPulseIndex++) {
@@ -415,10 +553,13 @@ export class CheckSession {
     if (active && now > active.untilMs + 150) {
       this.judged.push(judgeTask(active.kind, this.frames, active.atMs))
       this.set({ task: null, tasks: [...this.judged] })
+      // Quick level: the instructions are over and the flashes come next, with the eyes on the dot.
+      if (this.o.level === 'quick' && this.judged.length === this.taskPlan.length) this.set({ lookHere: true, message: 'Look at the dot' })
     }
     if (!this.s.task && this.nextTask < this.taskPlan.length && elapsed >= this.taskPlan[this.nextTask].offsetMs) {
       const { kind } = this.taskPlan[this.nextTask]
       const task: ActiveTask = { kind, index: this.nextTask, atMs: now, untilMs: now + CONFIG.taskWindowMs }
+      if (kind === 'blink') this.blinkTaskWindows.push([task.atMs, task.untilMs])
       this.nextTask++
       this.set({ task, message: 'Follow the instruction' })
     }
@@ -455,15 +596,37 @@ export class CheckSession {
       const after = heartRateBetween(beats, st.atMs + 500, st.atMs + 500 + CONFIG.heartRateWindowMs)
       if (before !== null && after !== null) heartRateDelta = after - before
     }
+    const pupil = pupilPhases(this.frames.t, this.frames.pupil, st.atMs, CONFIG.flashMs)
+    // The face's brightness; frames without a face count as unknown.
+    const f = this.frames
+    const skin = f.t.map((_, k) => (f.red[k] > 0 ? (f.red[k] + f.green[k] + f.blue[k]) / 3 : NaN))
+    const strength = flashStrength(f.t, skin, st.atMs, CONFIG.flashMs)
     return {
       atMs: st.atMs,
       side: st.side,
-      blinkMs: latencyAfter(blinkOnsets(this.frames.t, this.frames.blink), st.atMs),
+      // A blink counts only when no instruction asked for it.
+      blinkMs: latencyAfter(outside(blinkOnsetsEyes(this.frames.t, this.frames.blink, this.frames.blinkR, this.frames.blinkL), this.blinkTaskWindows), st.atMs),
       gazeMs: gaze.latencyMs,
       gazeToward: gaze.toward,
       deviceMs: this.deviceReactions.get(i) ?? null,
       heartRateDelta,
+      pupil: pupil.base === null ? null : pupil,
+      pupilCurve: pupil.base === null ? [] : this.pupilCurve(st.atMs, pupil.base),
+      flashStrength: Number.isFinite(strength) ? strength : null,
     }
+  }
+
+  /** The pupil's size from half a second before a flash until it should have widened again, for the screen. */
+  private pupilCurve(atMs: number, base: number): [number, number][] {
+    const { t, pupil } = this.frames
+    const out: [number, number][] = []
+    for (let i = 0; i < t.length; i++) {
+      const d = t[i] - atMs
+      if (d >= -500 && d <= CONFIG.flashMs + CONFIG.pupilLateToMs && Number.isFinite(pupil[i])) {
+        out.push([Math.round(d), Math.round((pupil[i] / base) * 1000) / 1000])
+      }
+    }
+    return out
   }
 
   /** The pulse the verdict rests on, and the beats used for heart-rate changes. */
@@ -486,7 +649,7 @@ export class CheckSession {
 
   private async finishQuick(): Promise<void> {
     try {
-      this.set({ phase: 'deciding', message: 'Deciding', flash: null, progress: 1 })
+      this.set({ phase: 'deciding', message: 'Deciding', flash: null, lookHere: false, progress: 1 })
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
       const tasks = this.settleTasks()
@@ -533,6 +696,9 @@ export class CheckSession {
             : 'No infrared pulse found on the second sensor',
         )
       }
+      // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.
+      const pupil = pupilReason(stimuli)
+      if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)
       if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       this.set({
         pulse: reading,

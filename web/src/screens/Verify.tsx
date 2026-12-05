@@ -9,18 +9,11 @@ import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
 import { Series } from '../sensors/series'
-import {
-  CheckSession,
-  IDLE,
-  type Contestant,
-  type Level,
-  type PulseSourceKind,
-  type ReplayData,
-  type Snapshot,
-} from '../session/session'
+import { CheckSession, IDLE, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
 import { CONFIG } from '../signal/config'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
-import { reacted } from '../signal/verdict'
+import { REACTION_WINDOW_MS } from '../signal/pupil'
+import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
 
 const FAKE_VIDEO = '/attackers/fake.mp4'
 const REPLAY_VIDEO = '/attackers/replay.webm'
@@ -73,6 +66,11 @@ export function Verify() {
   const [hasReplayVideo, setHasReplayVideo] = useState(false)
   const [s, setS] = useState<Snapshot>(IDLE)
   const [recording, setRecording] = useState<Blob | null>(null)
+  const [face, setFace] = useState<{
+    state: FaceState
+    ready: boolean
+    close: boolean
+  }>({ state: 'none', ready: false, close: false })
 
   const video = useRef<HTMLVideoElement>(null)
   const stream = useRef<MediaStream | null>(null)
@@ -108,7 +106,12 @@ export function Verify() {
       navigator.mediaDevices
         ?.getUserMedia({
           audio: false,
-          video: { deviceId: cameraId ? { exact: cameraId } : undefined, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+          video: {
+            deviceId: cameraId ? { exact: cameraId } : undefined,
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+            frameRate: { ideal: 30 },
+          },
         })
         .then(async (media) => {
           if (cancelled) return media.getTracks().forEach((t) => t.stop())
@@ -160,6 +163,52 @@ export function Verify() {
   }, [pulseSource])
 
   useEffect(() => () => session.current?.stop(), [])
+
+  // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
+  const needsFace = contestant === 'human' && !(level === 'strong' && device?.hello.camera)
+  useEffect(() => {
+    const el = video.current
+    if (!needsFace || running || cameraError || !el) return
+    const t = (tracker.current ??= new FaceTracker())
+    let raf = 0
+    let stopped = false
+    let goodSince = 0
+    let last = ''
+    const tick = () => {
+      if (stopped) return
+      const now = performance.now()
+      const frame = t.read(el, now)
+      if (frame) {
+        const p = frame.found ? t.presence(el) : null
+        const state: FaceState = !p
+          ? 'none'
+          : p.irisRadiusPx < CONFIG.faceMinIrisPx
+            ? 'far'
+            : Math.abs(p.centreX - 0.5) > CONFIG.faceMaxOffCentre || Math.abs(p.centreY - 0.5) > CONFIG.faceMaxOffCentre
+              ? 'off'
+              : 'ok'
+        if (state !== 'ok') goodSince = 0
+        else if (goodSince === 0) goodSince = now
+        const ready = state === 'ok' && now - goodSince >= CONFIG.faceSteadyMs
+        // Enough to start, but more pixels per pupil show its reflex better: say so, without blocking.
+        const close = !!p && p.irisRadiusPx >= CONFIG.faceGoodIrisPx
+        if (`${state}${ready}${close}` !== last) {
+          last = `${state}${ready}${close}`
+          setFace({ state, ready, close })
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    t.init()
+      .then(() => {
+        if (!stopped) raf = requestAnimationFrame(tick)
+      })
+      .catch(() => {})
+    return () => {
+      stopped = true
+      cancelAnimationFrame(raf)
+    }
+  }, [needsFace, running, cameraError])
 
   const start = useCallback(async () => {
     if (!video.current) return
@@ -214,7 +263,12 @@ export function Verify() {
 
   const saveReplay = () => {
     if (!session.current) return
-    download('replay.json', new Blob([JSON.stringify(session.current.exportReplay())], { type: 'application/json' }))
+    download(
+      'replay.json',
+      new Blob([JSON.stringify(session.current.exportReplay())], {
+        type: 'application/json',
+      }),
+    )
     if (recording) download('replay.webm', recording)
   }
 
@@ -226,6 +280,9 @@ export function Verify() {
         : contestant === 'human' && cameraError && !device?.hello.camera
           ? cameraError
           : ''
+
+  // Nothing else in the way: the face must be ready before the check can start.
+  const faceHint = !blocked && !running && needsFace && !face.ready ? FACE_HINT[face.state] : ''
 
   // Once the device has decided, its own reading is the one that counts.
   const shownBpm = s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
@@ -241,8 +298,16 @@ export function Verify() {
             sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `The server said: ${s.server?.error}`,
           }
         : s.verdict.pass
-          ? { tone: 'good', title: level === 'strong' ? "You're human. Signed." : "You're human.", sub: 'A living body answered in real time.' }
-          : { tone: 'bad', title: 'No body detected', sub: 'Nothing here reacted the way a body does.' }
+          ? {
+              tone: 'good',
+              title: level === 'strong' ? "You're human. Signed." : "You're human.",
+              sub: 'A living body answered in real time.',
+            }
+          : {
+              tone: 'bad',
+              title: 'No body detected',
+              sub: 'Nothing here reacted the way a body does.',
+            }
 
   const [drawer, setDrawer] = useState(false)
   useEffect(() => {
@@ -255,6 +320,8 @@ export function Verify() {
   // The room goes dark while the check runs, so the white flash lands hard.
   const lightsDown = s.phase === 'starting' || s.phase === 'running' || s.phase === 'deciding'
   const step = STEP_OF[s.phase]
+  // After a check the list of what was seen replaces the live chips and the pulse wave, so it all fits the window.
+  const showEvidence = s.phase === 'done' && (s.stimuli.length > 0 || s.tasks.length > 0)
   const head = HEAD[s.phase]
   // Read the clock while drawing: a surprise is "watching" until its reaction window closes. The
   // session redraws several times a second while a check runs, so this stays current.
@@ -268,8 +335,9 @@ export function Verify() {
         : 'Pulse · from the camera'
 
   return (
-    <div className={`verify ${lightsDown ? 'lights-down' : ''}`}>
+    <div className={`verify phase-${s.phase} ${lightsDown ? 'lights-down' : ''} ${showEvidence ? 'results' : ''} ${s.lookHere ? 'look-here' : ''}`}>
       {s.flash && <div className="flash" />}
+      {s.lookHere && <div className="look-dot" role="img" aria-label="Look at this dot, just under the camera" />}
 
       <header className="topbar">
         <Link to="/" className="brand" aria-label="Pulse home">
@@ -297,10 +365,17 @@ export function Verify() {
             <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
           </div>
           <div className="cam-tags">
-            <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
-              <span className="chip-dot" aria-hidden="true" />
-              {s.faceFound ? 'Face found' : 'Looking for a face'}
-            </span>
+            {running || !needsFace ? (
+              <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
+                <span className="chip-dot" aria-hidden="true" />
+                {s.faceFound ? 'Face found' : 'Looking for a face'}
+              </span>
+            ) : (
+              <span className={`chip ${face.ready ? 'chip-ok' : face.state === 'none' ? '' : 'chip-warn'}`} role="status">
+                <span className="chip-dot" aria-hidden="true" />
+                {face.ready ? (face.close ? 'Face found' : 'Face found · closer helps the pupil test') : FACE_CHIP[face.state]}
+              </span>
+            )}
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
             {device?.simulated && <span className="chip chip-warn">Simulated device</span>}
             {level === 'strong' && s.fingerOn !== null && (
@@ -309,6 +384,11 @@ export function Verify() {
             {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
           </div>
+          {s.countdown !== null && (
+            <div className="cam-countdown" key={s.countdown} role="status" aria-label={`Starting in ${s.countdown}`}>
+              {s.countdown}
+            </div>
+          )}
           {s.task && (
             <div className="cam-prompt" key={s.task.index} role="status">
               <span className="cam-prompt-icon" aria-hidden="true">
@@ -318,8 +398,56 @@ export function Verify() {
               <span className="cam-prompt-time" style={{ animationDuration: `${CONFIG.taskWindowMs}ms` }} aria-hidden="true" />
             </div>
           )}
+          {s.lookHere && !s.task && (
+            <div className="cam-prompt look-prompt" role="status">
+              <span className="cam-prompt-icon" aria-hidden="true">
+                ↑
+              </span>
+              <span>Look at the dot</span>
+            </div>
+          )}
           {contestant === 'human' && cameraError && <p className="cam-note">{cameraError}</p>}
           {contestant === 'replay' && !hasReplayVideo && <p className="cam-note">Replaying recorded sensor data (no video saved).</p>}
+          {showEvidence && (
+            <div className="cam-evidence">
+              <h2>What the check saw</h2>
+              <ol className="evidence">
+                <li className={shownBpm ? 'hit' : 'miss'}>
+                  <strong>Pulse</strong>
+                  <span>{shownBpm ? `${Math.round(shownBpm)} beats per minute` : (s.pulse?.reason ?? 'no pulse found')}</span>
+                </li>
+                {s.tasks.map((t, i) => (
+                  <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
+                    <strong>{TASK_NAME[t.kind]}</strong>
+                    <span>{t.detail}</span>
+                    {level === 'strong' && <span>{device?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                  </li>
+                ))}
+                {s.stimuli.map((e, i) => (
+                  <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
+                    <strong>Surprise flash</strong>
+                    <span>{pupilText(e)}</span>
+                    <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                    {e.flashStrength != null && (
+                      <span title="How much brighter your face got while the screen was white. A lit room gives about +15% to +25%; much less and the pupils barely react.">
+                        flash {e.flashStrength >= 0 ? '+' : ''}
+                        {Math.round(e.flashStrength * 100)}%{e.flashStrength < CONFIG.flashWeakBelow ? ' (too weak)' : ''}
+                      </span>
+                    )}
+                    {e.pupil?.lit.seen && <span title="The white screen reflected in the curved surface of a living eye">eye reflected the light</span>}
+                    {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
+                    {e.heartRateDelta !== null && (
+                      <span>
+                        heart {e.heartRateDelta >= 0 ? '+' : ''}
+                        {e.heartRateDelta.toFixed(1)}
+                      </span>
+                    )}
+                    {(e.pupilCurve?.length ?? 0) > 5 && <PupilCurve evidence={e} />}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </section>
 
         <section className="panel" aria-live="polite">
@@ -348,18 +476,22 @@ export function Verify() {
               </ul>
               {forge && level === 'strong' && s.deviceVerdict && (
                 <p className="forge-note">
-                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99"
-                  with that signature.
+                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99" with that
+                  signature.
                 </p>
               )}
             </div>
           ) : (
             <div className="headline">
-              <h1>{s.task ? TASK_TEXT[s.task.kind] : s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}</h1>
+              <h1>
+                {s.task ? TASK_TEXT[s.task.kind] : s.lookHere ? 'Look at the dot' : s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}
+              </h1>
               <p>
                 {s.task
-                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. Keep your finger on the sensor.`
-                  : s.phase === 'error'
+                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. ${level === 'strong' ? 'Keep your finger on the sensor.' : 'Keep your face in the oval.'}`
+                  : s.lookHere
+                    ? "It's under the camera, at the top of the screen. Keep your eyes open and your head still."
+                    : s.phase === 'error'
                     ? s.message
                     : s.phase === 'idle'
                       ? level === 'strong'
@@ -370,7 +502,7 @@ export function Verify() {
             </div>
           )}
 
-          <div className="pulse">
+          <div className={`pulse ${showEvidence ? 'pulse-compact' : ''}`}>
             <div className="pulse-head">
               <span className="label">{pulseLabel}</span>
               <span className={`pulse-state ${s.pulse?.present || shownBpm ? 'on' : ''}`}>
@@ -389,7 +521,7 @@ export function Verify() {
                 minute
               </span>
             </div>
-            <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
+            {!showEvidence && <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />}
             <p className="caption">
               {s.deviceVerdict
                 ? s.deviceVerdict.bpm
@@ -403,57 +535,39 @@ export function Verify() {
             </p>
           </div>
 
-          <ol className="checks" aria-label="Checks">
-            {Array.from({ length: s.taskTotal || CONFIG.taskCount }, (_, i) => {
-              const done = s.tasks[i]
-              const live = s.task?.index === i
-              const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
-              const name = done ? TASK_NAME[done.kind] : live && s.task ? TASK_NAME[s.task.kind] : `Instruction ${i + 1}`
-              return (
-                <li key={`t${i}`} className={`check-item check-${state}`} aria-label={`${name}: ${MARKER_LABEL[state]}`}>
-                  <span className="marker-dot" aria-hidden="true">
-                    {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : i + 1}
-                  </span>
-                  {name}
-                </li>
-              )
-            })}
-            {Array.from({ length: CONFIG.stimulusCount }, (_, i) => {
-              const e = s.stimuli[i]
-              const state = !e ? 'wait' : reacted(e) ? 'hit' : now - e.atMs < CONFIG.reactionMaxMs + 150 && s.phase === 'running' ? 'live' : 'miss'
-              return (
-                <li key={`s${i}`} className={`check-item check-${state}`} aria-label={`Surprise: ${MARKER_LABEL[state]}`}>
-                  <span className="marker-dot" aria-hidden="true">
-                    {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : <BoltIcon />}
-                  </span>
-                  Surprise
-                </li>
-              )
-            })}
-          </ol>
-
-          {s.phase === 'done' && (s.stimuli.length > 0 || s.tasks.length > 0) && (
-            <ol className="evidence">
-              {s.tasks.map((t, i) => (
-                <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
-                  <strong>{TASK_NAME[t.kind]}</strong>
-                  <span>{t.detail}</span>
-                  {level === 'strong' && <span>{device?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
-                </li>
-              ))}
-              {s.stimuli.map((e, i) => (
-                <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                  <strong>Surprise flash</strong>
-                  <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
-                  {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
-                  {e.heartRateDelta !== null && (
-                    <span>
-                      heart {e.heartRateDelta >= 0 ? '+' : ''}
-                      {e.heartRateDelta.toFixed(1)}
+          {!showEvidence && (
+            <ol className="checks" aria-label="Checks">
+              {Array.from({ length: s.taskTotal || CONFIG.taskCount }, (_, i) => {
+                const done = s.tasks[i]
+                const live = s.task?.index === i
+                const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
+                const name = done ? TASK_NAME[done.kind] : live && s.task ? TASK_NAME[s.task.kind] : `Instruction ${i + 1}`
+                return (
+                  <li key={`t${i}`} className={`check-item check-${state}`} aria-label={`${name}: ${MARKER_LABEL[state]}`}>
+                    <span className="marker-dot" aria-hidden="true">
+                      {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : i + 1}
                     </span>
-                  )}
-                </li>
-              ))}
+                    {name}
+                  </li>
+                )
+              })}
+              {Array.from(
+                {
+                  length: Math.max(s.stimuli.length, level === 'quick' ? CONFIG.quickFlashCount : CONFIG.stimulusCount),
+                },
+                (_, i) => {
+                  const e = s.stimuli[i]
+                  const state = !e ? 'wait' : reacted(e) ? 'hit' : now - e.atMs < REACTION_WINDOW_MS + 150 && s.phase === 'running' ? 'live' : 'miss'
+                  return (
+                    <li key={`s${i}`} className={`check-item check-${state}`} aria-label={`Surprise: ${MARKER_LABEL[state]}`}>
+                      <span className="marker-dot" aria-hidden="true">
+                        {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : <BoltIcon />}
+                      </span>
+                      Surprise
+                    </li>
+                  )
+                },
+              )}
             </ol>
           )}
 
@@ -463,10 +577,11 @@ export function Verify() {
                 <span style={{ width: `${s.progress * 100}%` }} />
               </div>
             ) : (
-              <button className="primary big" disabled={!!blocked} onClick={() => void start()}>
+              <button className="primary big" disabled={!!blocked || !!faceHint} onClick={() => void start()}>
                 {s.phase === 'done' || s.phase === 'error' ? 'Run again' : 'Start the check'}
               </button>
             )}
+            {faceHint && <p className="blocked">{faceHint}</p>}
             {blocked && !running && (
               <p className="blocked">
                 {blocked}.{' '}
@@ -495,10 +610,12 @@ export function Verify() {
           <select value={contestant} disabled={running} onChange={(e) => setContestant(e.target.value as Contestant)}>
             <option value="human">A person (live camera)</option>
             <option value="fake" disabled={!hasFake}>
-              Simulated attacker: generated face{hasFake ? '' : ' (no video yet)'}
+              Simulated attacker: generated face
+              {hasFake ? '' : ' (no video yet)'}
             </option>
             <option value="replay" disabled={!replay}>
-              Simulated attacker: replay of a real person{replay ? '' : ' (not recorded yet)'}
+              Simulated attacker: replay of a real person
+              {replay ? '' : ' (not recorded yet)'}
             </option>
           </select>
         </label>
@@ -525,7 +642,11 @@ export function Verify() {
 
         {pulseSource === 'phone' && contestant === 'human' && (
           <div className="phone-pair">
-            {phoneQr ? <img src={phoneQr} alt="QR code that opens the phone sensor page" width={180} height={180} /> : <div className="qr-wait">Getting a pairing code</div>}
+            {phoneQr ? (
+              <img src={phoneQr} alt="QR code that opens the phone sensor page" width={180} height={180} />
+            ) : (
+              <div className="qr-wait">Getting a pairing code</div>
+            )}
             <div>
               <p>{phoneStatus ? PHONE_TEXT[phoneStatus] : ''}</p>
               <p className="small muted">{phoneUrl}</p>
@@ -543,7 +664,11 @@ export function Verify() {
                   <strong>{device.hello.id}</strong> connected
                   <span className="muted">
                     {' '}
-                    ({[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button'].filter(Boolean).join(', ')})
+                    (
+                    {[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button']
+                      .filter(Boolean)
+                      .join(', ')}
+                    )
                   </span>
                 </span>
                 <button
@@ -606,20 +731,86 @@ export function Verify() {
 }
 
 const STEPS = ['Ready', 'Follow the prompts', 'Verdict']
-const STEP_OF: Record<Snapshot['phase'], number> = { idle: 0, starting: 0, running: 1, deciding: 2, done: 2, error: 0 }
+const STEP_OF: Record<Snapshot['phase'], number> = {
+  idle: 0,
+  starting: 0,
+  running: 1,
+  deciding: 2,
+  done: 2,
+  error: 0,
+}
 const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
   idle: { title: "Let's check you're alive", sub: '' },
-  starting: { title: 'Getting ready', sub: 'Lights down. Finger on the sensor, eyes on the screen.' },
-  running: { title: 'Keep looking at the screen', sub: 'Keep your finger on the sensor. Instructions appear over the camera.' },
-  deciding: { title: 'Deciding', sub: 'Weighing your pulse, your moves and your reflexes.' },
+  starting: {
+    title: 'Getting ready',
+    sub: 'Lights down. Finger on the sensor, eyes on the screen.',
+  },
+  running: {
+    title: 'Keep looking at the screen',
+    sub: 'Keep your finger on the sensor. Instructions appear over the camera.',
+  },
+  deciding: {
+    title: 'Deciding',
+    sub: 'Weighing your pulse, your moves and your reflexes.',
+  },
   done: { title: '', sub: '' },
   error: { title: 'Something went wrong', sub: '' },
 }
 const QUICK_INTRO =
-  'Face the camera in even light and turn the sound on. Two quick instructions, then a surprise. About 15 seconds. Nothing you show the camera leaves this device.'
+  'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
 const STRONG_INTRO =
   'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 15 seconds. The device reads your pulse and signs its verdict.'
-const MARKER_LABEL = { wait: 'not yet', live: 'watching', hit: 'your body reacted', miss: 'no reaction' }
+function pct(share: number): string {
+  return `${Math.abs(Math.round(share * 100))}%`
+}
+
+/** One flash's pupil reflex in words. */
+function pupilText(e: StimulusEvidence): string {
+  if (!pupilMeasured(e)) return 'pupil not measured'
+  const after = e.pupil!.after
+  if (pupilReacted(e)) return `pupil ${pct(after.drop!)} smaller, then wider again`
+  if (after.drop! >= CONFIG.pupilPhaseMinDrop && after.recovered === false) return `pupil ${pct(after.drop!)} smaller, but it stayed so`
+  return after.drop! > 0 ? `pupil only ${pct(after.drop!)} smaller` : 'pupil did not shrink'
+}
+
+/** The pupil's size around one flash: the white band is the flash, the line its size before. */
+function PupilCurve({ evidence }: { evidence: StimulusEvidence }) {
+  const W = 220
+  const H = 44
+  const from = -500
+  const to = CONFIG.flashMs + CONFIG.pupilLateToMs
+  const x = (d: number) => ((d - from) / (to - from)) * W
+  const y = (v: number) => Math.min(H, Math.max(0, ((1.08 - v) / 0.28) * H)) // 108% at the top, 80% at the bottom
+  const points = (evidence.pupilCurve ?? []).map(([d, v]) => `${x(d).toFixed(1)},${y(v).toFixed(1)}`).join(' ')
+  return (
+    <svg className="pupil-curve" viewBox={`0 0 ${W} ${H}`} width={W} height={H} preserveAspectRatio="none" role="img" aria-label="Pupil size around the flash">
+      <rect className="pupil-curve-flash" x={x(0)} y={0} width={x(CONFIG.flashMs) - x(0)} height={H} />
+      <line className="pupil-curve-base" x1={0} x2={W} y1={y(1)} y2={y(1)} />
+      <polyline className={pupilReacted(evidence) ? 'pupil-curve-line hit' : 'pupil-curve-line'} points={points} />
+    </svg>
+  )
+}
+
+type FaceState = 'none' | 'far' | 'off' | 'ok'
+const FACE_CHIP: Record<FaceState, string> = {
+  none: 'Looking for a face',
+  far: 'Move closer',
+  off: 'Centre your face',
+  ok: 'Hold still',
+}
+const FACE_HINT: Record<FaceState, string> = {
+  none: 'Show your face to the camera to start',
+  far: 'Move closer to the camera, about 25 cm away, so it can see your pupils',
+  off: 'Centre your face in the oval',
+  ok: 'Hold still for a moment',
+}
+
+const MARKER_LABEL = {
+  wait: 'not yet',
+  live: 'watching',
+  hit: 'your body reacted',
+  miss: 'no reaction',
+}
 
 function CheckIcon() {
   return (

@@ -4,7 +4,8 @@ Working repository for **Pulse**, a proof-of-body CAPTCHA (Deutsche Bank HackITa
 the messy one. The tidy `pulse` repository is built from it at the code freeze.
 
 Pulse tests what a person cannot help doing. It reads a pulse, fires a flash and a beep at a moment
-and on a side nobody can predict, and checks that eyes and heart answer within human reflex time.
+nobody can predict, and checks that eyes and heart answer within human reflex time: the pupils shrink
+after the flash and widen again, as only a living eye does (the lab at `#/pupil` shows every number).
 The claim is "faking this needs a body", never "AI cannot fake this".
 
 ## Run it
@@ -64,6 +65,9 @@ Checked in a browser on one laptop:
 - Strong check with the stand-in device: signed verdict accepted by the server.
 - Forged verdict (the "change the device's verdict" switch): the server rejects it.
 - Quick check on a real webcam: runs to a verdict; blinks and eye movements were detected.
+- Pupil reflex in the `#/pupil` lab, one person, one webcam (1280 × 720): a real eye was counted on
+  21 of 28 flashes; a photo and a video of that eye on a phone on 0 of 16. Now part of the quick
+  check (two flashes, one reflex needed), not yet tried there on a real webcam.
 
 Not working or not checked yet:
 - **The face pulse did not read** on two casual tries with a person who was not sitting still.

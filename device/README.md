@@ -156,4 +156,4 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   sensors. **Whether a flash and a beep make a resting hand flinch enough to measure is not known:**
   try it on a few people and adjust `FLINCH_MIN_DPS` and `FLINCH_FACTOR` (the same numbers are in
   `esp32/src/main.cpp` and `pi/signal_math.py`). Its first stimulus now comes at a random moment
-  9 to 12 s after start; that change has not been compiled.
+  9 to 12 s after start; that build compiles (PlatformIO 6.2, 2026-12-05) but has not run on a board.

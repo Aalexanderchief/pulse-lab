@@ -13,6 +13,7 @@
 // every run is the same each time the suite runs.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CONFIG } from '../signal/config'
+import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { TASK_NAME, type TaskKind } from '../signal/tasks'
 import type { PulseDevice } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
@@ -153,6 +154,8 @@ function bump(d: number): number {
 class ScriptedFace {
   readonly acts: { kind: Act; at: number; dir: number }[] = []
   readonly rand: () => number
+  /** From this moment (page clock, ms) the face is out of the picture. */
+  awayFrom = Infinity
 
   constructor(seed: number) {
     this.rand = rng(seed)
@@ -181,6 +184,7 @@ class ScriptedFace {
       else roll += 18 * a.dir * bump(d)
     }
     const n = () => (this.rand() - 0.5) * 0.006
+    if (now >= this.awayFrom) return { t: now, found: false, blink: 0, gazeX: 0, yaw: 0, pitch: 0, roll: 0, red: 0, green: 0, blue: 0 }
     return {
       t: now,
       found: true,
@@ -202,14 +206,15 @@ type Behaviour = (s: Snapshot, now: number, face: ScriptedFace) => void
 /** A living person: follows each instruction after 400-800 ms and blinks when the flash fires. */
 function person(opts: { ignore?: number[]; flashBlinkMs?: number } = {}): Behaviour {
   const seen = new Set<number>()
-  let startled = false
+  let startled = 0
   return (s, now, face) => {
     if (s.task && !seen.has(s.task.index)) {
       seen.add(s.task.index)
       if (!opts.ignore?.includes(s.task.index)) face.do(s.task.kind, s.task.atMs + 400 + face.rand() * 400)
     }
-    if (s.flash && !startled) {
-      startled = true
+    // Startled once by each flash.
+    if (s.flash && s.stimuli.length > startled) {
+      startled = s.stimuli.length
       face.do('flash', now + (opts.flashBlinkMs ?? 200))
     }
   }
@@ -281,6 +286,8 @@ interface RunResult {
   shown: ActiveTask[]
   runningAt: number
   decidingAt: number
+  /** When the "look at the dot" first showed. */
+  lookHereAt: number
   posts: Post[]
   gets: number
   beeps: number
@@ -313,6 +320,7 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
   const shown: ActiveTask[] = []
   let runningAt = NaN
   let decidingAt = NaN
+  let lookHereAt = NaN
   const tracker = {
     init: async () => {},
     read: (_video: HTMLVideoElement, now: number) => face.frame(now),
@@ -332,19 +340,22 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
       const now = performance.now()
       if (s.phase === 'running' && Number.isNaN(runningAt)) runningAt = now
       if (s.phase === 'deciding' && Number.isNaN(decidingAt)) decidingAt = now
+      if (s.lookHere && Number.isNaN(lookHereAt)) lookHereAt = now
       if (s.task && shown[shown.length - 1] !== s.task && !shown.some((t) => t.index === s.task!.index)) shown.push(s.task)
       behaviour(s, now, face)
     },
   })
 
   try {
-    await session.start()
+    // start() waits through the "3, 2, 1" on the fake clock, so the clock runs while it does.
+    const started = session.start()
     const finished = () => session.snapshot.phase === 'done' || session.snapshot.phase === 'error'
-    await runUntil(finished, o.maxMs ?? 25_000, o.realYield ?? false)
+    await runUntil(finished, (o.maxMs ?? 25_000) + CONFIG.countdownS * 1_000, o.realYield ?? false)
+    await started
   } finally {
     stopPulse()
   }
-  return { session, final: session.snapshot, shown, runningAt, decidingAt, posts: server.posts, gets: server.gets(), beeps, face }
+  return { session, final: session.snapshot, shown, runningAt, decidingAt, lookHereAt, posts: server.posts, gets: server.gets(), beeps, face }
 }
 
 async function hmacHex(key: string, message: string): Promise<string> {
@@ -360,7 +371,7 @@ const SEEDS = Array.from({ length: 20 }, (_, i) => i + 1)
 // Tests
 
 describe('CheckSession, quick level', () => {
-  it('passes a living person who follows every instruction and blinks at the flash', async () => {
+  it('passes a living person who follows every instruction and blinks at the flashes', async () => {
     const r = await runCheck({ seed: 1 })
     const s = r.final
 
@@ -372,10 +383,14 @@ describe('CheckSession, quick level', () => {
       expect(t.latencyMs).toBeGreaterThanOrEqual(400)
       expect(t.latencyMs).toBeLessThanOrEqual(1_000)
     }
-    expect(s.stimuli).toHaveLength(1)
-    expect(r.beeps).toBe(1)
-    expect(s.stimuli[0].blinkMs).toBeGreaterThanOrEqual(190)
-    expect(s.stimuli[0].blinkMs).toBeLessThanOrEqual(230)
+    // Both flashes got a reaction, so no third one.
+    expect(s.stimuli).toHaveLength(CONFIG.quickFlashCount)
+    expect(r.beeps).toBe(CONFIG.quickFlashCount)
+    for (const e of s.stimuli) {
+      expect(e.blinkMs).toBeGreaterThanOrEqual(190)
+      expect(e.blinkMs).toBeLessThanOrEqual(230)
+      expect(e.pupil).toBeNull() // the scripted face has no eyes to measure
+    }
     expect(s.pulse?.present, s.pulse?.reason).toBe(true)
     expect(s.verdict?.pass, s.verdict?.reasons.join('; ')).toBe(true)
     expect(s.server).toEqual({ ok: true, token: 't' })
@@ -423,19 +438,40 @@ describe('CheckSession, quick level', () => {
     }
   })
 
+  it('stops when the face leaves the camera for too long, and says why', async () => {
+    const walk = person()
+    const r = await runCheck({
+      seed: 5,
+      behaviour: (s, now, face) => {
+        walk(s, now, face)
+        if (s.task && face.awayFrom === Infinity) face.awayFrom = now + 300
+      },
+    })
+    expect(r.final.phase).toBe('error')
+    expect(r.final.message).toMatch(/face left the camera/i)
+    expect(r.posts).toHaveLength(0) // nothing was sent: no verdict
+  })
+
   it('fails a person who does not react to the flash', async () => {
     // Blinks 1.5 s later: outside the reaction window.
     const r = await runCheck({ seed: 3, behaviour: person({ flashBlinkMs: 1_500 }) })
     expect(r.final.tasks.every((t) => t.done)).toBe(true)
     expect(r.final.stimuli[0].blinkMs).toBeNull()
     expect(r.final.verdict?.pass).toBe(false)
+    // No reaction to either flash: one more chance, never more.
+    expect(r.final.stimuli).toHaveLength(CONFIG.quickFlashMax)
+    expect(r.beeps).toBe(CONFIG.quickFlashMax)
+    const extra = r.final.stimuli[2].atMs - r.final.stimuli[1].atMs
+    expect(extra).toBeGreaterThanOrEqual(Math.max(CONFIG.stimulusGapMinMs, REACTION_WINDOW_MS) - 2 * FRAME_MS)
+    expect(extra).toBeLessThanOrEqual(CONFIG.stimulusGapMaxMs + 2 * FRAME_MS)
   })
 
-  it('fails a recording that moves at fixed times, in most draws', async () => {
+  it('fails a recording that moves at fixed times, in most draws', { timeout: 30_000 }, async () => {
     let failedTask = 0
     let passed = 0
     for (const seed of SEEDS) {
-      const r = await runCheck({ seed, behaviour: fixedTimeRecording() })
+      // A face that keeps moving makes each flash wait its longest (flashReadyMaxWaitMs), so give it time.
+      const r = await runCheck({ seed, behaviour: fixedTimeRecording(), maxMs: 40_000 })
       expect(r.final.phase).toBe('done')
       if (r.final.tasks.some((t) => !t.done)) failedTask++
       if (r.final.verdict?.pass) passed++
@@ -445,7 +481,7 @@ describe('CheckSession, quick level', () => {
     expect(passed).toBeLessThanOrEqual(4)
   })
 
-  it('fails the replay attacker (a real recorded run played back) on the instructions, in most draws', async () => {
+  it('fails the replay attacker (a real recorded run played back) on the instructions, in most draws', { timeout: 30_000 }, async () => {
     const recorded = await runCheck({ seed: 101 })
     expect(recorded.final.verdict?.pass).toBe(true)
     const replay = recorded.session.exportReplay()
@@ -456,7 +492,8 @@ describe('CheckSession, quick level', () => {
     let failedTask = 0
     for (const seed of SEEDS) {
       // As the screen sets it up (Verify.tsx): pulse source from the recording, phone series always present.
-      const r = await runCheck({ seed, replay, pulseSource: replay.source, phoneSeries: new Series() })
+      // Once the recording runs out no face is seen, so the flashes wait their longest: give it time.
+      const r = await runCheck({ seed, replay, pulseSource: replay.source, phoneSeries: new Series(), maxMs: 40_000 })
       expect(r.final.phase).toBe('done')
       const kinds = r.final.tasks.map((t) => t.kind).join(',')
       if (r.final.tasks.some((t) => !t.done)) failedTask++
@@ -483,8 +520,9 @@ describe('CheckSession, quick level', () => {
     expect(r.final.pulse?.present, r.final.pulse?.reason).toBe(true)
   })
 
-  it('gives two distinct instructions, never left and right, then one flash after the last window', async () => {
+  it('gives two distinct instructions in any order, never left and right; flashes only after them, with the dot shown', async () => {
     const firstKinds = new Set<TaskKind>()
+    const lastKinds = new Set<TaskKind>()
     const flashOffsets: number[] = []
     for (const seed of SEEDS) {
       const r = await runCheck({ seed })
@@ -496,6 +534,7 @@ describe('CheckSession, quick level', () => {
       expect(kinds.includes('left') && kinds.includes('right')).toBe(false)
       expect(s.tasks.map((t) => t.kind)).toEqual(kinds)
       firstKinds.add(kinds[0])
+      lastKinds.add(kinds[kinds.length - 1])
 
       // Each instruction appears at its planned moment (to within a frame or two).
       shown.forEach((t, i) => {
@@ -505,39 +544,50 @@ describe('CheckSession, quick level', () => {
         expect(t.untilMs - t.atMs).toBe(CONFIG.taskWindowMs)
       })
 
-      // The flash: after the last instruction's window has closed.
-      expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
+      // The flashes: the first a moment after the last instruction ends (this face is still and its eyes
+      // open, so none waits), the next far enough on for the pupil to have widened again.
+      expect(s.stimuli).toHaveLength(CONFIG.quickFlashCount)
       const last = shown[shown.length - 1]
-      const afterWindow = s.stimuli[0].atMs - last.untilMs
-      expect(afterWindow).toBeGreaterThanOrEqual(CONFIG.flashAfterTasksMinMs - 2 * FRAME_MS)
-      expect(afterWindow).toBeLessThanOrEqual(CONFIG.flashAfterTasksMaxMs + 2 * FRAME_MS)
+      const afterLast = s.stimuli[0].atMs - last.untilMs
+      expect(afterLast).toBeGreaterThanOrEqual(CONFIG.flashAfterTasksQuickMinMs - 2 * FRAME_MS)
+      expect(afterLast).toBeLessThanOrEqual(CONFIG.flashAfterTasksQuickMaxMs + 2 * FRAME_MS)
+      const gap = s.stimuli[1].atMs - s.stimuli[0].atMs
+      expect(gap).toBeGreaterThanOrEqual(CONFIG.stimulusGapMinMs - 2 * FRAME_MS)
+      expect(gap).toBeLessThanOrEqual(CONFIG.stimulusGapMaxMs + 2 * FRAME_MS)
+      // No flash while any instruction is on screen, and the dot is up before the first.
+      for (const e of s.stimuli) expect(shown.some((t) => e.atMs >= t.atMs && e.atMs <= t.untilMs + 150)).toBe(false)
+      expect(r.lookHereAt).toBeGreaterThan(last.untilMs)
+      expect(r.lookHereAt).toBeLessThan(s.stimuli[0].atMs)
+      expect(s.lookHere).toBe(false)
       flashOffsets.push(s.stimuli[0].atMs - runningAt)
     }
-    // Different draws give different instructions and different flash moments.
+    // Different draws give different instructions, in any order, and different flash moments.
     expect(firstKinds.size).toBeGreaterThanOrEqual(3)
+    expect(lastKinds.size).toBeGreaterThanOrEqual(3)
     expect(new Set(flashOffsets.map((x) => Math.round(x / 50))).size).toBeGreaterThanOrEqual(10)
     expect(Math.max(...flashOffsets) - Math.min(...flashOffsets)).toBeGreaterThan(600)
   })
 
-  it('lasts about 12 to 13.5 s from the first frame to the decision', async () => {
-    // From config.ts: last window ends at 1.5 + 4.4 + 3.8 = 9.7 s, the flash 0.3-1.8 s later, then a 2 s tail.
-    const tasksEnd = CONFIG.taskFirstMs + (CONFIG.taskCount - 1) * (CONFIG.taskWindowMs + CONFIG.taskGapMs) + CONFIG.taskWindowMs
-    const shortest = tasksEnd + CONFIG.flashAfterTasksMinMs + CONFIG.tailMs
-    const longest = tasksEnd + CONFIG.flashAfterTasksMaxMs + CONFIG.tailMs
+  it('lasts about 17.5 to 21 s from the first frame to the decision', async () => {
+    // From config.ts: the last instruction ends at 1.5 + 4.4 + 3.8 = 9.7 s; the first flash 0.8-2.2 s
+    // later; the second 4-6 s after that, then a 3.2 s tail for the pupil to widen again.
+    const lastEnd = CONFIG.taskFirstMs + (CONFIG.taskCount - 1) * (CONFIG.taskWindowMs + CONFIG.taskGapMs) + CONFIG.taskWindowMs
+    const gaps = CONFIG.quickFlashCount - 1
     const lengths: number[] = []
     for (const seed of SEEDS) {
       const r = await runCheck({ seed })
       const length = r.decidingAt - r.runningAt
       lengths.push(length)
-      expect(length).toBeGreaterThanOrEqual(shortest)
-      expect(length).toBeLessThanOrEqual(longest + 3 * FRAME_MS)
+      expect(length).toBeGreaterThanOrEqual(lastEnd + CONFIG.flashAfterTasksQuickMinMs + gaps * CONFIG.stimulusGapMinMs + CONFIG.tailMs)
+      expect(length).toBeLessThanOrEqual(lastEnd + CONFIG.flashAfterTasksQuickMaxMs + gaps * CONFIG.stimulusGapMaxMs + CONFIG.tailMs + 3 * FRAME_MS)
     }
-    expect(Math.min(...lengths)).toBeGreaterThanOrEqual(11_500)
-    expect(Math.max(...lengths)).toBeLessThanOrEqual(16_000)
+    expect(Math.min(...lengths)).toBeGreaterThanOrEqual(17_500)
+    expect(Math.max(...lengths)).toBeLessThanOrEqual(21_200)
   })
 })
 
-describe('CheckSession, strong level with the simulated device', () => {
+// Real time passes too (the device signs with Web Crypto), and the countdown adds three seconds.
+describe('CheckSession, strong level with the simulated device', { timeout: 15_000 }, () => {
   const key = () => import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
 
   it("forwards the device's signed verdict unchanged", async () => {

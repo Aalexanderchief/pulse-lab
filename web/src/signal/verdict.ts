@@ -1,5 +1,6 @@
 import { CONFIG } from './config'
 import type { PulseReading } from './peaks'
+import type { PupilPhases } from './pupil'
 import type { Side } from './reactions'
 import { TASK_NAME, type TaskResult } from './tasks'
 
@@ -13,6 +14,28 @@ export interface StimulusEvidence {
   deviceMs: number | null
   /** Heart rate after minus before, beats per minute; a bonus, never required. */
   heartRateDelta: number | null
+  /** The pupil light reflex: smaller after the flash, then wider again. Null when no pupil was measured. */
+  pupil?: PupilPhases | null
+  /** The pupil's size around the flash, as a share of its size before: [ms from the flash, share]. */
+  pupilCurve?: [number, number][]
+  /** How much brighter the face got while the screen was white (0.2 = +20%); null when not measured. */
+  flashStrength?: number | null
+}
+
+/** The typical flash strength over the flashes, or null when none was measured. */
+export function typicalFlashStrength(stimuli: readonly StimulusEvidence[]): number | null {
+  const x = stimuli.map((s) => s.flashStrength).filter((v): v is number => v != null && Number.isFinite(v)).sort((a, b) => a - b)
+  return x.length ? x[Math.floor((x.length - 1) / 2)] : null
+}
+
+/** Smaller once the light went off, and wider again soon after: what only a living eye does. */
+export function pupilReacted(s: StimulusEvidence): boolean {
+  return !!s.pupil?.after.seen
+}
+
+/** Whether any pupil size was measured around this flash. */
+export function pupilMeasured(s: StimulusEvidence): boolean {
+  return s.pupil?.after.drop != null
 }
 
 export interface Verdict {
@@ -23,11 +46,26 @@ export interface Verdict {
 }
 
 /**
- * The flash covers the whole screen, so the reaction is a startled blink (or what the device
- * measured). Eye movements are still recorded, but with no side to look toward they prove nothing.
+ * The flash covers the whole screen, so the reaction is the pupil's light reflex, a startled blink,
+ * or what the device measured. Eye movements are still recorded, but with no side to look toward
+ * they prove nothing.
  */
 export function reacted(s: StimulusEvidence): boolean {
-  return s.blinkMs !== null || s.deviceMs !== null
+  return pupilReacted(s) || s.blinkMs !== null || s.deviceMs !== null
+}
+
+/** The reason line for the pupil reflex; null when no pupil was measured at any flash. */
+export function pupilReason(stimuli: readonly StimulusEvidence[]): string | null {
+  const measured = stimuli.filter(pupilMeasured).length
+  if (measured === 0) return null
+  const seen = stimuli.filter(pupilReacted).length
+  if (seen > 0) return `Pupils shrank and widened again after ${seen} of ${stimuli.length} flashes`
+  const none = `No pupil reflex after ${stimuli.length === 1 ? 'the flash' : `any of ${stimuli.length} flashes`}`
+  const strength = typicalFlashStrength(stimuli)
+  if (strength !== null && strength < CONFIG.flashWeakBelow) {
+    return `${none}: the flash made your face only ${Math.round(strength * 100)}% brighter, so the screen barely reached your eyes. Turn the screen brightness up, sit closer and keep bright lamps out of your face`
+  }
+  return none
 }
 
 /**
@@ -44,6 +82,8 @@ export function decide(pulse: PulseReading, stimuli: readonly StimulusEvidence[]
 
   if (reactions >= needed) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
   else reasons.push(`Reacted to only ${reactions} of ${stimuli.length} stimuli`)
+  const pupil = pupilReason(stimuli)
+  if (pupil) reasons.push(pupil)
 
   const jumps = stimuli.filter((s) => s.heartRateDelta !== null && s.heartRateDelta >= 2).length
   if (jumps > 0) reasons.push(`Heart rate rose after ${jumps} stimul${jumps > 1 ? 'i' : 'us'}`)

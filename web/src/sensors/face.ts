@@ -5,6 +5,8 @@ export interface FaceFrame {
   found: boolean
   /** 0 = eyes open, 1 = eyes shut (the more closed eye). */
   blink: number
+  /** Each eye's own closure, the subject's right eye first; for testing per-eye blinks in the lab. */
+  blinkEyes?: [number, number]
   /** Positive when the subject looks toward the right side of the screen. */
   gazeX: number
   /** Head turn: positive when the subject turns toward their own left. About -1 to 1. */
@@ -91,7 +93,8 @@ export class FaceTracker {
 
     const score: Record<string, number> = {}
     for (const c of shapes) score[c.categoryName] = c.score
-    const blink = Math.max(score.eyeBlinkLeft ?? 0, score.eyeBlinkRight ?? 0)
+    const blinkEyes: [number, number] = [score.eyeBlinkRight ?? 0, score.eyeBlinkLeft ?? 0]
+    const blink = Math.max(...blinkEyes)
     // "Left" and "Right" are the subject's own. The left eye turning in and the right eye
     // turning out both mean a look toward the subject's right: the screen's right side.
     const gazeX =
@@ -126,9 +129,25 @@ export class FaceTracker {
       this.patch(points[CHEEK_A].x * w, points[CHEEK_A].y * h, faceWidth * 0.15, faceWidth * 0.15),
       this.patch(points[CHEEK_B].x * w, points[CHEEK_B].y * h, faceWidth * 0.15, faceWidth * 0.15),
     ].filter((p) => p !== null)
-    if (patches.length === 0) return { t: nowMs, found: false, blink, gazeX, ...pose, red: 0, green: 0, blue: 0 }
+    if (patches.length === 0) return { t: nowMs, found: false, blink, blinkEyes, gazeX, ...pose, red: 0, green: 0, blue: 0 }
     const avg = (k: 0 | 1 | 2) => patches.reduce((sum, p) => sum + p[k], 0) / patches.length
-    return { t: nowMs, found: true, blink, gazeX, ...pose, red: avg(0), green: avg(1), blue: avg(2) }
+    return { t: nowMs, found: true, blink, blinkEyes, gazeX, ...pose, red: avg(0), green: avg(1), blue: avg(2) }
+  }
+
+  /**
+   * Where the face from the frame `read` last looked at is, and how big its irises are in camera
+   * pixels (how close it is). Null when no face was found.
+   */
+  presence(video: HTMLVideoElement): { centreX: number; centreY: number; irisRadiusPx: number } | null {
+    const points = this.lastPoints
+    if (!points || points.length < 478 || video.videoWidth === 0) return null
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    let sum = 0
+    for (const { centre, edge } of IRISES) {
+      for (const i of edge) sum += Math.hypot((points[i].x - points[centre].x) * vw, (points[i].y - points[centre].y) * vh)
+    }
+    return { centreX: points[NOSE_TIP].x, centreY: points[NOSE_TIP].y, irisRadiusPx: sum / 8 }
   }
 
   /**
