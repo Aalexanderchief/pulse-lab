@@ -169,7 +169,7 @@ describe('decide', () => {
   })
 
   it('passes a pulse with two reactions out of three', () => {
-    const v = decide(pulse, [stim({ blinkMs: 180 }), stim({ gazeMs: 220, gazeToward: true }), stim({})])
+    const v = decide(pulse, [stim({ blinkMs: 180 }), stim({ deviceMs: 220 }), stim({})])
     expect(v.pass).toBe(true)
     expect(v.reactions).toBe(2)
   })
@@ -180,10 +180,11 @@ describe('decide', () => {
     expect(v.reasons[0]).toMatch(/no pulse/i)
   })
 
-  it('fails a replay: real pulse, reactions at the wrong moments', () => {
-    const v = decide(pulse, [stim({}), stim({ gazeMs: 300, gazeToward: false }), stim({})])
+  it('fails a replay: real pulse, but no blink at the flash', () => {
+    // An eye movement alone does not count: the flash fills the screen, so there is no side to look toward.
+    const v = decide(pulse, [stim({}), stim({ gazeMs: 300, gazeToward: true }), stim({})])
     expect(v.pass).toBe(false)
-    expect(v.reasons.join(' ')).toMatch(/wrong way/)
+    expect(v.reasons.join(' ')).toMatch(/only 0 of 3/)
   })
 
   it('never requires a heart-rate jump', () => {

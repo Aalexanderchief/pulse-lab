@@ -24,7 +24,7 @@ moments (see the rules below).
 | `{"type":"task","i":0,"kind":"left","t":15500,"ms":3800}` | The device has just given face task `i`. `kind` is one of `blink` (blink twice), `left` (turn your head left), `right` (turn your head right), `nod` (nod your head), `tilt` (tilt your head to either side); left and right are the subject's own. `t` = device clock in ms, `ms` = how long the subject has to follow it. The browser shows the instruction at once and hides it after `ms`. |
 | `{"type":"task_done","i":0,"done":true,"ms":640,"detail":"turned after 640 ms"}` | The window of task `i` has closed and the device judged it. `ms` = from the instruction to the first sign of following it, `null` when not done. `detail` is one line for the evidence list (for example `turned the wrong way`, `only one blink`, `head did not nod`). For display only. |
 | `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi sends one per camera frame while a check runs. `t` = device clock in ms, `p` = raw pulse value, `m` = motion size (0 when there is no gyroscope). For display only. |
-| `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes that half of the screen and beeps at once. |
+| `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes the whole screen white and beeps at once. `side` is still sent but no longer shown (since 2026-12-05). |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |
 | `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. It is for display only: `pass` and `score` already include the tasks, and the signature does not cover the list. |
@@ -57,7 +57,8 @@ A pulse is present (45 to 180 beats a minute, at least 6 beats, intervals that v
 not wildly) **and** the body reacted to at least min(2, n) of the n stimuli within 60 to 700 ms
 **and**, when the device gives face tasks, every task was followed. Which reaction is measured
 depends on the sensors: a flinch on the gyroscope, a touch on the touch pin, or (Raspberry Pi
-with the camera) a blink or an eye movement toward the stimulus side.
+with the camera) a startled blink. The flash fills the whole screen, so an eye movement toward a
+side no longer counts.
 
 A face task is judged on the device's own camera, by the same rules as `judgeTask` in
 `web/src/signal/tasks.ts` (thresholds in `pi/signal_math.py`, kept in step with

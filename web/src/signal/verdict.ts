@@ -22,8 +22,12 @@ export interface Verdict {
   reasons: string[]
 }
 
+/**
+ * The flash covers the whole screen, so the reaction is a startled blink (or what the device
+ * measured). Eye movements are still recorded, but with no side to look toward they prove nothing.
+ */
 export function reacted(s: StimulusEvidence): boolean {
-  return s.blinkMs !== null || (s.gazeMs !== null && s.gazeToward) || s.deviceMs !== null
+  return s.blinkMs !== null || s.deviceMs !== null
 }
 
 /**
@@ -40,9 +44,6 @@ export function decide(pulse: PulseReading, stimuli: readonly StimulusEvidence[]
 
   if (reactions >= needed) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
   else reasons.push(`Reacted to only ${reactions} of ${stimuli.length} stimuli`)
-
-  const wrongWay = stimuli.filter((s) => s.gazeMs !== null && !s.gazeToward).length
-  if (wrongWay > 0) reasons.push(`Eyes moved the wrong way ${wrongWay} time${wrongWay > 1 ? 's' : ''}`)
 
   const jumps = stimuli.filter((s) => s.heartRateDelta !== null && s.heartRateDelta >= 2).length
   if (jumps > 0) reasons.push(`Heart rate rose after ${jumps} stimul${jumps > 1 ? 'i' : 'us'}`)

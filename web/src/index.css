@@ -1337,24 +1337,14 @@ input.address {
   overflow-wrap: anywhere;
 }
 
-/* The stimulus: one half of the whole screen turns white. Keep it big, bright and instant. */
+/* The stimulus: the whole screen turns white. Keep it big, bright and instant. */
 
 .flash {
   position: fixed;
-  top: 0;
-  bottom: 0;
-  width: 50vw;
+  inset: 0;
   background: #fff;
   z-index: 50;
   pointer-events: none;
-}
-
-.flash-L {
-  left: 0;
-}
-
-.flash-R {
-  right: 0;
 }
 
 /* Phone sensor page */
@@ -1514,5 +1504,186 @@ input.address {
 
   .wordmark-draw path {
     stroke-dashoffset: 0;
+  }
+}
+
+/* Pupil experiment (#/pupil): always dark, so the pupils start wide and the flash shrinks them hard. */
+
+.lab {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--ink);
+  padding-bottom: 48px;
+}
+
+.lab .topbar .chip {
+  margin-right: auto;
+}
+
+.lab .brand {
+  margin-right: 0;
+}
+
+/* Where to look: just under the camera, so the iris faces it. */
+.lab-fixation {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  background: var(--pulse);
+  box-shadow: 0 0 0 6px rgb(255 90 110 / 18%);
+  z-index: 5;
+}
+
+.lab-grid {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 0 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.lab-card {
+  background: var(--card);
+  border-radius: 22px;
+  padding: 24px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.lab-card h1 {
+  font-size: 1.7rem;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.lab-card h2 {
+  font-size: 1rem;
+  margin: 6px 0 0;
+}
+
+.lab-card p {
+  margin: 0;
+}
+
+.lab-eyes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.lab-eyes figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lab-eyes canvas {
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 14px;
+  background: #000;
+  image-rendering: pixelated;
+}
+
+.lab-eyes figcaption {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.lab-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.lab-stats dt {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.lab-stats dd {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+
+.lab-video {
+  width: 100%;
+  border-radius: 14px;
+  background: #000;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+}
+
+.lab-chart {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 5;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 4%);
+}
+
+.lab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lab-summary {
+  font-weight: 600;
+}
+
+.lab-trials {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lab-trials li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  font-size: 0.88rem;
+}
+
+.lab-trials li.hit {
+  border-color: rgb(79 216 151 / 45%);
+}
+
+.lab-trials li.hit strong {
+  color: var(--good-ink);
+}
+
+.lab-trials li.miss strong {
+  color: var(--pulse-ink);
+}
+
+.lab-link {
+  align-self: flex-start;
+}
+
+@media (max-width: 900px) {
+  .lab-grid {
+    grid-template-columns: 1fr;
+    padding: 0 16px;
   }
 }

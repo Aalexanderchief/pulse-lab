@@ -40,6 +40,16 @@ export const CONFIG = {
   nodThreshold: 0.07, // change in pitch (share of the eyes-to-chin distance)
   tiltThresholdDeg: 10,
 
+  // Pupil light reflex (experiment: not part of the verdict yet). Sizes are pupil radius / iris radius.
+  pupilMinContrast: 10, // red-channel levels between iris and pupil; less and the pupil cannot be told apart
+  pupilBaselineMs: 500, // the size before the flash: median of this stretch
+  pupilFromMs: 250, // the smallest size is looked for from here (the flash's own reflection is gone by then) ...
+  pupilToMs: 1_500, // ... to here
+  pupilMinDrop: 0.08, // shrinks by at least this share of its size before the flash
+  pupilOnsetMinMs: 150, // a pupil starts to shrink 200 to 500 ms after a flash
+  pupilOnsetMaxMs: 700,
+  pupilMinSnr: 3, // the drop is at least this many times the jitter before the flash
+
   // Session
   baselineMs: 12_000, // the device waits this long before its first stimulus (device/PROTOCOL.md)
   stimulusCount: 1,
@@ -49,7 +59,7 @@ export const CONFIG = {
   flashAfterTasksMinMs: 300,
   flashAfterTasksMaxMs: 1_800,
   tailMs: 2_000,
-  flashMs: 180,
+  flashMs: 500, // long enough to shrink the pupils too, for the pupil reflex (see #/pupil)
   minReactions: 2, // of stimulusCount
   heartRateWindowMs: 6_000,
 } as const

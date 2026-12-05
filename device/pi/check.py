@@ -210,12 +210,9 @@ class Check:
         return r
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
-        """Delay of a blink, or of an eye movement toward the stimulus side; None when neither came."""
-        blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
-        if blink is not None:
-            return blink
-        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side)
-        return delay if toward else None
+        """Delay of a startled blink; None when none came. The screen flashes whole, so `side` no
+        longer says where to look, and an eye movement proves nothing (web/src/signal/verdict.ts)."""
+        return sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
 
     def _pulse(self, start_ms: float, first_stimulus_ms: float) -> tuple[sm.PulseReading, list[float]]:
         """The pulse the verdict rests on, and the beats used for heart-rate changes (none from the face)."""
