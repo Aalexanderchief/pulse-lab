@@ -168,7 +168,7 @@ board's lamp flashes, press the BOOT button, or with the MPU6050 fitted just kee
 resting on it: a flinch counts. The press is deliberate, not a reflex: it proves a hand is at
 the device, and the pulse proves the hand is alive. Say it that way on stage.
 
-## State on 2026-12-05
+## State on 2026-12-06
 
 - The check logic, signing and the network link are tested with the scripted body (28 tests in
   `pi/test_check.py`: face tasks, the random first stimulus, finger, flinch and infrared pulse);
@@ -176,10 +176,20 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.
-- The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
-  against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
-  the beat detection, the button timing and the flinch thresholds are untested against real
-  sensors. **Whether a flash and a beep make a resting hand flinch enough to measure is not known:**
-  try it on a few people and adjust `FLINCH_MIN_DPS` and `FLINCH_FACTOR` (the same numbers are in
-  `esp32/src/main.cpp` and `pi/signal_math.py`). Its first stimulus now comes at a random moment
-  9 to 12 s after start; that build compiles (PlatformIO 6.2, 2026-12-05) but has not run on a board.
+- The ESP32 firmware's signing code is tested on a PC against the server's vectors
+  (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
+  USB, driven by a script and not yet through the browser):
+  - Two full checks. The pulse was found at 71 and 75 beats per minute, the finger detector held,
+    and both signatures verified against the device key. The first failed with 0 of 3 reactions
+    (nobody reacted); the second passed with 3 of 3, at 317, 283 and 336 ms. The messages do not
+    say whether a reaction was a flinch or a press of BOOT, so the flinch thresholds
+    (`FLINCH_MIN_DPS`, `FLINCH_FACTOR`, also in `pi/signal_math.py`) are still unproven.
+  - The pulse sensor's wave is small (about 50 to 70 counts of 4095) and needs the sensor taped
+    to the finger: pressing by hand gave no usable pulse. Each sample is the mean of 20 ms of
+    reads; with single reads the heartbeat was lost in the converter's noise.
+  - **The infrared pulse does not work as built:** with a finger on the TCRT5000 its analog pin
+    reads 0 to 5 (blinded by reflected light), so `bpm2` is 0 and `REQUIRE_IR_AGREEMENT` must stay
+    false. The same module's finger-in-place output works.
+  - **The knock test has measured nothing yet:** the relay was not fixed beside the MPU6050, and
+    three knocks gave 14 to 23 mg, which is sensor noise.
+  - This board does not enter download mode by itself: hold BOOT while uploading.
