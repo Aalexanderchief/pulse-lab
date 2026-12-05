@@ -5,10 +5,13 @@
 //   2. Stand-alone device: on "start" it runs a check itself, decides and signs.
 //
 // Wiring: pulse sensor signal -> GPIO 34, sensor + -> 3V3 (never 5 V), sensor - -> GND.
+//         MPU6050 SDA -> GPIO 21, SCL -> GPIO 22, VCC -> 3V3, GND -> GND (optional; found at start-up).
+// With the MPU6050 under the resting hand, a flinch after the flash counts as a reaction too.
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
 // flashes. That is a deliberate press, so it proves a hand is here, not a reflex. Say so on stage.
 
 #include <Arduino.h>
+#include <Wire.h>
 #include <esp_random.h>
 
 #include "hmac_sha256.h"
@@ -19,6 +22,9 @@ static const int PIN_PULSE = 34;
 static const int PIN_BUTTON = 0; // BOOT button, pressed = LOW
 static const int PIN_LAMP = 2;   // on-board lamp on most dev boards
 static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
+static const int PIN_SDA = 21;
+static const int PIN_SCL = 22;
+static const uint8_t MPU_ADDR = 0x68;
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
@@ -28,6 +34,11 @@ static const uint32_t GAP_MAX_MS = 7000;
 static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
 static const uint32_t REACT_MAX_MS = 800;
 static const uint32_t TAIL_MS = 2000;
+// A flinch is a reflex, so it may come sooner than a deliberate press.
+static const uint32_t FLINCH_MIN_MS = 60;
+static const uint32_t FLINCH_MAX_MS = 700;
+static const float FLINCH_MIN_DPS = 6.0f; // degrees a second; below this it is only tremor
+static const float FLINCH_FACTOR = 4.0f;  // times the hand's own movement just before the flash
 static const uint32_t FLASH_MS = 180;
 static const int MAX_STIMULI = 5;
 static const int MAX_BEATS = 48;
@@ -95,6 +106,47 @@ static bool readPulse(uint32_t now, int &bpm) {
   return true;
 }
 
+// ---- Motion (MPU6050) -----------------------------------------------------------------------
+
+static bool hasGyro = false;
+static bool biasSet = false;
+static float gyroBias[3] = {0, 0, 0};
+static float motion = 0;     // how fast the hand is turning right now, degrees a second
+static float motionRest = 0; // its usual level over the last second or so
+
+static void setupMotion() {
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  Wire.beginTransmission(MPU_ADDR);
+  hasGyro = Wire.endTransmission() == 0;
+  if (!hasGyro) return;
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); // power management: wake the chip
+  Wire.write(0x00);
+  Wire.endTransmission();
+}
+
+static void readMotion() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x43); // first of six gyroscope bytes
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom((int)MPU_ADDR, 6) != 6) return;
+  float sumSq = 0;
+  for (int axis = 0; axis < 3; axis++) {
+    const int hi = Wire.read();
+    const int lo = Wire.read();
+    const float dps = (int16_t)((hi << 8) | lo) / 131.0f; // 131 counts per degree a second
+    // The chip reads a few degrees a second even when still; follow that offset slowly and remove it.
+    if (!biasSet) gyroBias[axis] = dps;
+    gyroBias[axis] += 0.002f * (dps - gyroBias[axis]);
+    const float d = dps - gyroBias[axis];
+    sumSq += d * d;
+  }
+  biasSet = true;
+  motion = sqrtf(sumSq);
+  motionRest += 0.01f * (motion - motionRest);
+}
+
 // ---- Signing --------------------------------------------------------------------------------
 
 // HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
@@ -116,6 +168,7 @@ static int fired = 0;
 static uint32_t endAt = 0;
 static uint32_t lampOffAt = 0;
 static bool buttonWasDown = false;
+static float restAtStimulus = 0;
 
 static void startCheck(const String &newNonce, int n) {
   nonce = newNonce;
@@ -135,6 +188,7 @@ static void startCheck(const String &newNonce, int n) {
 static void fire(uint32_t now) {
   const char side = (esp_random() & 1) ? 'L' : 'R';
   firedAt[fired] = now;
+  restAtStimulus = motionRest;
   digitalWrite(PIN_LAMP, HIGH);
   if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, HIGH);
   lampOffAt = now + FLASH_MS;
@@ -171,6 +225,17 @@ static void stepCheck(uint32_t now) {
   }
   buttonWasDown = down;
 
+  // A flinch: the hand suddenly moves several times more than it did just before the flash.
+  if (hasGyro && fired > 0) {
+    const int i = fired - 1;
+    const uint32_t delay = now - firedAt[i];
+    if (reactionMs[i] < 0 && delay >= FLINCH_MIN_MS && delay <= FLINCH_MAX_MS &&
+        motion > max(FLINCH_MIN_DPS, FLINCH_FACTOR * restAtStimulus)) {
+      reactionMs[i] = delay;
+      Serial.printf("{\"type\":\"react\",\"i\":%d,\"ms\":%lu}\n", i, (unsigned long)delay);
+    }
+  }
+
   if ((int32_t)(now - endAt) >= 0) finishCheck(now);
 }
 
@@ -202,7 +267,7 @@ static bool isHex32(const String &s) {
 static void handleLine(const String &line) {
   const String cmd = field(line, "cmd");
   if (cmd == "hello") {
-    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":false,\"touch\":true,\"camera\":false}\n", DEVICE_ID);
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false}\n", DEVICE_ID, hasGyro ? "true" : "false");
   } else if (cmd == "start" && !running) {
     const String n = field(line, "nonce");
     // Only a nonce in the server's own shape is ever signed.
@@ -218,6 +283,7 @@ void setup() {
   pinMode(PIN_LAMP, OUTPUT);
   if (PIN_BUZZER >= 0) pinMode(PIN_BUZZER, OUTPUT);
   analogReadResolution(12);
+  setupMotion();
 }
 
 void loop() {
@@ -240,9 +306,10 @@ void loop() {
     nextSample = now + SAMPLE_EVERY_MS;
     const int raw = analogRead(PIN_PULSE);
     feedSample(now, raw);
+    if (hasGyro) readMotion();
     if ((int32_t)(now - nextSend) >= 0) {
       nextSend = now + SEND_EVERY_MS;
-      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":0}\n", (unsigned long)now, raw);
+      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f}\n", (unsigned long)now, raw, motion);
     }
   }
 

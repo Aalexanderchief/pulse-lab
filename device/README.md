@@ -4,10 +4,37 @@ The strong check's hardware. It measures the body itself, picks the stimulus mom
 decides, and signs its verdict with a key the browser never sees. Messages: `PROTOCOL.md`.
 
 ```
-USB camera ──> Raspberry Pi ──(Wi-Fi or cable, WebSocket)──> the check screen on the laptop
-                    ^
-pulse sensor ──> ESP32 ──(USB)        optional: lamps and buzzer on the Pi's pins
+   head unit (Pi 5 behind it)
+   [LED left] ───── USB camera ───── [LED right]      about 30 cm apart, paper over each LED
+                      buzzer
+                        │ USB                          Pi ──(Wi-Fi, WebSocket)──> check screen on the laptop
+   hand unit (ESP32): fingertip on the pulse sensor, hand resting on the MPU6050
 ```
+
+Build the hand unit first: it is also the fallback device if the Pi path fails.
+
+## Wiring
+
+| Part | Pin | Goes to |
+|---|---|---|
+| Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
+| Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
+| MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
+| LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
+| Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
+
+Each white LED needs a transistor, because it wants about 3.2 V and more current than a Pi pin gives:
+
+```
+Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long leg
+          emitter ── GND                   LED short leg ── collector
+```
+
+Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
+react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
+
+The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
+hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
 
 - **Raspberry Pi (`pi/`)**: the trusted part. The camera plugs into it, so the picture never
   passes through software an attacker controls. It reads blinks, eye movements and the face's
@@ -25,7 +52,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 echo "DEVICE_KEY=the-same-key-as-the-server" > ../secrets.env     # git-ignored
 python pulse_device.py                         # camera only
-python pulse_device.py --sensor /dev/ttyUSB0   # with the ESP32 pulse sensor
+python pulse_device.py --sensor /dev/ttyUSB0   # with the hand unit (pulse sensor and gyroscope)
 python pulse_device.py --gpio 17,27,22         # with left lamp, right lamp, buzzer on those pins
 ```
 
@@ -69,15 +96,19 @@ For an ESP32-S3 change `board` in `platformio.ini` and check the pin numbers at 
 `src/main.cpp` (the on-board lamp and the BOOT button differ between boards).
 
 Used alone: in the app choose Strong check and "Connect over USB" (Chrome or Edge). When the
-board's lamp flashes, press the BOOT button. That press is deliberate, not a reflex: it proves
-a hand is at the device, and the pulse proves the hand is alive. Say it that way on stage.
+board's lamp flashes, press the BOOT button, or with the MPU6050 fitted just keep the hand
+resting on it: a flinch counts. The press is deliberate, not a reflex: it proves a hand is at
+the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-05
 
-- The check logic, signing and the network link are tested with the scripted body (7 tests; one
+- The check logic, signing and the network link are tested with the scripted body (9 tests; one
   full run through the browser, accepted by the server).
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.
 - The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
   against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
-  the beat detection and the button timing are untested against a real sensor.
+  the beat detection, the button timing and the flinch thresholds are untested against real
+  sensors. **Whether a flash and a beep make a resting hand flinch enough to measure is not known:**
+  try it on a few people and adjust `FLINCH_MIN_DPS` and `FLINCH_FACTOR` (the same numbers are in
+  `esp32/src/main.cpp` and `pi/signal_math.py`).

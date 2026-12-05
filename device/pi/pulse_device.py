@@ -143,7 +143,10 @@ class Eyes(threading.Thread):
 
 
 class SensorHub(threading.Thread):
-    """Optional: a contact pulse sensor on an ESP32 that streams {"type":"s","t":..,"p":..} lines over USB."""
+    """Optional: the hand unit, an ESP32 that streams {"type":"s","t":..,"p":..,"m":..} lines over USB.
+
+    p is the contact pulse sensor, m the gyroscope under the hand (0 when it has none).
+    """
 
     def __init__(self, port: str):
         super().__init__(daemon=True)
@@ -151,6 +154,8 @@ class SensorHub(threading.Thread):
 
         self.serial = serial.Serial(port, 115200, timeout=1)
         self.samples: deque[tuple[float, float]] = deque(maxlen=3000)
+        self.motion: deque[tuple[float, float]] = deque(maxlen=3000)
+        self.has_motion = False
         self.lock = threading.Lock()
 
     def run(self) -> None:
@@ -165,12 +170,23 @@ class SensorHub(threading.Thread):
             if m.get("type") == "s":
                 with self.lock:
                     # Stamped on arrival with this device's clock; USB adds a few ms at most.
-                    self.samples.append((now_ms(), float(m["p"])))
+                    t = now_ms()
+                    self.samples.append((t, float(m["p"])))
+                    turning = float(m.get("m", 0))
+                    self.has_motion = self.has_motion or turning != 0
+                    if self.has_motion:
+                        self.motion.append((t, turning))
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
             out = list(self.samples)
             self.samples.clear()
+        return out
+
+    def take_motion(self) -> list[tuple[float, float]]:
+        with self.lock:
+            out = list(self.motion)
+            self.motion.clear()
         return out
 
 
@@ -199,6 +215,9 @@ class DeviceBody:
 
     def pulse_samples(self) -> list[tuple[float, float]]:
         return self.hub.take() if self.hub else []
+
+    def motion_samples(self) -> list[tuple[float, float]]:
+        return self.hub.take_motion() if self.hub else []
 
     def stimulus(self, index: int, side: str) -> None:
         if self.lights:
@@ -255,7 +274,7 @@ async def main() -> None:
                             "id": args.id,
                             "fw": "pi-0.1",
                             "pulse": True,
-                            "gyro": False,
+                            "gyro": bool(hub and hub.has_motion),
                             "touch": False,
                             "camera": True,
                         }
@@ -267,6 +286,7 @@ async def main() -> None:
                         eyes.frames()  # drop what was seen before this check
                         if hub:
                             hub.take()
+                            hub.take_motion()
                         check = Check(
                             key=key,
                             body=body,

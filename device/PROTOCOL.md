@@ -16,7 +16,7 @@ USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser sid
 | Message | Meaning |
 |---|---|
 | `{"type":"hello","id":"pulse-01","fw":"0.1","pulse":true,"gyro":false,"touch":true,"camera":false}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen labels it. |
-| `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi sends one per camera frame while a check runs. `t` = device clock in ms, `p` = raw pulse value, `m` = motion size (0 when there is no gyroscope). For display only. |
+| `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi sends one per camera frame while a check runs. `t` = device clock in ms, `p` = raw pulse value, `m` = how fast the hand is turning, in degrees a second (0 when there is no gyroscope). For display only. |
 | `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes that half of the screen and beeps at once. |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |

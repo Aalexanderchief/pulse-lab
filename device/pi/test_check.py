@@ -26,8 +26,10 @@ class Clock:
 class ScriptedBody:
     """A face in front of the camera. `pulse` gives it a heartbeat; `reacts` makes it blink after each stimulus."""
 
-    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1):
+    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, hand=None):
         self.clock, self.pulse, self.reacts = clock, pulse, reacts
+        self.hand = hand  # None = no gyroscope; "flinch", "still" or "shaking"
+        self.last_motion = 0.0
         self.fixed_blinks = list(blink_at_ms)  # a recording blinks when it blinked, whatever happens now
         self.stimuli: list[float] = []
         self.rand = random.Random(seed)
@@ -59,6 +61,18 @@ class ScriptedBody:
 
     def pulse_samples(self):
         return []
+
+    def motion_samples(self):
+        out = []
+        while self.hand and self.last_motion + 20 <= self.clock.t:
+            self.last_motion += 20
+            t = self.last_motion
+            level = 12.0 if self.hand == "shaking" else 0.8
+            turning = abs(self.rand.gauss(level, level / 4))
+            if self.hand == "flinch" and any(s + 180 <= t < s + 320 for s in self.stimuli):
+                turning += 40
+            out.append((t, turning))
+        return out
 
     def stimulus(self, index: int, side: str) -> None:
         self.stimuli.append(self.clock.t)
@@ -121,6 +135,19 @@ def test_pulse_can_be_made_optional_but_reactions_never_are():
     assert verdict["pass"] is True
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=False), require_pulse=False)
     assert verdict["pass"] is False
+
+
+def test_a_hand_flinch_counts_as_a_reaction_when_the_face_does_not_react():
+    verdict, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, hand="flinch"))
+    assert verdict["reactions"] == 3 and verdict["pass"] is True
+    assert all(160 <= m["ms"] <= 240 for m in sent if m["type"] == "react")
+
+
+def test_a_still_hand_and_a_hand_that_always_shakes_are_not_reactions():
+    for hand in ("still", "shaking"):
+        verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, hand=hand))
+        assert verdict["reactions"] == 0, hand
+        assert verdict["pass"] is False
 
 
 def test_signature_matches_the_server():

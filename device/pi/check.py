@@ -46,6 +46,10 @@ class Body(Protocol):
         """(time, value) from a contact pulse sensor since the last call; empty when there is none."""
         ...
 
+    def motion_samples(self) -> list[tuple[float, float]]:
+        """(time, degrees a second) from a gyroscope under the hand since the last call; empty when there is none."""
+        ...
+
     def stimulus(self, index: int, side: str) -> None:
         """Fire the device's own lights and buzzer, when it has them."""
         ...
@@ -74,6 +78,8 @@ class Check:
     _rgb: tuple[list[float], list[float], list[float]] = field(default_factory=lambda: ([], [], []))
     _sensor_t: list[float] = field(default_factory=list)
     _sensor_v: list[float] = field(default_factory=list)
+    _motion_t: list[float] = field(default_factory=list)
+    _motion_v: list[float] = field(default_factory=list)
 
     async def run(self, nonce: str, stimuli: int) -> dict:
         start = self.now_ms()
@@ -134,14 +140,19 @@ class Check:
         for t, v in self.body.pulse_samples():
             self._sensor_t.append(t)
             self._sensor_v.append(v)
+        for t, v in self.body.motion_samples():
+            self._motion_t.append(t)
+            self._motion_v.append(v)
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
-        """Delay of a blink, or of an eye movement toward the stimulus side; None when neither came."""
+        """Delay of a blink, an eye movement toward the stimulus side, or a hand flinch; None when none came."""
         blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
         if blink is not None:
             return blink
         delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side)
-        return delay if toward else None
+        if toward:
+            return delay
+        return sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
 
     def _pulse(self, start_ms: float, first_stimulus_ms: float) -> sm.PulseReading:
         if self._sensor_t:
