@@ -72,12 +72,31 @@ static const uint32_t FLASH_MS = 180;
 static const int MAX_STIMULI = 5;
 static const int MAX_BEATS = 48;
 
-// The infrared pulse is a tiny ripple on a large reading, so many reads are averaged into one.
-static int readAveraged(int pin, int times) {
+// One read of the ESP32's converter jitters by a dozen counts, which is more than a faint pulse.
+// So every pass of loop() reads both sensors, and a sample is the mean of all the reads of the
+// last 20 ms. That length also cancels mains hum and lamp flicker (50 and 100 Hz).
+struct Averager {
   long sum = 0;
-  for (int i = 0; i < times; i++) sum += analogRead(pin);
-  return (int)(sum / times);
-}
+  int reads = 0;
+  float previous = -1; // the mean of the 10 ms before this one
+
+  void add(int value) {
+    sum += value;
+    reads++;
+  }
+
+  float take(int pin) {
+    const float mean = reads > 0 ? (float)sum / reads : (float)analogRead(pin);
+    sum = 0;
+    reads = 0;
+    const float value = previous < 0 ? mean : 0.5f * (mean + previous);
+    previous = mean;
+    return value;
+  }
+};
+
+static Averager greenReads;
+static Averager infraredReads;
 
 static void buzzer(bool on) {
   if (PIN_BUZZER < 0) return;
@@ -108,7 +127,7 @@ struct BeatDetector {
     beats[beatCount++] = at;
   }
 
-  void feed(uint32_t now, int raw) {
+  void feed(uint32_t now, float raw) {
     if (slowMean == 0) slowMean = raw;
     slowMean += 0.01f * (raw - slowMean);           // about 1 s
     smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
@@ -498,14 +517,19 @@ void loop() {
     }
   }
 
+  greenReads.add(analogRead(PIN_PULSE));
+  if (PIN_PULSE_IR >= 0) infraredReads.add(analogRead(PIN_PULSE_IR));
+
   if ((int32_t)(now - nextSample) >= 0) {
     nextSample = now + SAMPLE_EVERY_MS;
-    const int raw = analogRead(PIN_PULSE);
-    green.feed(now, raw);
+    const float pulse = greenReads.take(PIN_PULSE);
+    const int raw = (int)lroundf(pulse);
+    green.feed(now, pulse);
     int raw2 = 0;
     if (PIN_PULSE_IR >= 0) {
-      raw2 = readAveraged(PIN_PULSE_IR, 16);
-      infrared.feed(now, raw2);
+      const float pulse2 = infraredReads.take(PIN_PULSE_IR);
+      raw2 = (int)lroundf(pulse2);
+      infrared.feed(now, pulse2);
     }
     if (hasGyro) readMotion();
     readFinger(now);
