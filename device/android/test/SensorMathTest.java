@@ -511,8 +511,34 @@ public final class SensorMathTest {
         assertEqObj("2handsClass", twoHandsRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
         assertTrue("2handsIsHand", twoHandsRes.isHand);
         assertNear("2handsFlatness", twoHandsRes.flatnessDeg, 54.5f, 0.5f);
-        assertTrue("2handsTremorBand", twoHandsRes.tremorBandRms >= 1.05f);
-        assertTrue("2handsRestGyro", twoHandsRes.restGyroRms >= 1.60f);
+        assertTrue("2handsTremorBand", twoHandsRes.tremorBandRms >= 0.68f);
+        assertTrue("2handsRestGyro", twoHandsRes.restGyroRms >= 1.00f);
+
+        // 2b. Very steady smaller hand (e.g. restGyro ~1.25, tremor ~0.85, low drift ~0.12, buzzGyro ~2.1) -> MUST STILL BE HUMAN_HAND!
+        List<Object> steadyHand = buildSyntheticTrace(
+                b, 42.0f, 1.20f, 0.55f, 0.12f, 0.12f,
+                0.62f, 0.30f, 2.10f, 0.28f, 0.18f, 1.90f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult steadyRes = b.analyze(steadyHand, 700.0, 1400, 1.5f, false, "steady-hand");
+        assertEqObj("steadyHandClass", steadyRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
+        assertTrue("steadyHandIsHand", steadyRes.isHand);
+
+        // 2c. Living hand wearing a passive steel ring (STATIC_METAL, low rate 1.5 uT/s) -> STILL HUMAN_HAND (amber warn),
+        //     vs. active electrical circuit / motor (DYNAMIC_METAL, 45 uT/s) -> REJECTED as MAGNETIC_METAL!
+        Method analyzeFull = b.evaluateStrongAxes.getDeclaringClass().getDeclaredMethod(
+                "analyzeHapticProbe", List.class, double.class, int.class, float.class, boolean.class,
+                String.class, EnclaveContracts.MagClass.class, float.class);
+        analyzeFull.setAccessible(true);
+        EnclaveContracts.HapticProbeResult ringHandRes = (EnclaveContracts.HapticProbeResult) analyzeFull.invoke(
+                null, steadyHand, 700.0, 1400, 22.0f, true, "ring-hand", EnclaveContracts.MagClass.STATIC_METAL, 1.5f);
+        assertEqObj("ringHandClass", ringHandRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
+        assertTrue("ringHandStillHuman", ringHandRes.isHand);
+        assertEqObj("ringHandPeakMag", ringHandRes.peakMagClass, EnclaveContracts.MagClass.STATIC_METAL);
+
+        EnclaveContracts.HapticProbeResult circuitHandRes = (EnclaveContracts.HapticProbeResult) analyzeFull.invoke(
+                null, oneHand, 700.0, 1400, 35.0f, true, "active-circuit", EnclaveContracts.MagClass.DYNAMIC_METAL, 45.0f);
+        assertEqObj("activeCircuitClass", circuitHandRes.surfaceClass, EnclaveContracts.SurfaceClass.MAGNETIC_METAL);
+        assertFalse("activeCircuitRejected", circuitHandRes.isHand);
+        assertEqObj("activeCircuitPeakMag", circuitHandRes.peakMagClass, EnclaveContracts.MagClass.DYNAMIC_METAL);
 
         // 3. Soft fabric / pillow / silicone dummy (matches real Huawei STK-LX1: tilted 19.5 deg, restGyro 0.50, tremor 0.41, buzzGyro 0.30) -> SOFT_FABRIC
         List<Object> fabric = buildSyntheticTrace(

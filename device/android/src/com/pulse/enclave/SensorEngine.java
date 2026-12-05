@@ -39,16 +39,16 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     private static final long MAG_EMIT_INTERVAL_MS = 50L;
     private static final long IMU_EMIT_INTERVAL_MS = 20L;
 
-    // Empirically calibrated on Huawei STK-LX1 (353 Hz BMI160 + AKM09918) across 6 environments:
-    // Living hands (1-hand, 2-hands): restGyro 5.58-6.12, tremor 3.12-3.75, tiltDrift 0.55-1.37 deg, buzzGyro 3.54-3.69, postGyro 3.59-3.74
-    // Inanimate surfaces (fabric, steel, plastic, wood/card): restGyro 0.25-0.63, tremor 0.17-0.46, tiltDrift 0.03-0.06 deg, buzzGyro 0.30-1.13
-    private static final float HAND_REST_GYRO_MIN_DPS = 1.60f;
-    private static final float HAND_TILT_DRIFT_MIN_DEG = 0.16f;
-    private static final float HAND_TREMOR_BAND_MIN_DPS = 1.05f;
+    // Empirically calibrated on Huawei STK-LX1 (353 Hz BMI160 + AKM09918) across 6 materials + multi-person steady-hand tests:
+    // Inanimate surfaces (fabric, denim, steel, plastic, wood): restGyro 0.25-0.63, tremor 0.17-0.46, tiltDrift 0.03-0.06 deg, buzzGyro 0.30-1.13
+    // Living hands (1-hand, 2-hand, braced-elbows, steady smaller hands): restGyro 1.0-6.12, tremor 0.70-3.75, tiltDrift 0.10-1.37 deg, buzzGyro 1.8-3.69
+    private static final float HAND_REST_GYRO_MIN_DPS = 1.00f;
+    private static final float HAND_TILT_DRIFT_MIN_DEG = 0.10f;
+    private static final float HAND_TREMOR_BAND_MIN_DPS = 0.68f;
     private static final float HAND_FLATNESS_MIN_DEG = 8.0f;
-    private static final float HAND_STRONG_GYRO_DPS = 2.40f;
-    private static final float HAND_BUZZ_GYRO_MIN_DPS = 1.75f;
-    private static final float POST_BUZZ_REFLEX_GYRO_MIN_DPS = 1.60f;
+    private static final float HAND_STRONG_GYRO_DPS = 2.00f;
+    private static final float HAND_BUZZ_GYRO_MIN_DPS = 1.65f;
+    private static final float POST_BUZZ_REFLEX_GYRO_MIN_DPS = 1.45f;
     private static final float POST_BUZZ_REFLEX_MULT = 1.15f;
     private static final float SOFT_FABRIC_BUZZ_MAX_MS2 = 2.2f;
     private static final float SOFT_FABRIC_BUZZ_GYRO_MAX_DPS = 0.55f;
@@ -95,6 +95,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     private float emaMagRateUtPerSec = 0f;
     private long lastMagEmitMs = 0L;
     private float latestMagDeltaUt = 0f;
+    private float latestMagRateUtPerSec = 0f;
+    private EnclaveContracts.MagClass latestMagClass = EnclaveContracts.MagClass.CLEAN;
     private boolean latestMagAnomaly = false;
 
     // IMU state (guarded by sensorLock)
@@ -123,6 +125,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
         List<ImuPoint> buffer;
         long startNs;
         float peakMagDeltaUt;
+        float peakMagRateUtPerSec;
+        EnclaveContracts.MagClass peakMagClass = EnclaveContracts.MagClass.CLEAN;
         boolean magAnomaly;
         boolean magChecked;
 
@@ -247,6 +251,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             emaMagRateUtPerSec = 0f;
             lastMagEmitMs = 0L;
             latestMagDeltaUt = 0f;
+            latestMagRateUtPerSec = 0f;
+            latestMagClass = EnclaveContracts.MagClass.CLEAN;
             latestMagAnomaly = false;
         }
     }
@@ -321,16 +327,20 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
 
             List<ImuPoint> samples;
             float peakMagDeltaUt;
+            float peakMagRateUtPerSec;
+            EnclaveContracts.MagClass peakMagClass;
             boolean magAnomaly;
             synchronized (sensorLock) {
                 samples = new ArrayList<>(captured);
                 peakMagDeltaUt = run.peakMagDeltaUt;
+                peakMagRateUtPerSec = run.peakMagRateUtPerSec;
+                peakMagClass = run.peakMagClass;
                 magAnomaly = run.magAnomaly;
             }
-            result = analyzeHapticProbe(samples, buzzStartMs, buzzMs, peakMagDeltaUt, magAnomaly, materialLabel);
-            if (materialLabel != null && !materialLabel.isEmpty()) {
-                Log.i("PulseCal", formatPulseCalJson(result));
-            }
+            String effectiveLabel = (materialLabel != null && !materialLabel.isEmpty()) ? materialLabel : "probe";
+            result = analyzeHapticProbe(samples, buzzStartMs, buzzMs, peakMagDeltaUt, magAnomaly,
+                    materialLabel, peakMagClass, peakMagRateUtPerSec);
+            Log.i("PulseCal", formatPulseCalJson(result, effectiveLabel));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             result = new EnclaveContracts.HapticProbeResult(
@@ -413,6 +423,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             latestAccelMs2 = 0f;
             run.startNs = SystemClock.elapsedRealtimeNanos();
             run.peakMagDeltaUt = magCalibrated ? latestMagDeltaUt : 0f;
+            run.peakMagRateUtPerSec = magCalibrated ? latestMagRateUtPerSec : 0f;
+            run.peakMagClass = magCalibrated ? latestMagClass : EnclaveContracts.MagClass.CLEAN;
             run.magAnomaly = magCalibrated && latestMagAnomaly;
             run.buffer = buffer;
         }
@@ -835,6 +847,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             float deltaUt = Math.abs(magUt - magBaselineUt);
             EnclaveContracts.MagClass classification = classifyMagnetometer(deltaUt, magUt, emaMagRateUtPerSec);
             latestMagDeltaUt = deltaUt;
+            latestMagRateUtPerSec = emaMagRateUtPerSec;
+            latestMagClass = classification;
             latestMagAnomaly = (classification != EnclaveContracts.MagClass.CLEAN);
 
             Run run = activeRun;
@@ -842,6 +856,12 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                 run.magChecked = true;
                 if (deltaUt > run.peakMagDeltaUt) {
                     run.peakMagDeltaUt = deltaUt;
+                }
+                if (emaMagRateUtPerSec > run.peakMagRateUtPerSec) {
+                    run.peakMagRateUtPerSec = emaMagRateUtPerSec;
+                }
+                if (classification.ordinal() > run.peakMagClass.ordinal()) {
+                    run.peakMagClass = classification;
                 }
                 if (latestMagAnomaly) {
                     run.magAnomaly = true;
@@ -1194,7 +1214,18 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     static EnclaveContracts.HapticProbeResult analyzeHapticProbe(
             List<ImuPoint> samples, double buzzStartMs, int buzzMs,
             float peakMagDeltaUt, boolean magAnomaly, String materialLabel) {
+        return analyzeHapticProbe(samples, buzzStartMs, buzzMs, peakMagDeltaUt, magAnomaly, materialLabel,
+                magAnomaly ? EnclaveContracts.MagClass.STATIC_METAL : EnclaveContracts.MagClass.CLEAN, 0f);
+    }
+
+    static EnclaveContracts.HapticProbeResult analyzeHapticProbe(
+            List<ImuPoint> samples, double buzzStartMs, int buzzMs,
+            float peakMagDeltaUt, boolean magAnomaly, String materialLabel,
+            EnclaveContracts.MagClass peakMagClass, float peakMagRateUtPerSec) {
         String safeLabel = materialLabel != null ? materialLabel : "";
+        EnclaveContracts.MagClass safeMagClass = peakMagClass != null
+                ? peakMagClass
+                : (magAnomaly ? EnclaveContracts.MagClass.STATIC_METAL : EnclaveContracts.MagClass.CLEAN);
         if (samples == null || samples.size() < 10) {
             int count = samples == null ? 0 : samples.size();
             return new EnclaveContracts.HapticProbeResult(
@@ -1204,7 +1235,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                     buzzMs, count, 0f, 0f, 0f, 0f, 0f, 0f, -1,
                     peakMagDeltaUt, magAnomaly, new float[0],
                     0f, 0f, 0f, 0f, 0f, 0f, 0f,
-                    EnclaveContracts.SurfaceClass.UNKNOWN, safeLabel);
+                    EnclaveContracts.SurfaceClass.UNKNOWN, safeLabel,
+                    safeMagClass, peakMagRateUtPerSec);
         }
 
         double buzzEndMs = buzzStartMs + buzzMs;
@@ -1271,46 +1303,61 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
         float[] wave = buildCenteredWave(allAccel, WAVE_TARGET_POINTS);
 
         boolean hasHumanTremor = tremorBandRms >= HAND_TREMOR_BAND_MIN_DPS
-                && restGyroRms >= HAND_REST_GYRO_MIN_DPS
-                && (restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG || restGyroRms >= HAND_STRONG_GYRO_DPS);
+                && restGyroRms >= HAND_REST_GYRO_MIN_DPS;
         boolean hasBuzzCompliance = buzzGyroRms >= HAND_BUZZ_GYRO_MIN_DPS;
+        boolean hasLivingGripCue = restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG
+                || hasBuzzCompliance
+                || postBuzzGyroRms >= POST_BUZZ_REFLEX_GYRO_MIN_DPS
+                || flinchMs >= 0;
         boolean hasGripReaction = flinchMs >= 0
                 || (postBuzzGyroRms >= POST_BUZZ_REFLEX_GYRO_MIN_DPS
                 && postBuzzGyroRms >= restGyroRms * POST_BUZZ_REFLEX_MULT);
         boolean notRigidChatter = (buzzRms >= 1.3f * ringDownRms && buzzRms > 0.01f)
                 || (buzzRms < RIGID_CHATTER_BUZZ_MAX_MS2 && zChatterRatio < RIGID_CHATTER_Z_MAX);
         boolean heldPosture = flatnessDeg >= HAND_FLATNESS_MIN_DEG;
+        boolean activeCircuitEm = safeMagClass == EnclaveContracts.MagClass.DYNAMIC_METAL;
+        boolean passiveMetalDc = safeMagClass == EnclaveContracts.MagClass.STATIC_METAL;
 
         EnclaveContracts.SurfaceClass surfaceClass;
         boolean isHand;
         String title;
         String summary;
 
-        if (magAnomaly && !hasHumanTremor) {
+        if (activeCircuitEm) {
             surfaceClass = EnclaveContracts.SurfaceClass.MAGNETIC_METAL;
             isHand = false;
-            title = "FERROMAGNETIC METAL";
+            title = "ACTIVE CIRCUIT / MOTOR EM";
             summary = String.format(Locale.US,
-                    "Ferromagnetic anomaly (peak Δ%.1f µT) with no living micro-tremor (rest %.2f°/s, drift %.2f°, buzzGyro %.2f°/s).",
-                    peakMagDeltaUt, restGyroRms, restTiltDriftDeg, buzzGyroRms);
-        } else if (hasHumanTremor && (hasBuzzCompliance || heldPosture || hasGripReaction) && notRigidChatter) {
+                    "Time-varying EM waves detected (peak %.1f µT/s, Δ%.1f µT) — electric motor / actuator circuit signature.",
+                    peakMagRateUtPerSec, peakMagDeltaUt);
+        } else if (magAnomaly && !hasHumanTremor) {
+            surfaceClass = EnclaveContracts.SurfaceClass.MAGNETIC_METAL;
+            isHand = false;
+            title = "PASSIVE METAL SURFACE";
+            summary = String.format(Locale.US,
+                    "Steady DC magnetic offset (peak Δ%.1f µT, %.1f µT/s) with no living micro-tremor (rest %.2f°/s, drift %.2f°).",
+                    peakMagDeltaUt, peakMagRateUtPerSec, restGyroRms, restTiltDriftDeg);
+        } else if (hasHumanTremor && hasLivingGripCue && (hasBuzzCompliance || heldPosture || hasGripReaction) && notRigidChatter) {
             surfaceClass = EnclaveContracts.SurfaceClass.HUMAN_HAND;
             isHand = true;
-            title = magAnomaly ? "HAND + MAGNETIC WARN" : "LIVE HUMAN HAND";
+            title = passiveMetalDc ? "LIVE HUMAN HAND · PASSIVE METAL" : "LIVE HUMAN HAND";
             summary = String.format(Locale.US,
-                    "Living hand tremor (%.2f°/s, band %.2f°/s, drift %.2f°, tilt %.0f°)%s. BuzzGyro %.2f°/s, accel %.2f m/s², decay %.2f%s.",
+                    "Living hand tremor (%.2f°/s, band %.2f°/s, drift %.2f°, tilt %.0f°)%s. BuzzGyro %.2f°/s, accel %.2f m/s²%s.",
                     restGyroRms, tremorBandRms, restTiltDriftDeg, flatnessDeg,
                     flinchMs >= 0
                             ? (" + flinch at " + flinchMs + " ms")
                             : (hasGripReaction ? String.format(Locale.US, " + grip reaction %.2f°/s", postBuzzGyroRms) : ""),
-                    buzzGyroRms, buzzRms, decayRatio,
-                    magAnomaly ? String.format(Locale.US, " [MAG ANOMALY Δ%.1f µT]", peakMagDeltaUt) : "");
+                    buzzGyroRms, buzzRms,
+                    passiveMetalDc
+                            ? String.format(Locale.US, " [PASSIVE METAL DC Δ%.1f µT · %.1f µT/s — ring/watch, not an active circuit]",
+                                    peakMagDeltaUt, peakMagRateUtPerSec)
+                            : "");
         } else if (magAnomaly && !heldPosture && !hasGripReaction) {
             surfaceClass = EnclaveContracts.SurfaceClass.MAGNETIC_METAL;
             isHand = false;
-            title = "FERROMAGNETIC METAL";
+            title = "PASSIVE METAL SURFACE";
             summary = String.format(Locale.US,
-                    "Ferromagnetic anomaly (peak Δ%.1f µT) without held posture or living grip reaction.",
+                    "Steady DC magnetic offset (peak Δ%.1f µT) without held posture or living grip reaction.",
                     peakMagDeltaUt);
         } else if (buzzGyroRms < SOFT_FABRIC_BUZZ_GYRO_MAX_DPS && buzzRms < SOFT_FABRIC_BUZZ_MAX_MS2) {
             surfaceClass = EnclaveContracts.SurfaceClass.SOFT_FABRIC;
@@ -1333,17 +1380,22 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                 restGyroRms, restAccelRms, buzzRms, ringDownRms, dampingRatio,
                 flinchMs, peakMagDeltaUt, magAnomaly, wave,
                 restTiltDriftDeg, flatnessDeg, tremorBandRms, buzzGyroRms,
-                zChatterRatio, postBuzzGyroRms, decayRatio, surfaceClass, safeLabel);
+                zChatterRatio, postBuzzGyroRms, decayRatio, surfaceClass, safeLabel,
+                safeMagClass, peakMagRateUtPerSec);
     }
 
     static String formatPulseCalJson(EnclaveContracts.HapticProbeResult r) {
+        return formatPulseCalJson(r, r.materialLabel);
+    }
+
+    static String formatPulseCalJson(EnclaveContracts.HapticProbeResult r, String label) {
         return String.format(Locale.US,
                 "{\"label\":\"%s\",\"buzzMs\":%d,\"hz\":%.1f,\"samples\":%d,"
                         + "\"restGyro\":%.2f,\"restAccel\":%.3f,\"tiltDrift\":%.2f,\"flatDeg\":%.1f,\"tremor\":%.2f,"
                         + "\"buzzRms\":%.2f,\"buzzGyro\":%.2f,\"zChatter\":%.2f,\"ringDown\":%.2f,"
                         + "\"damp\":%.2f,\"decay\":%.2f,\"postGyro\":%.2f,\"flinchMs\":%d,"
-                        + "\"magDelta\":%.1f,\"magAnom\":%b,\"class\":\"%s\",\"isHand\":%b}",
-                escapeJson(r.materialLabel),
+                        + "\"magDelta\":%.1f,\"magRate\":%.1f,\"magClass\":\"%s\",\"magAnom\":%b,\"class\":\"%s\",\"isHand\":%b}",
+                escapeJson(label != null ? label : ""),
                 r.buzzMs,
                 finiteOrZero(r.sampleRateHz),
                 r.sampleCount,
@@ -1361,6 +1413,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                 finiteOrZero(r.postBuzzGyroRms),
                 r.flinchMs,
                 finiteOrZero(r.peakMagDeltaUt),
+                finiteOrZero(r.peakMagRateUtPerSec),
+                r.peakMagClass.name(),
                 r.magAnomaly,
                 r.surfaceClass.name(),
                 r.isHand);

@@ -86,7 +86,7 @@ public final class EnclaveViews {
         // Display only: mirrors SensorEngine's clean window. The class colour comes from the engine.
         private static final float CLEAN_DELTA_UT = 10f;
         private static final float CLEAN_MAX_UT = 85f;
-        private static final String[] LABELS = {"CLEAN", "STATIC METAL", "DYNAMIC MOTOR"};
+        private static final String[] LABELS = {"CLEAN", "PASSIVE METAL", "ACTIVE CIRCUIT"};
 
         private final Paint fill = fillPaint();
         private final Paint line;

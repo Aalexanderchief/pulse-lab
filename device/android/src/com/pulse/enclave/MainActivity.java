@@ -242,22 +242,22 @@ public class MainActivity extends Activity
         magGauge.setReading(s);
         if (!s.calibrated) {
             magNumber.setTextColor(TEXT);
-            magRate.setText(format("Δ — µT   %.1f µT/s", s.rateUtPerSec));
+            magRate.setText(format("DC Δ — µT  ·  EM %.1f µT/s", s.rateUtPerSec));
             banner(magBanner, "CALIBRATING · HOLD STILL", MUTED);
             return;
         }
-        magRate.setText(format("Δ %.1f µT   %.1f µT/s", s.deltaUt, s.rateUtPerSec));
+        magRate.setText(format("DC Δ %.1f µT  ·  EM %.1f µT/s", s.deltaUt, s.rateUtPerSec));
         int color = EnclaveViews.magColor(s.classification);
         magNumber.setTextColor(color);
         switch (s.classification) {
             case STATIC_METAL:
-                banner(magBanner, "STATIC METAL · RING / WATCH / STEEL", color);
+                banner(magBanner, "PASSIVE METAL (DC) · RING / WATCH / STEEL", color);
                 break;
             case DYNAMIC_METAL:
-                banner(magBanner, "DYNAMIC MOTOR · MOVING MAGNET / SERVO", color);
+                banner(magBanner, "ACTIVE CIRCUIT / MOTOR · EM WAVES DETECTED", color);
                 break;
             default:
-                banner(magBanner, "CLEAN · HUMAN HAND / EARTH FIELD", color);
+                banner(magBanner, "CLEAN · LIVING HAND / NO EM CIRCUIT", color);
                 break;
         }
     }
@@ -333,14 +333,21 @@ public class MainActivity extends Activity
         int color = EnclaveViews.surfaceColor(r.surfaceClass);
         switch (r.surfaceClass) {
             case HUMAN_HAND:
-                if (r.magAnomaly) banner(probeBanner, "HAND + MAGNETIC WARN", WARN);
-                else banner(probeBanner, "LIVE HUMAN HAND", color);
+                if (r.peakMagClass == EnclaveContracts.MagClass.STATIC_METAL || r.magAnomaly) {
+                    banner(probeBanner, "LIVE HUMAN HAND · PASSIVE METAL (RING/WATCH)", WARN);
+                } else {
+                    banner(probeBanner, "LIVE HUMAN HAND", color);
+                }
                 break;
             case SOFT_FABRIC:
                 banner(probeBanner, "SOFT FABRIC / FAKE SURFACE · REJECTED", color);
                 break;
             case MAGNETIC_METAL:
-                banner(probeBanner, "FERROMAGNETIC METAL · REJECTED", color);
+                if (r.peakMagClass == EnclaveContracts.MagClass.DYNAMIC_METAL) {
+                    banner(probeBanner, "ACTIVE CIRCUIT / MOTOR EM · REJECTED", color);
+                } else {
+                    banner(probeBanner, "PASSIVE METAL SURFACE · REJECTED", color);
+                }
                 break;
             case RIGID_SURFACE:
                 banner(probeBanner, "RIGID SURFACE · REJECTED", color);
@@ -691,7 +698,7 @@ public class MainActivity extends Activity
 
     private void buildMagCard(LinearLayout root) {
         LinearLayout card = card(root);
-        add(card, cardTitle("RAW MAGNETOMETER", "AKM09918 · µT"), 0);
+        add(card, cardTitle("RAW MAGNETOMETER", "AKM09918 · Passive Metal (DC) vs. Active Circuit (EM)"), 0);
 
         LinearLayout numberRow = new LinearLayout(this);
         numberRow.setBaselineAligned(true);
