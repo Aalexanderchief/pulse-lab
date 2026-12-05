@@ -35,6 +35,8 @@ export interface Snapshot {
   /** 0 to 1 through the run. */
   progress: number
   faceFound: boolean
+  /** Whether a finger is on the device's pulse sensor; null when the device cannot tell. */
+  fingerOn: boolean | null
   framesAnalysed: number
   pulse: PulseReading | null
   stimuli: StimulusEvidence[]
@@ -103,6 +105,7 @@ export const IDLE: Snapshot = {
   message: '',
   progress: 0,
   faceFound: false,
+  fingerOn: null,
   framesAnalysed: 0,
   pulse: null,
   stimuli: [],
@@ -152,6 +155,7 @@ export class CheckSession {
   private replayPulseIndex = 0
   private replayLoops = 0
   private frameCount = 0
+  private fingerNow: boolean | null = null
   private deviceDeadline = Infinity
   private raf = 0
   private stopped = false
@@ -253,8 +257,9 @@ export class CheckSession {
     const device = this.o.device
     if (!device) throw new Error('No Pulse device is connected')
     device.handlers = {
-      onSample: (deviceMs, pulse) => {
+      onSample: (deviceMs, pulse, _motion, finger) => {
         if (this.o.pulseSource === 'device') this.ownPulse.push(this.deviceClock.toLocal(deviceMs, performance.now()), pulse)
+        if (finger !== undefined) this.fingerNow = finger
       },
       // The device picks the moment and the side; the screen only obeys.
       onStimulus: (_i, side) => this.fire(side),
@@ -356,7 +361,7 @@ export class CheckSession {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
       const total = this.o.level === 'quick' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
-      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
+      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount, fingerOn: this.fingerNow })
     }
 
     if (this.o.level === 'quick' && now >= this.endMs) {
@@ -519,6 +524,16 @@ export class CheckSession {
         // A device without a camera gives no tasks: they are checked here and are not part of the signature.
         reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
       }
+      if (v.bpm2 !== undefined) {
+        reasons.splice(
+          1,
+          0,
+          v.bpm2 > 0
+            ? `Infrared pulse on a second finger: ${v.bpm2} beats per minute, ${v.agree ? 'the same heart' : 'which does not match'}`
+            : 'No infrared pulse found on the second sensor',
+        )
+      }
+      if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       this.set({
         pulse: reading,
         stimuli,
