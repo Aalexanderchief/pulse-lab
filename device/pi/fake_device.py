@@ -70,8 +70,8 @@ async def main() -> None:
     args = parser.parse_args()
     key = os.environ.get("DEVICE_KEY") or "dev-device-key-change-me"
 
-    print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")
-    async with serve(make_handler(key, args.dead), "0.0.0.0", args.port):
+    print(f"Fake Pulse device on ws://127.0.0.1:{args.port} ({'dead' if args.dead else 'alive'})")
+    async with serve(make_handler(key, args.dead), "127.0.0.1", args.port):
         await asyncio.Future()
 
 

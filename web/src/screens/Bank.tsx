@@ -21,9 +21,43 @@ function spentNonces(): string[] {
   }
 }
 
+function peekNonce(token: string): string | null {
+  try {
+    const raw = token.split('.')[0]
+    if (!raw) return null
+    const base64 = raw.replace(/-/g, '+').replace(/_/g, '/')
+    const pad = base64.length % 4 ? '='.repeat(4 - (base64.length % 4)) : ''
+    const parsed = JSON.parse(atob(base64 + pad)) as { nonce?: unknown }
+    return typeof parsed.nonce === 'string' ? parsed.nonce : null
+  } catch {
+    return null
+  }
+}
+
 /** What the bank does with a token: ask the server about it, then spend its nonce, once. */
 async function redeem(token: string): Promise<Outcome> {
   try {
+    // Reject already-spent nonces upfront (can only decline, never approve).
+    const nonce = peekNonce(token)
+    const ledger = spentNonces()
+    if (nonce && ledger.includes(nonce)) {
+      return {
+        answer: {
+          success: true,
+          human: true,
+          level: 'strong',
+          score: 0,
+          nonce,
+          siteKey: MERIDIAN_SITE_KEY,
+          ctx: '',
+          deviceId: null,
+          axes: null,
+          iat: 0,
+          exp: 0,
+        },
+        spent: true,
+      }
+    }
     // Without the transaction hash there is nothing to compare with, so nothing is submitted.
     const expectedCtx = await sha256Hex(MERIDIAN_WIRE_RAW)
     const r = await fetch(`${API_BASE}/api/siteverify`, {
@@ -33,7 +67,6 @@ async function redeem(token: string): Promise<Outcome> {
     })
     const answer = (await r.json()) as SiteVerifyResult
     if (!answer.success) return { answer, spent: false }
-    const ledger = spentNonces()
     if (ledger.includes(answer.nonce)) return { answer, spent: true }
     sessionStorage.setItem(SPENT_KEY, JSON.stringify([...ledger, answer.nonce]))
     return { answer, spent: false }

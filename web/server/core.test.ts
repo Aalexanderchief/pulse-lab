@@ -174,12 +174,13 @@ describe('pinned device signature vectors', () => {
     const dev = 'pulse-pi-01'
     expect(deviceMessage(nonce, ctx, dev, true, 92)).toBe(`${nonce}|${ctx}|${dev}|1|92`)
     expect(deriveDeviceKey(dev)).toBe(createHmac('sha256', 'test-master-key').update(dev).digest('hex'))
-    // Shared vector with device/pi/test_check.py and device/esp32/test/test_hmac.cpp (using direct key "test-device-key")
+    // Exact hex vectors pinned identically in device/pi/test_check.py and device/esp32/test/test_hmac.cpp
     const directPass = createHmac('sha256', 'test-device-key').update(deviceMessage(nonce, '', 'pulse-01', true, 92)).digest('hex')
     const directFail = createHmac('sha256', 'test-device-key').update(deviceMessage(nonce, ctx, 'pulse-01', false, 0)).digest('hex')
-    expect(directPass).toHaveLength(64)
-    expect(directFail).toHaveLength(64)
-    expect(directPass).not.toBe(directFail)
+    const derivedPass = createHmac('sha256', deriveDeviceKey(dev)).update(deviceMessage(nonce, ctx, dev, true, 92)).digest('hex')
+    expect(directPass).toBe('3b57cf6e036123060124607e0742d6cb1ec7093046145cf70775c30ab0a9cd44')
+    expect(directFail).toBe('4e9e0390f08d0c5a823ecae58c555840f0a471879aef10c7073989d4c49b12e2')
+    expect(derivedPass).toBe('2c1520c7d24f9c41beeba6bad400e1afc6d053a07f99d83b96006134692bac53')
   })
 })
 

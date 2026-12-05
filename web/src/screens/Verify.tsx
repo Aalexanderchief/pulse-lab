@@ -36,9 +36,6 @@ const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
 const NO_MEDIA = 'This browser gives pages no camera here (the page must be on https or localhost).'
 
-/** The pairing token is only meaningful to a Pi on the network. */
-const connectOverNetwork = connectDeviceOverNetwork as (url: string, pairingToken?: string) => Promise<PulseDevice>
-
 type Attack = 'none' | 'deepfake' | 'replay' | 'forge' | 'wrong-context'
 
 const SPEEDS: { level: Level; name: string; time: string }[] = [
@@ -445,7 +442,7 @@ export function Verify() {
     setDeviceError('')
     setConnecting(true)
     try {
-      const found = overNetwork ? await connectOverNetwork(deviceUrl.trim(), pairingToken.trim() || undefined) : await connectDevice()
+      const found = overNetwork ? await connectDeviceOverNetwork(deviceUrl.trim(), pairingToken.trim() || undefined) : await connectDevice()
       if (!mounted.current) return void found.close()
       if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl.trim())
       watchForLoss(found, () => dropDevice(found, 'The Pulse device disconnected. Back on the virtual enclave.'))
@@ -491,6 +488,21 @@ export function Verify() {
             ? 'The verdict was changed after the device signed it.'
             : (SERVER_ERRORS[error] ?? 'The server refused this answer.'),
         code: error,
+      }
+    }
+    const rpStep = s.pipeline.find((p) => p.stage === 'siteverify')
+    if (rpStep?.status === 'fail') {
+      const code = rpStep.detail ?? 'context-mismatch'
+      return {
+        tone: 'bad',
+        title: 'REJECTED BY THE RELYING PARTY',
+        sub:
+          code === 'context-mismatch'
+            ? 'The signature is valid, but it was bound to a different transaction (€5 coffee ≠ €250,000 wire).'
+            : code === 'site-mismatch'
+              ? 'The signature was issued for a different site.'
+              : 'The relying party rejected this token.',
+        code,
       }
     }
     return (claims?.pass ?? s.verdict.pass)
@@ -785,7 +797,7 @@ export function Verify() {
           </div>
         )}
         <div className="replay-export">
-          <button disabled={s.phase !== 'done' || contestant !== 'human' || attack !== 'none'} onClick={saveReplay}>
+          <button disabled={s.phase !== 'done' || strong || contestant !== 'human' || attack !== 'none'} onClick={saveReplay}>
             Save this run as the replay attacker
           </button>
           <span className="muted small">After an honest run. Put the downloaded files in web/public/attackers/.</span>
