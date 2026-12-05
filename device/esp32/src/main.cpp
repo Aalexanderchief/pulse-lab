@@ -7,7 +7,8 @@
 // Wiring: pulse sensor signal -> GPIO 34, sensor + -> 3V3 (never 5 V), sensor - -> GND.
 //         MPU6050 SDA -> GPIO 21, SCL -> GPIO 22, VCC -> 3V3, GND -> GND (optional; found at start-up).
 // With the MPU6050 under the resting hand, a flinch after the flash counts as a reaction too.
-//         TCRT5000 D0 -> GPIO 27, VCC -> 3V3, GND -> GND (A0 -> GPIO 35, not read yet).
+//         TCRT5000 D0 -> GPIO 27, A0 -> GPIO 35, VCC -> 3V3, GND -> GND.
+// GPIO 35 is streamed as "p2": an experimental infrared pulse reading. Nothing decides on it yet.
 // The TCRT5000 sits beside the pulse sensor and tells the device a finger is really there.
 // If it is NOT fitted, set PIN_FINGER to -1, or every check fails on "the finger left".
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
@@ -28,6 +29,7 @@ static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
 static const int PIN_SDA = 21;
 static const int PIN_SCL = 22;
 static const uint8_t MPU_ADDR = 0x68;
+static const int PIN_PULSE_IR = 35;          // infrared detector's analog output; -1 when not fitted
 static const int PIN_FINGER = 27;            // TCRT5000 D0; -1 when not fitted
 static const bool FINGER_ACTIVE_LOW = true;  // most boards pull D0 low when something is close
 static const uint32_t FINGER_GRACE_MS = 3000; // time to settle the finger after the check starts
@@ -49,6 +51,13 @@ static const float FLINCH_FACTOR = 4.0f;  // times the hand's own movement just 
 static const uint32_t FLASH_MS = 180;
 static const int MAX_STIMULI = 5;
 static const int MAX_BEATS = 48;
+
+// The infrared pulse is a tiny ripple on a large reading, so many reads are averaged into one.
+static int readAveraged(int pin, int times) {
+  long sum = 0;
+  for (int i = 0; i < times; i++) sum += analogRead(pin);
+  return (int)(sum / times);
+}
 
 // ---- Beat detection -------------------------------------------------------------------------
 
@@ -345,11 +354,10 @@ void loop() {
     readFinger(now);
     if ((int32_t)(now - nextSend) >= 0) {
       nextSend = now + SEND_EVERY_MS;
-      if (PIN_FINGER >= 0) {
-        Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f,\"f\":%d}\n", (unsigned long)now, raw, motion, fingerOn ? 1 : 0);
-      } else {
-        Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f}\n", (unsigned long)now, raw, motion);
-      }
+      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f", (unsigned long)now, raw, motion);
+      if (PIN_FINGER >= 0) Serial.printf(",\"f\":%d", fingerOn ? 1 : 0);
+      if (PIN_PULSE_IR >= 0) Serial.printf(",\"p2\":%d", readAveraged(PIN_PULSE_IR, 16));
+      Serial.print("}\n");
     }
   }
 

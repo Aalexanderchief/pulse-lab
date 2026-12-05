@@ -20,7 +20,8 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
 | Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
 | MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
-| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 (not read yet) / 3V3 / GND |
+| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
+| Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
 | Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
 
@@ -39,6 +40,11 @@ screw on its board until its light comes on with a finger over it and goes off w
 check then says the finger left while it did not, the board's output is the other way round:
 flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
 `PIN_FINGER` to -1**, or every check fails on "the finger left".
+
+**Infrared pulse experiment.** GPIO 35 is streamed as `p2` in every sample line. With a finger
+resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through the
+fingertip), watch `p2` in `pio device monitor`: if it rises and falls about once a second, by
+more than a few counts, a second pulse reading is worth building. Nothing decides on it yet.
 
 The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
 hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
