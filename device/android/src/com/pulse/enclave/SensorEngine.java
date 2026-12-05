@@ -202,6 +202,10 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     }
 
     public void runHapticProbe(final int buzzMs, final EnclaveContracts.ProbeListener listener) {
+        runHapticProbe(buzzMs, "", listener);
+    }
+
+    public void runHapticProbe(final int buzzMs, final String materialLabel, final EnclaveContracts.ProbeListener listener) {
         final int safeBuzzMs = Math.max(50, buzzMs);
         final Run run = new Run(false);
         final Run busy;

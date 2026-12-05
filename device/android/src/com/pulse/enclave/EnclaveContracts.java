@@ -13,6 +13,14 @@ public final class EnclaveContracts {
         DYNAMIC_METAL
     }
 
+    public enum SurfaceClass {
+        HUMAN_HAND,
+        SOFT_FABRIC,
+        RIGID_SURFACE,
+        MAGNETIC_METAL,
+        UNKNOWN
+    }
+
     public static final class MagSnapshot {
         public final float x;
         public final float y;
@@ -58,12 +66,44 @@ public final class EnclaveContracts {
         public final float peakMagDeltaUt;
         public final boolean magAnomaly;
         public final float[] wave;
+        /** Total 3D gyro-integrated angular drift during the rest window (degrees). */
+        public final float restTiltDriftDeg;
+        /** Angle from flat horizontal (0 deg = lying flat on a surface, 15..90 deg = held). */
+        public final float flatnessDeg;
+        /** High-frequency physiological tremor proxy during rest (deg/s). */
+        public final float tremorBandRms;
+        /** Gyro RMS during the buzz window (deg/s). */
+        public final float buzzGyroRms;
+        /** Share of buzz linear accel along screen-normal Z axis (0..1); higher on chattering rigid surfaces. */
+        public final float zChatterRatio;
+        /** Gyro RMS in post-buzz reflex window (180..750 ms after buzz end, deg/s). */
+        public final float postBuzzGyroRms;
+        /** Late ring-down (120..300 ms) divided by buzz RMS; captures hollow/drum resonance. */
+        public final float decayRatio;
+        /** Classified physical environment (separates living hand from soft fabric, rigid surfaces, and metal). */
+        public final SurfaceClass surfaceClass;
+        /** Optional calibration material tag (e.g. "1-hand", "fabric", "steel"), or empty string. */
+        public final String materialLabel;
 
         public HapticProbeResult(boolean isHand, String title, String summary, int buzzMs,
                                  int sampleCount, float sampleRateHz, float restGyroRms,
                                  float restAccelRms, float buzzRms, float ringDownRms,
                                  float dampingRatio, int flinchMs, float peakMagDeltaUt,
                                  boolean magAnomaly, float[] wave) {
+            this(isHand, title, summary, buzzMs, sampleCount, sampleRateHz, restGyroRms,
+                    restAccelRms, buzzRms, ringDownRms, dampingRatio, flinchMs, peakMagDeltaUt,
+                    magAnomaly, wave, 0f, 0f, 0f, 0f, 0f, 0f, 0f,
+                    isHand ? SurfaceClass.HUMAN_HAND : SurfaceClass.UNKNOWN, "");
+        }
+
+        public HapticProbeResult(boolean isHand, String title, String summary, int buzzMs,
+                                 int sampleCount, float sampleRateHz, float restGyroRms,
+                                 float restAccelRms, float buzzRms, float ringDownRms,
+                                 float dampingRatio, int flinchMs, float peakMagDeltaUt,
+                                 boolean magAnomaly, float[] wave,
+                                 float restTiltDriftDeg, float flatnessDeg, float tremorBandRms,
+                                 float buzzGyroRms, float zChatterRatio, float postBuzzGyroRms,
+                                 float decayRatio, SurfaceClass surfaceClass, String materialLabel) {
             this.isHand = isHand;
             this.title = title;
             this.summary = summary;
@@ -79,6 +119,15 @@ public final class EnclaveContracts {
             this.peakMagDeltaUt = peakMagDeltaUt;
             this.magAnomaly = magAnomaly;
             this.wave = wave;
+            this.restTiltDriftDeg = restTiltDriftDeg;
+            this.flatnessDeg = flatnessDeg;
+            this.tremorBandRms = tremorBandRms;
+            this.buzzGyroRms = buzzGyroRms;
+            this.zChatterRatio = zChatterRatio;
+            this.postBuzzGyroRms = postBuzzGyroRms;
+            this.decayRatio = decayRatio;
+            this.surfaceClass = surfaceClass != null ? surfaceClass : SurfaceClass.UNKNOWN;
+            this.materialLabel = materialLabel != null ? materialLabel : "";
         }
     }
 
