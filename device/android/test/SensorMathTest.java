@@ -480,19 +480,19 @@ public final class SensorMathTest {
         float swayDrift = (Float) b.computeTiltDriftDeg.invoke(null, swayPts);
         assertTrue("posturalSwayDriftNonZero", swayDrift >= 0.45f);
 
-        // 1. 1-hand living grip -> HUMAN_HAND, isHand = true
+        // 1. 1-hand living grip (matches real Huawei STK-LX1: restGyro ~6.1, tremor ~3.7, tiltDrift ~1.3, buzzGyro ~3.5) -> HUMAN_HAND
         List<Object> oneHand = buildSyntheticTrace(
-                b, 34f, 1.15f, 1.80f, 0.05f, 0.08f,
-                1.42f, 0.52f, 4.10f, 0.41f, 0.25f, 1.85f, 280.0, 7.5f);
-        EnclaveContracts.HapticProbeResult oneHandRes = b.analyze(oneHand, 700.0, 1400, 1.2f, false, "1-hand");
+                b, 52.8f, 4.5f, 3.2f, 0.20f, 0.35f,
+                0.65f, 0.34f, 3.54f, 0.25f, 0.20f, 3.59f, 280.0, 14.0f);
+        EnclaveContracts.HapticProbeResult oneHandRes = b.analyze(oneHand, 700.0, 1400, 1.5f, false, "1-hand");
         assertEqObj("1handClass", oneHandRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
         assertTrue("1handIsHand", oneHandRes.isHand);
-        assertNear("1handFlatness", oneHandRes.flatnessDeg, 34.0f, 0.5f);
-        assertTrue("1handTiltDrift", oneHandRes.restTiltDriftDeg >= 0.15f);
-        assertTrue("1handTremorBand", oneHandRes.tremorBandRms >= 0.60f);
-        assertTrue("1handZChatterLow", oneHandRes.zChatterRatio < 0.72f);
+        assertNear("1handFlatness", oneHandRes.flatnessDeg, 52.8f, 0.5f);
+        assertTrue("1handTiltDrift", oneHandRes.restTiltDriftDeg >= 0.16f);
+        assertTrue("1handTremorBand", oneHandRes.tremorBandRms >= 1.05f);
+        assertTrue("1handBuzzGyro", oneHandRes.buzzGyroRms >= 1.75f);
         assertTrue("1handFlinchDetected", oneHandRes.flinchMs >= 1400 + 40 && oneHandRes.flinchMs <= 1400 + 520);
-        assertTrue("1handPostBuzzGyro", oneHandRes.postBuzzGyroRms >= 0.90f);
+        assertTrue("1handPostBuzzGyro", oneHandRes.postBuzzGyroRms >= 1.60f);
 
         String calJson = b.pulseCalJson(oneHandRes);
         assertTrue("pulseCalHasLabel", calJson.contains("\"label\":\"1-hand\""));
@@ -503,57 +503,61 @@ public final class SensorMathTest {
                         && calJson.contains("\"tremor\":") && calJson.contains("\"zChatter\":")
                         && calJson.contains("\"decay\":") && calJson.contains("\"postGyro\":"));
 
-        // 2. 2-hand steady living grip (lower tremor ~0.55 deg/s, mild sway, held at 25 deg) -> HUMAN_HAND
+        // 2. 2-hand steady living grip (matches real Huawei STK-LX1: restGyro ~5.6, tremor ~3.1, drift ~0.55, buzzGyro ~3.7) -> HUMAN_HAND
         List<Object> twoHands = buildSyntheticTrace(
-                b, 25f, 0.55f, 0.85f, 0.04f, 0.05f,
-                1.20f, 0.50f, 2.10f, 0.35f, 0.20f, 0.75f, -1.0, 0f);
-        EnclaveContracts.HapticProbeResult twoHandsRes = b.analyze(twoHands, 700.0, 1400, 1.0f, false, "2-hands");
+                b, 54.5f, 3.6f, 2.2f, 0.15f, 0.30f,
+                0.65f, 0.39f, 3.69f, 0.39f, 0.25f, 3.74f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult twoHandsRes = b.analyze(twoHands, 700.0, 1400, 1.6f, false, "2-hands");
         assertEqObj("2handsClass", twoHandsRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
         assertTrue("2handsIsHand", twoHandsRes.isHand);
-        assertNear("2handsFlatness", twoHandsRes.flatnessDeg, 25.0f, 0.5f);
-        assertTrue("2handsTremorBand", twoHandsRes.tremorBandRms >= 0.30f);
-        assertTrue("2handsRestGyroReasonable", twoHandsRes.restGyroRms >= 0.45f && twoHandsRes.restGyroRms < 1.0f);
+        assertNear("2handsFlatness", twoHandsRes.flatnessDeg, 54.5f, 0.5f);
+        assertTrue("2handsTremorBand", twoHandsRes.tremorBandRms >= 1.05f);
+        assertTrue("2handsRestGyro", twoHandsRes.restGyroRms >= 1.60f);
 
-        // 3. Soft fabric / pillow / silicone dummy (damped buzz 1.1, clean mag, low Z-chatter, ZERO tremor/drift) -> SOFT_FABRIC, isHand = false
+        // 3. Soft fabric / pillow / silicone dummy (matches real Huawei STK-LX1: tilted 19.5 deg, restGyro 0.50, tremor 0.41, buzzGyro 0.30) -> SOFT_FABRIC
         List<Object> fabric = buildSyntheticTrace(
-                b, 1.0f, 0f, 0f, 0.08f, 0.015f,
-                1.10f, 0.48f, 0.80f, 0.25f, 0.14f, 0.08f, -1.0, 0f);
-        EnclaveContracts.HapticProbeResult fabricRes = b.analyze(fabric, 700.0, 1400, 0.8f, false, "fabric");
+                b, 19.5f, 0.35f, 0.20f, 0.15f, 0.12f,
+                0.57f, 0.18f, 0.28f, 0.30f, 0.16f, 0.44f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult fabricRes = b.analyze(fabric, 700.0, 1400, 4.6f, false, "fabric");
         assertEqObj("fabricClass", fabricRes.surfaceClass, EnclaveContracts.SurfaceClass.SOFT_FABRIC);
         assertFalse("fabricNotHand", fabricRes.isHand);
-        assertTrue("fabricZeroDrift", fabricRes.restTiltDriftDeg < 0.05f);
-        assertTrue("fabricTinyTremor", fabricRes.tremorBandRms < 0.15f);
-        assertTrue("fabricDampedBuzz", fabricRes.buzzRms < 2.2f);
-        assertTrue("fabricLowZChatter", fabricRes.zChatterRatio < 0.72f);
+        assertTrue("fabricLowDrift", fabricRes.restTiltDriftDeg < 0.16f);
+        assertTrue("fabricLowTremor", fabricRes.tremorBandRms < 1.05f);
+        assertTrue("fabricLowBuzzGyro", fabricRes.buzzGyroRms < 0.55f);
 
-        // 3b. Tilted rocking pillow (24 deg tilt, slow 1.2 Hz settle sway, ZERO 9 Hz physiological tremor) -> STILL SOFT_FABRIC!
+        // 3b. Tilted rocking pillow (24 deg tilt, slow 1.2 Hz settle sway, low tremor, soft buzzGyro 0.30) -> STILL SOFT_FABRIC!
         List<Object> tiltedPillow = buildSyntheticTrace(
-                b, 24.0f, 0f, 0.65f, 0.05f, 0.015f,
-                1.15f, 0.45f, 0.90f, 0.26f, 0.14f, 0.08f, -1.0, 0f);
+                b, 24.0f, 0.15f, 0.65f, 0.10f, 0.05f,
+                0.57f, 0.20f, 0.30f, 0.26f, 0.14f, 0.35f, -1.0, 0f);
         EnclaveContracts.HapticProbeResult pillowRes = b.analyze(tiltedPillow, 700.0, 1400, 0.7f, false, "fabric-tilted");
         assertEqObj("tiltedPillowClass", pillowRes.surfaceClass, EnclaveContracts.SurfaceClass.SOFT_FABRIC);
         assertFalse("tiltedPillowNotHand", pillowRes.isHand);
-        assertTrue("tiltedPillowLowTremorBand", pillowRes.tremorBandRms < 0.30f);
+        assertTrue("tiltedPillowLowTremorBand", pillowRes.tremorBandRms < 1.05f);
 
-        // 4. Ferromagnetic steel (high buzz RMS, high Z-chatter, zero tremor, magAnomaly = true) -> MAGNETIC_METAL, isHand = false
+        // 4. Ferromagnetic steel (high magAnomaly = true, zero living tremor) -> MAGNETIC_METAL, isHand = false
         List<Object> steel = buildSyntheticTrace(
-                b, 0.5f, 0f, 0f, 0.06f, 0.01f,
-                7.20f, 0.90f, 3.80f, 2.40f, 1.20f, 0.07f, -1.0, 0f);
+                b, 0.5f, 0f, 0f, 0.15f, 0.036f,
+                0.64f, 0.07f, 1.13f, 0.26f, 0.10f, 0.24f, -1.0, 0f);
         EnclaveContracts.HapticProbeResult steelRes = b.analyze(steel, 700.0, 1400, 42.0f, true, "steel");
         assertEqObj("steelClass", steelRes.surfaceClass, EnclaveContracts.SurfaceClass.MAGNETIC_METAL);
         assertFalse("steelNotHand", steelRes.isHand);
-        assertTrue("steelHighZChatter", steelRes.zChatterRatio > 0.80f);
 
-        // 5. Plastic / cardboard (higher buzz RMS / hollow decay, zero tremor, clean mag) -> RIGID_SURFACE, isHand = false
-        List<Object> cardboard = buildSyntheticTrace(
-                b, 0.5f, 0f, 0f, 0.07f, 0.015f,
-                4.50f, 0.82f, 2.90f, 2.10f, 1.75f, 0.08f, -1.0, 0f);
-        EnclaveContracts.HapticProbeResult cardboardRes = b.analyze(cardboard, 700.0, 1400, 1.1f, false, "cardboard");
-        assertEqObj("cardboardClass", cardboardRes.surfaceClass, EnclaveContracts.SurfaceClass.RIGID_SURFACE);
-        assertFalse("cardboardNotHand", cardboardRes.isHand);
-        assertTrue("cardboardHollowDecay", cardboardRes.decayRatio > 0.30f);
+        // 5. Rigid plastic / wood / non-magnetic steel (matches real Huawei: buzzGyro 0.73..1.13 >= 0.55, restGyro 0.25..0.63) -> RIGID_SURFACE
+        List<Object> plastic = buildSyntheticTrace(
+                b, 3.7f, 0.35f, 0.20f, 0.18f, 0.045f,
+                0.61f, 0.12f, 0.97f, 0.26f, 0.17f, 1.15f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult plasticRes = b.analyze(plastic, 700.0, 1400, 6.4f, false, "plastic");
+        assertEqObj("plasticClass", plasticRes.surfaceClass, EnclaveContracts.SurfaceClass.RIGID_SURFACE);
+        assertFalse("plasticNotHand", plasticRes.isHand);
 
-        // 6. Strong Check anti-fabric axis verification via SensorEngine.evaluateStrongAxes
+        List<Object> wood = buildSyntheticTrace(
+                b, 4.5f, 0.10f, 0.05f, 0.12f, 0.049f,
+                0.56f, 0.09f, 0.73f, 0.24f, 0.12f, 0.17f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult woodRes = b.analyze(wood, 700.0, 1400, 2.1f, false, "cardboard");
+        assertEqObj("woodClass", woodRes.surfaceClass, EnclaveContracts.SurfaceClass.RIGID_SURFACE);
+        assertFalse("woodNotHand", woodRes.isHand);
+
+        // 6. Strong Check anti-fabric axis verification via SensorEngine.evaluateStrongAxes (exact real Huawei metrics)
         Field physicalField = b.evaluateStrongAxes.getReturnType().getDeclaredField("physicalAxis");
         Field reflexField = b.evaluateStrongAxes.getReturnType().getDeclaredField("reflexAxis");
         Field passField = b.evaluateStrongAxes.getReturnType().getDeclaredField("pass");
@@ -561,17 +565,24 @@ public final class SensorMathTest {
         reflexField.setAccessible(true);
         passField.setAccessible(true);
 
-        Object fabricStrong = b.evaluateStrongAxes.invoke(null, 0.08f, 0.02f, 1.0f, 0.08f, 0, false, false);
+        // Real Huawei fabric reading (restGyro 0.50, drift 0.05, tilt 19.5, tremor 0.41) -> FAIL!
+        Object fabricStrong = b.evaluateStrongAxes.invoke(null, 0.50f, 0.05f, 19.5f, 0.41f, 0, false, false);
         assertEqObj("strongFabricPhysicalFail", physicalField.get(fabricStrong), "fail");
         assertEqObj("strongFabricReflexFail", reflexField.get(fabricStrong), "fail");
         assertFalse("strongFabricPassFalse", (Boolean) passField.get(fabricStrong));
 
-        Object twoHandStrong = b.evaluateStrongAxes.invoke(null, 0.52f, 0.35f, 25.0f, 0.35f, 2, true, false);
+        // Real Huawei plastic reading (restGyro 0.63, drift 0.06, tilt 3.7, tremor 0.46) -> FAIL!
+        Object plasticStrong = b.evaluateStrongAxes.invoke(null, 0.63f, 0.06f, 3.7f, 0.46f, 0, false, false);
+        assertEqObj("strongPlasticPhysicalFail", physicalField.get(plasticStrong), "fail");
+        assertFalse("strongPlasticPassFalse", (Boolean) passField.get(plasticStrong));
+
+        // Real Huawei 2-hands reading (restGyro 5.58, drift 0.55, tilt 54.5, tremor 3.12) -> PASS!
+        Object twoHandStrong = b.evaluateStrongAxes.invoke(null, 5.58f, 0.55f, 54.5f, 3.12f, 2, true, false);
         assertEqObj("strong2HandPhysicalPass", physicalField.get(twoHandStrong), "pass");
         assertEqObj("strong2HandReflexPass", reflexField.get(twoHandStrong), "pass");
         assertTrue("strong2HandPassTrue", (Boolean) passField.get(twoHandStrong));
 
-        Object metalHandStrong = b.evaluateStrongAxes.invoke(null, 0.90f, 0.50f, 30.0f, 0.60f, 3, true, true);
+        Object metalHandStrong = b.evaluateStrongAxes.invoke(null, 6.12f, 1.37f, 52.8f, 3.75f, 3, true, true);
         assertEqObj("strongMetalPhysicalFail", physicalField.get(metalHandStrong), "fail");
         assertFalse("strongMetalPassFalse", (Boolean) passField.get(metalHandStrong));
     }

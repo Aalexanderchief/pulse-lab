@@ -39,15 +39,19 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     private static final long MAG_EMIT_INTERVAL_MS = 50L;
     private static final long IMU_EMIT_INTERVAL_MS = 20L;
 
-    private static final float HAND_REST_GYRO_MIN_DPS = 0.45f;
-    private static final float HAND_TILT_DRIFT_MIN_DEG = 0.22f;
-    private static final float HAND_TREMOR_BAND_MIN_DPS = 0.30f;
+    // Empirically calibrated on Huawei STK-LX1 (353 Hz BMI160 + AKM09918) across 6 environments:
+    // Living hands (1-hand, 2-hands): restGyro 5.58-6.12, tremor 3.12-3.75, tiltDrift 0.55-1.37 deg, buzzGyro 3.54-3.69, postGyro 3.59-3.74
+    // Inanimate surfaces (fabric, steel, plastic, wood/card): restGyro 0.25-0.63, tremor 0.17-0.46, tiltDrift 0.03-0.06 deg, buzzGyro 0.30-1.13
+    private static final float HAND_REST_GYRO_MIN_DPS = 1.60f;
+    private static final float HAND_TILT_DRIFT_MIN_DEG = 0.16f;
+    private static final float HAND_TREMOR_BAND_MIN_DPS = 1.05f;
     private static final float HAND_FLATNESS_MIN_DEG = 8.0f;
-    private static final float HAND_STRONG_GYRO_DPS = 0.65f;
-    private static final float POST_BUZZ_REFLEX_GYRO_MIN_DPS = 0.55f;
+    private static final float HAND_STRONG_GYRO_DPS = 2.40f;
+    private static final float HAND_BUZZ_GYRO_MIN_DPS = 1.75f;
+    private static final float POST_BUZZ_REFLEX_GYRO_MIN_DPS = 1.60f;
     private static final float POST_BUZZ_REFLEX_MULT = 1.15f;
     private static final float SOFT_FABRIC_BUZZ_MAX_MS2 = 2.2f;
-    private static final float SOFT_FABRIC_Z_CHATTER_MAX = 0.72f;
+    private static final float SOFT_FABRIC_BUZZ_GYRO_MAX_DPS = 0.55f;
     private static final float RIGID_CHATTER_BUZZ_MAX_MS2 = 6.0f;
     private static final float RIGID_CHATTER_Z_MAX = 0.85f;
     private static final float TREMOR_HP_CUTOFF_HZ = 4.0f;
@@ -1168,7 +1172,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             float restGyroRms, float restTiltDriftDeg, float flatnessDeg, float tremorBandRms,
             int reactions, boolean anyFlinch, boolean magAnomaly) {
         boolean hasHumanTremor = tremorBandRms >= HAND_TREMOR_BAND_MIN_DPS
-                && (restGyroRms >= HAND_REST_GYRO_MIN_DPS || restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG);
+                && restGyroRms >= HAND_REST_GYRO_MIN_DPS
+                && (restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG || restGyroRms >= HAND_STRONG_GYRO_DPS);
         boolean heldPosture = flatnessDeg >= HAND_FLATNESS_MIN_DEG;
         boolean isHand = hasHumanTremor && (heldPosture || anyFlinch || restGyroRms >= HAND_STRONG_GYRO_DPS);
         String cardioAxis = "na";
@@ -1266,7 +1271,9 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
         float[] wave = buildCenteredWave(allAccel, WAVE_TARGET_POINTS);
 
         boolean hasHumanTremor = tremorBandRms >= HAND_TREMOR_BAND_MIN_DPS
-                && (restGyroRms >= HAND_REST_GYRO_MIN_DPS || restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG);
+                && restGyroRms >= HAND_REST_GYRO_MIN_DPS
+                && (restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG || restGyroRms >= HAND_STRONG_GYRO_DPS);
+        boolean hasBuzzCompliance = buzzGyroRms >= HAND_BUZZ_GYRO_MIN_DPS;
         boolean hasGripReaction = flinchMs >= 0
                 || (postBuzzGyroRms >= POST_BUZZ_REFLEX_GYRO_MIN_DPS
                 && postBuzzGyroRms >= restGyroRms * POST_BUZZ_REFLEX_MULT);
@@ -1284,19 +1291,19 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             isHand = false;
             title = "FERROMAGNETIC METAL";
             summary = String.format(Locale.US,
-                    "Ferromagnetic anomaly (peak Δ%.1f µT) with no living micro-tremor (rest %.2f°/s, drift %.2f°, Z-chatter %.2f).",
-                    peakMagDeltaUt, restGyroRms, restTiltDriftDeg, zChatterRatio);
-        } else if (hasHumanTremor && (heldPosture || hasGripReaction || restGyroRms >= HAND_STRONG_GYRO_DPS) && notRigidChatter) {
+                    "Ferromagnetic anomaly (peak Δ%.1f µT) with no living micro-tremor (rest %.2f°/s, drift %.2f°, buzzGyro %.2f°/s).",
+                    peakMagDeltaUt, restGyroRms, restTiltDriftDeg, buzzGyroRms);
+        } else if (hasHumanTremor && (hasBuzzCompliance || heldPosture || hasGripReaction) && notRigidChatter) {
             surfaceClass = EnclaveContracts.SurfaceClass.HUMAN_HAND;
             isHand = true;
             title = magAnomaly ? "HAND + MAGNETIC WARN" : "LIVE HUMAN HAND";
             summary = String.format(Locale.US,
-                    "Living hand tremor (%.2f°/s, band %.2f°/s, drift %.2f°, tilt %.0f°)%s. Buzz %.2f m/s², Z-chatter %.2f, decay %.2f%s.",
+                    "Living hand tremor (%.2f°/s, band %.2f°/s, drift %.2f°, tilt %.0f°)%s. BuzzGyro %.2f°/s, accel %.2f m/s², decay %.2f%s.",
                     restGyroRms, tremorBandRms, restTiltDriftDeg, flatnessDeg,
                     flinchMs >= 0
                             ? (" + flinch at " + flinchMs + " ms")
                             : (hasGripReaction ? String.format(Locale.US, " + grip reaction %.2f°/s", postBuzzGyroRms) : ""),
-                    buzzRms, zChatterRatio, decayRatio,
+                    buzzGyroRms, buzzRms, decayRatio,
                     magAnomaly ? String.format(Locale.US, " [MAG ANOMALY Δ%.1f µT]", peakMagDeltaUt) : "");
         } else if (magAnomaly && !heldPosture && !hasGripReaction) {
             surfaceClass = EnclaveContracts.SurfaceClass.MAGNETIC_METAL;
@@ -1305,16 +1312,20 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             summary = String.format(Locale.US,
                     "Ferromagnetic anomaly (peak Δ%.1f µT) without held posture or living grip reaction.",
                     peakMagDeltaUt);
-        } else if (buzzRms < SOFT_FABRIC_BUZZ_MAX_MS2 && zChatterRatio < SOFT_FABRIC_Z_CHATTER_MAX) {
+        } else if (buzzGyroRms < SOFT_FABRIC_BUZZ_GYRO_MAX_DPS && buzzRms < SOFT_FABRIC_BUZZ_MAX_MS2) {
             surfaceClass = EnclaveContracts.SurfaceClass.SOFT_FABRIC;
             isHand = false;
             title = "SOFT FABRIC / FAKE SURFACE";
-            summary = "Vibration damped like flesh, but ZERO biological micro-tremor, tilt drift, or post-buzz reaction — rejected as inanimate fabric/foam/dummy.";
+            summary = String.format(Locale.US,
+                    "Softly damped like flesh (buzzGyro %.2f°/s), but ZERO biological tremor (%.2f°/s) or postural drift (%.2f°) — rejected as fabric/pillow/dummy.",
+                    buzzGyroRms, tremorBandRms, restTiltDriftDeg);
         } else {
             surfaceClass = EnclaveContracts.SurfaceClass.RIGID_SURFACE;
             isHand = false;
             title = "RIGID SURFACE";
-            summary = "Hard surface resonance with no living hand tremor or grip reaction.";
+            summary = String.format(Locale.US,
+                    "Rigid surface vibration (buzzGyro %.2f°/s, tilt %.0f°) with no living tremor (%.2f°/s) or drift (%.2f°).",
+                    buzzGyroRms, flatnessDeg, tremorBandRms, restTiltDriftDeg);
         }
 
         return new EnclaveContracts.HapticProbeResult(
