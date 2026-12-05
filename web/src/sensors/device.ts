@@ -39,6 +39,10 @@ export interface DeviceVerdict {
   bpm2?: number
   /** True when both pulse readings show the same heart rate. */
   agree?: boolean
+  /** Knock test: how hard the plate shook at the tap, in thousandths of g (0 = no knock measured); absent with no relay. */
+  knock?: number
+  /** Knock test: the shaking left 15 to 80 ms after the tap, as a percentage of the peak. */
+  ring?: number
   /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
   finger?: boolean
   sig: string

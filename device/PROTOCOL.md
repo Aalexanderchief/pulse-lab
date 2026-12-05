@@ -14,6 +14,7 @@ moments (see the rules below).
 | Message | Meaning |
 |---|---|
 | `{"cmd":"hello"}` | Introduce yourself. |
+| `{"cmd":"knock"}` | ESP32 with the relay only, and only when no check is running: tap once and answer `{"type":"knock","peak":<mg>,"ring":<percent>}`. For trying the knock test by hand. |
 | `{"cmd":"start","nonce":"<32 hex>","n":3}` | Run one check with `n` stimuli. The nonce comes from the server and must be signed back. |
 
 ## Device to browser
@@ -27,7 +28,7 @@ moments (see the rules below).
 | `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes the whole screen white and beeps at once. `side` is still sent (it picks the device's own lamp) but the screen no longer shows it (since 2026-12-05). |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |
-| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. An extra `"finger":false` means the finger left the pulse sensor for more than half a second after the first 3 s, so the pulse was not counted; `"finger":true` means it stayed. With a second, infrared pulse sensor there is also `"bpm2"` (its heart rate, 0 when it found none) and `"agree"` (true when the two rates are within 8 beats a minute). These extra fields are not covered by the signature: they explain the verdict, and only `pass` and `score` are signed (they already include the tasks). |
+| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. An extra `"finger":false` means the finger left the pulse sensor for more than half a second after the first 3 s, so the pulse was not counted; `"finger":true` means it stayed. With a second, infrared pulse sensor there is also `"bpm2"` (its heart rate, 0 when it found none) and `"agree"` (true when the two rates are within 8 beats a minute). With the relay fitted (ESP32 used alone) there are also `"knock"` (how hard the plate shook at the tap, in thousandths of g; 0 when no knock was measured) and `"ring"` (the shaking left 15 to 80 ms later, as a percentage of the peak). These extra fields are not covered by the signature: they explain the verdict, and only `pass` and `score` are signed (they already include the tasks). |
 
 ## Rules the device must keep
 

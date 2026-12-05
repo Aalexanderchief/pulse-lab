@@ -533,6 +533,13 @@ export class CheckSession {
             : 'No infrared pulse found on the second sensor',
         )
       }
+      if (v.knock !== undefined) {
+        reasons.push(
+          v.knock > 0
+            ? `Knock test: the plate shook at ${v.knock} mg and ${v.ring}% of that was left shortly after (measured, not judged yet)`
+            : 'Knock test: no knock was measured',
+        )
+      }
       if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       this.set({
         pulse: reading,
