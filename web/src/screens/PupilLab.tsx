@@ -54,6 +54,10 @@ interface LogFrame {
   blinkEyes: [number | null, number | null]
   /** Mean brightness of the forehead and cheeks (0-255): how much light the flash put on the face. */
   skin: number | null
+  /** Head pose as the tracker gives it, before headYawSign: turn (face widths), nod (share of the eyes-to-chin distance), tilt (degrees). */
+  yaw: number | null
+  pitch: number | null
+  roll: number | null
   face: boolean
   flashOn: boolean
 }
@@ -211,6 +215,9 @@ export function PupilLab() {
         blink: r3(frame.blink) ?? 0,
         blinkEyes: [r3(frame.blinkEyes?.[0]), r3(frame.blinkEyes?.[1])],
         skin: frame.found ? Math.round(((frame.red + frame.green + frame.blue) / 3) * 10) / 10 : null,
+        yaw: frame.found ? r3(frame.yaw) : null,
+        pitch: frame.found ? r3(frame.pitch) : null,
+        roll: frame.found ? r3(frame.roll) : null,
         face: frame.found,
         flashOn: !!last && now >= last.at && now < last.at + last.ms,
       })
@@ -296,6 +303,12 @@ export function PupilLab() {
         pupilLateFromMs: CONFIG.pupilLateFromMs,
         pupilLateToMs: CONFIG.pupilLateToMs,
         pupilRecoverMinRatio: CONFIG.pupilRecoverMinRatio,
+        // The quick check's wait before a flash: these limits are what this recording helps tune.
+        headYawSign: CONFIG.headYawSign,
+        flashReadyMs: CONFIG.flashReadyMs,
+        flashStillYaw: CONFIG.flashStillYaw,
+        flashStillPitch: CONFIG.flashStillPitch,
+        flashReadyPupilShare: CONFIG.flashReadyPupilShare,
       },
       flashes: trials.map((x) => ({
         atMs: Math.round(x.at - t0),
