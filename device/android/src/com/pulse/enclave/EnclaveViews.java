@@ -41,6 +41,26 @@ public final class EnclaveViews {
         }
     }
 
+    static int surfaceColor(EnclaveContracts.SurfaceClass cls) {
+        switch (cls) {
+            case HUMAN_HAND: return PASS;
+            case SOFT_FABRIC:
+            case RIGID_SURFACE:
+            case MAGNETIC_METAL: return ACCENT;
+            default: return WARN;
+        }
+    }
+
+    static String surfaceBadge(EnclaveContracts.SurfaceClass cls) {
+        switch (cls) {
+            case HUMAN_HAND: return "HAND";
+            case SOFT_FABRIC: return "FABRIC";
+            case RIGID_SURFACE: return "RIGID";
+            case MAGNETIC_METAL: return "METAL";
+            default: return "UNKNOWN";
+        }
+    }
+
     private static Paint fillPaint() {
         return new Paint(Paint.ANTI_ALIAS_FLAG);
     }

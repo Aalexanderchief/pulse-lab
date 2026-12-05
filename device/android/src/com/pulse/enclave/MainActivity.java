@@ -19,7 +19,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 import static com.pulse.enclave.EnclaveViews.ACCENT;
 import static com.pulse.enclave.EnclaveViews.BG;
@@ -40,10 +42,35 @@ public class MainActivity extends Activity
 
     private static final int LONG_BUZZ_MS = 1400;
     private static final int SHORT_BUZZ_MS = 250;
+    /** The engine reports fewer samples than this as a failed probe. */
+    private static final int MIN_PROBE_SAMPLES = 10;
     /** Lead-in, ring-down and scheduling slack on top of the buzz before a probe counts as lost. */
     private static final int PROBE_SLACK_MS = 6000;
     /** The protocol gives a verdict 60 s after start. */
     private static final int STRONG_TIMEOUT_MS = 60000;
+
+    /** The calibration environments, in the order the user steps through them. */
+    private static final CalStep[] CAL_STEPS = {
+            new CalStep("1-hand", "1-HAND", "1/6 · One Hand (Natural Grip)",
+                    "Hold the phone naturally in ONE hand, away from metal. "
+                            + "Tap Measure and stay still."),
+            new CalStep("2-hands", "2-HAND", "2/6 · Both Hands (Steady Grip)",
+                    "Hold the phone steadily with BOTH hands (tests minimum human tremor). "
+                            + "Tap Measure."),
+            new CalStep("fabric", "FABRIC", "3/6 · Soft Fabric / Pillow (Fake-Hand Spoof)",
+                    "Place the phone on a pillow, bed, sofa, or folded cloth/jacket. "
+                            + "Do NOT touch it during the buzz."),
+            new CalStep("steel", "STEEL", "4/6 · Steel / Metal Surface",
+                    "Place the phone flat on a steel/metal object (frying pan, PC case, radiator, "
+                            + "metal tray). Do NOT touch it."),
+            new CalStep("plastic", "PLAST", "5/6 · Hard Plastic",
+                    "Place the phone flat on hard plastic (box, laptop palmrest, plastic "
+                            + "desk/chair). Do NOT touch it."),
+            new CalStep("cardboard", "CARD", "6/6 · Cardboard / Hollow Box",
+                    "Place the phone flat on a cardboard box or thick notebook. Do NOT touch it."),
+    };
+    /** Column heads of the comparison table, in the order {@link #showCalRow} fills them. */
+    private static final String[] CAL_COLUMNS = {"g", "d°", "b", "z%", "p", "mµT"};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -90,8 +117,27 @@ public class MainActivity extends Activity
     private TextView ringDown;
     private TextView flinch;
     private TextView peakMag;
+    private TextView tiltFlat;
+    private TextView chatterPost;
+
+    private final EnclaveContracts.HapticProbeResult[] calResults =
+            new EnclaveContracts.HapticProbeResult[CAL_STEPS.length];
+    private final CalRow[] calRows = new CalRow[CAL_STEPS.length];
+    /** The step shown on the lab card. */
+    private int calStep;
+    /** The step being measured, or -1 when no probe or a standalone probe is running. */
+    private int calRunningStep = -1;
+    private TextView calPill;
+    private TextView calTitle;
+    private TextView calInstruction;
+    private TextView calStatus;
+    private Button calMeasure;
+    private Button calPrev;
+    private Button calNext;
+    private Button calReset;
 
     private final Runnable probeTimeout = () -> abortProbe("NO RESULT · probe timed out");
+    private Runnable pendingProbeStart;
 
     private final Runnable strongTimeout = () -> {
         if (!strongActive) return;
@@ -226,25 +272,39 @@ public class MainActivity extends Activity
         updateControls();
         wave.clearCapture();
         clearMetrics();
-        banner(probeBanner, "TESTING · HOLD THE PHONE STILL", TEXT);
-        probeDetail.setText("Starting…");
-        handler.postDelayed(probeTimeout, ms + PROBE_SLACK_MS);
+        banner(probeBanner, "SETTLING · RELEASE BUTTON & STAY STILL", TEXT);
+        probeDetail.setText("Waiting 0.8 s so tap motion settles…");
+        handler.postDelayed(probeTimeout, ms + 800 + PROBE_SLACK_MS);
 
-        engine.runHapticProbe(ms, new EnclaveContracts.ProbeListener() {
+        pendingProbeStart = () -> {
+            pendingProbeStart = null;
+            if (!probeRunning || generation != probeGeneration || strongActive) return;
+            banner(probeBanner, "TESTING · HOLD THE PHONE STILL", TEXT);
+            probeDetail.setText("Starting…");
+            engine.runHapticProbe(ms, probeListener(generation,
+                    probeDetail::setText, this::showProbe));
+        };
+        handler.postDelayed(pendingProbeStart, 800);
+    }
+
+    /** Marshals one probe's callbacks to the UI thread and drops those of an abandoned probe. */
+    private EnclaveContracts.ProbeListener probeListener(int generation,
+            Consumer<String> phase, Consumer<EnclaveContracts.HapticProbeResult> complete) {
+        return new EnclaveContracts.ProbeListener() {
             @Override
             public void onPhase(String message) {
                 ui(() -> {
-                    if (probeRunning && generation == probeGeneration) probeDetail.setText(message);
+                    if (probeRunning && generation == probeGeneration) phase.accept(message);
                 });
             }
 
             @Override
             public void onComplete(EnclaveContracts.HapticProbeResult result) {
                 ui(() -> {
-                    if (probeRunning && generation == probeGeneration) showProbe(result);
+                    if (probeRunning && generation == probeGeneration) complete.accept(result);
                 });
             }
-        });
+        };
     }
 
     private void showProbe(EnclaveContracts.HapticProbeResult r) {
@@ -254,13 +314,7 @@ public class MainActivity extends Activity
             probeDetail.setText(r.summary);
             return;
         }
-        if (!r.isHand) {
-            banner(probeBanner, "RIGID TABLE", ACCENT);
-        } else if (r.magAnomaly) {
-            banner(probeBanner, "HAND + MAGNETIC WARN", WARN);
-        } else {
-            banner(probeBanner, "LIVE HUMAN HAND", PASS);
-        }
+        showSurfaceBanner(r);
         probeDetail.setText(format("%s\n%s\nbuzz %d ms · %d samples @ %.0f Hz · damping %.2f%s",
                 r.title, r.summary, r.buzzMs, r.sampleCount, r.sampleRateHz, r.dampingRatio,
                 r.magAnomaly ? " · magnetic anomaly" : ""));
@@ -270,27 +324,183 @@ public class MainActivity extends Activity
         ringDown.setText(format("%.2f", r.ringDownRms));
         flinch.setText(r.flinchMs < 0 ? "none" : r.flinchMs + " ms");
         peakMag.setText(format("%.1f µT", r.peakMagDeltaUt));
+        tiltFlat.setText(format("%.2f° · %.0f°", r.restTiltDriftDeg, r.flatnessDeg));
+        chatterPost.setText(format("%.0f%% · %.1f °/s", r.zChatterRatio * 100f, r.postBuzzGyroRms));
         wave.showCapture(r.wave, format("%d ms buzz probe", r.buzzMs));
     }
 
+    private void showSurfaceBanner(EnclaveContracts.HapticProbeResult r) {
+        int color = EnclaveViews.surfaceColor(r.surfaceClass);
+        switch (r.surfaceClass) {
+            case HUMAN_HAND:
+                if (r.magAnomaly) banner(probeBanner, "HAND + MAGNETIC WARN", WARN);
+                else banner(probeBanner, "LIVE HUMAN HAND", color);
+                break;
+            case SOFT_FABRIC:
+                banner(probeBanner, "SOFT FABRIC / FAKE SURFACE · REJECTED", color);
+                break;
+            case MAGNETIC_METAL:
+                banner(probeBanner, "FERROMAGNETIC METAL · REJECTED", color);
+                break;
+            case RIGID_SURFACE:
+                banner(probeBanner, "RIGID SURFACE · REJECTED", color);
+                break;
+            default:
+                banner(probeBanner, r.title, color);
+                break;
+        }
+    }
+
+    /** Interrupts whichever probe holds the slot and reports it on the card that started it. */
     private void abortProbe(String reason) {
         if (!probeRunning) return;
+        final int step = calRunningStep;
         probeGeneration++;
         endProbe();
-        banner(probeBanner, reason, WARN);
-        probeDetail.setText("Run the test again.");
+        if (step >= 0) {
+            banner(calStatus, reason, WARN);
+        } else {
+            banner(probeBanner, reason, WARN);
+            probeDetail.setText("Run the test again.");
+        }
     }
 
     private void endProbe() {
         probeRunning = false;
+        calRunningStep = -1;
+        if (pendingProbeStart != null) {
+            handler.removeCallbacks(pendingProbeStart);
+            pendingProbeStart = null;
+        }
         handler.removeCallbacks(probeTimeout);
         updateControls();
     }
 
     private void clearMetrics() {
-        for (TextView v : new TextView[]{restGyro, restAccel, buzzRms, ringDown, flinch, peakMag}) {
+        for (TextView v : new TextView[]{restGyro, restAccel, buzzRms, ringDown, flinch, peakMag,
+                tiltFlat, chatterPost}) {
             v.setText("—");
         }
+    }
+
+    // ---- Material calibration lab ----
+
+    private void runCalStep() {
+        if (probeRunning || strongActive) return;
+        probeRunning = true;
+        final int generation = ++probeGeneration;
+        final int step = calStep;
+        calRunningStep = step;
+        updateControls();
+        final boolean isSurface = step >= 2;
+        final int settleMs = isSurface ? 1300 : 900;
+        banner(calStatus, isSurface
+                ? "HANDS OFF " + CAL_STEPS[step].tag + " · Settling 1.3 s…"
+                : "HOLD STILL " + CAL_STEPS[step].tag + " · Settling 0.9 s…", TEXT);
+        handler.postDelayed(probeTimeout, LONG_BUZZ_MS + settleMs + PROBE_SLACK_MS);
+
+        pendingProbeStart = () -> {
+            pendingProbeStart = null;
+            if (!probeRunning || generation != probeGeneration || strongActive) return;
+            banner(calStatus, "MEASURING " + CAL_STEPS[step].tag + " · Starting…", TEXT);
+            // Always the long buzz, so all six materials are measured under identical conditions.
+            engine.runHapticProbe(LONG_BUZZ_MS, CAL_STEPS[step].label, probeListener(generation,
+                    message -> banner(calStatus, message, TEXT),
+                    result -> finishCalStep(step, result)));
+        };
+        handler.postDelayed(pendingProbeStart, settleMs);
+    }
+
+    private void finishCalStep(int step, EnclaveContracts.HapticProbeResult r) {
+        endProbe();
+        // Busy, interrupted and starved probes carry no physics: keep any earlier measurement.
+        if (r.sampleCount < MIN_PROBE_SAMPLES) {
+            banner(calStatus, r.title + " · " + r.summary, WARN);
+            return;
+        }
+        calResults[step] = r;
+        showCalRow(step);
+
+        int next = nextUnmeasuredStep(step);
+        if (next < 0) {
+            banner(calStatus, "ALL 6 MATERIALS MEASURED — Ready to analyze", PASS);
+        } else {
+            calStep = next;
+            banner(calStatus, "SAVED " + CAL_STEPS[step].tag + " · "
+                    + EnclaveViews.surfaceBadge(r.surfaceClass),
+                    EnclaveViews.surfaceColor(r.surfaceClass));
+        }
+        showCalStep();
+    }
+
+    /** The first unmeasured step after {@code from}, wrapping round, or -1 if all are measured. */
+    private int nextUnmeasuredStep(int from) {
+        for (int k = 1; k < CAL_STEPS.length; k++) {
+            int i = (from + k) % CAL_STEPS.length;
+            if (calResults[i] == null) return i;
+        }
+        return -1;
+    }
+
+    private void selectCalStep(int step) {
+        calStep = Math.max(0, Math.min(CAL_STEPS.length - 1, step));
+        showCalStep();
+    }
+
+    private void resetCalLab() {
+        Arrays.fill(calResults, null);
+        for (int i = 0; i < CAL_STEPS.length; i++) showCalRow(i);
+        banner(calStatus, "READY · FOLLOW THE STEP AND MEASURE", MUTED);
+        selectCalStep(0);
+    }
+
+    private void showCalStep() {
+        CalStep step = CAL_STEPS[calStep];
+        int measured = 0;
+        for (EnclaveContracts.HapticProbeResult r : calResults) {
+            if (r != null) measured++;
+        }
+        calPill.setText(format("Step %d of %d · %d measured",
+                calStep + 1, CAL_STEPS.length, measured));
+        calTitle.setText(step.title);
+        calInstruction.setText(step.instruction);
+        for (int i = 0; i < calRows.length; i++) {
+            calRows[i].view.setBackground(box(INSET, i == calStep ? MUTED : BORDER, 8, 1));
+        }
+        updateControls();
+    }
+
+    private void showCalRow(int step) {
+        CalRow row = calRows[step];
+        EnclaveContracts.HapticProbeResult r = calResults[step];
+        if (r == null) {
+            row.badge.setText("— pending");
+            row.badge.setTextColor(MUTED);
+            row.badge.setBackground(null);
+            row.values.setVisibility(View.GONE);
+            return;
+        }
+        int color = EnclaveViews.surfaceColor(r.surfaceClass);
+        row.badge.setText(EnclaveViews.surfaceBadge(r.surfaceClass));
+        row.badge.setTextColor(color);
+        row.badge.setBackground(box(EnclaveViews.alpha(color, 0x1E),
+                EnclaveViews.alpha(color, 0x80), 6, 1));
+        String[] values = {
+                compact(r.restGyroRms),
+                compact(r.restTiltDriftDeg),
+                compact(r.buzzRms),
+                format("%.0f", r.zChatterRatio * 100f),
+                compact(r.postBuzzGyroRms),
+                compact(r.peakMagDeltaUt),
+        };
+        for (int i = 0; i < values.length; i++) row.cells[i].setText(values[i]);
+        row.values.setVisibility(View.VISIBLE);
+    }
+
+    /** At most about five characters, so six columns fit a portrait screen. */
+    private static String compact(float v) {
+        float a = Math.abs(v);
+        return format(a < 10f ? "%.2f" : a < 100f ? "%.1f" : "%.0f", v);
     }
 
     // ---- Server status and Strong Check ----
@@ -428,6 +638,7 @@ public class MainActivity extends Activity
         buildHeader(root);
         buildStrongCard(root);
         buildMagCard(root);
+        buildCalCard(root);
         buildProbeCard(root);
         return scroll;
     }
@@ -512,6 +723,95 @@ public class MainActivity extends Activity
         add(card, zeroButton, 10);
     }
 
+    private void buildCalCard(LinearLayout root) {
+        LinearLayout card = card(root);
+        add(card, cardTitle("MATERIAL CALIBRATION LAB",
+                "6-Environment Threshold Discovery · 1.4 s buzz"), 0);
+
+        calPill = mono("", 12, TEXT);
+        calPill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        calPill.setBackground(box(INSET, BORDER, 20, 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        card.addView(calPill, lp);
+
+        calTitle = label("", 15, TEXT);
+        calTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        add(card, calTitle, 10);
+        calInstruction = label("", 13, MUTED);
+        add(card, calInstruction, 4);
+
+        calMeasure = button("", 16);
+        calMeasure.setTypeface(Typeface.DEFAULT_BOLD);
+        calMeasure.setTextColor(BG);
+        calMeasure.setMinHeight(dp(52));
+        calMeasure.setMinimumHeight(dp(52));
+        calMeasure.setBackground(pressable(box(TEXT, TEXT, 14, 0)));
+        calMeasure.setOnClickListener(v -> runCalStep());
+        add(card, calMeasure, 12);
+
+        LinearLayout controls = new LinearLayout(this);
+        calPrev = button("Prev", 14);
+        calNext = button("Next", 14);
+        calReset = button("Reset Lab", 14);
+        calPrev.setOnClickListener(v -> selectCalStep(calStep - 1));
+        calNext.setOnClickListener(v -> selectCalStep(calStep + 1));
+        calReset.setOnClickListener(v -> resetCalLab());
+        for (Button b : new Button[]{calPrev, calNext, calReset}) {
+            b.setBackground(pressable(box(INSET, BORDER, 12, 1)));
+            controls.addView(b, weighted(controls.getChildCount() == 0 ? 0 : 8));
+        }
+        add(card, controls, 8);
+
+        calStatus = bannerView();
+        calStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(card, calStatus, 10);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setPadding(dp(8), 0, dp(8), 0);
+        for (String column : CAL_COLUMNS) {
+            head.addView(mono(column, 11, MUTED), weighted(0));
+        }
+        add(card, head, 12);
+        for (int i = 0; i < CAL_STEPS.length; i++) {
+            calRows[i] = calRow(card, CAL_STEPS[i].tag);
+            showCalRow(i);
+        }
+        add(card, mono("g rest gyro °/s · d tilt drift ° · b buzz RMS · z Z-chatter % · "
+                + "p post-buzz gyro °/s · m peak mag Δ µT", 10, MUTED), 8);
+
+        banner(calStatus, "READY · FOLLOW THE STEP AND MEASURE", MUTED);
+        showCalStep();
+    }
+
+    /** Tag and class badge on one line, the six readouts in aligned columns below. */
+    private CalRow calRow(LinearLayout card, String tag) {
+        LinearLayout view = column();
+        view.setPadding(dp(8), dp(6), dp(8), dp(6));
+        add(card, view, 4);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = mono(tag, 12, TEXT);
+        name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        top.addView(name, weighted(0));
+        TextView badge = mono("", 11, MUTED);
+        badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        badge.setPadding(dp(8), dp(1), dp(8), dp(1));
+        top.addView(badge);
+        add(view, top, 0);
+
+        LinearLayout values = new LinearLayout(this);
+        TextView[] cells = new TextView[CAL_COLUMNS.length];
+        for (int i = 0; i < cells.length; i++) {
+            cells[i] = mono("", 11, TEXT);
+            values.addView(cells[i], weighted(0));
+        }
+        add(view, values, 3);
+        return new CalRow(view, badge, values, cells);
+    }
+
     private void buildProbeCard(LinearLayout root) {
         LinearLayout card = card(root);
         add(card, cardTitle("HAPTIC BODY-RESONANCE", "BMI160 IMU + Vibrator"), 0);
@@ -555,11 +855,20 @@ public class MainActivity extends Activity
         LinearLayout third = metricRow(card);
         flinch = metric(third, "Post-buzz flinch");
         peakMag = metric(third, "Peak Mag Δ");
+        LinearLayout fourth = metricRow(card);
+        tiltFlat = metric(fourth, "Tilt drift / Flat");
+        chatterPost = metric(fourth, "Z-chatter / Post");
+        // Two readings share each of these cells.
+        tiltFlat.setTextSize(14);
+        chatterPost.setTextSize(14);
     }
 
     private void applyHardwareAvailability() {
         if (!engine.hasMagnetometer()) banner(magBanner, "NO MAGNETOMETER ON THIS PHONE", WARN);
-        if (!engine.hasGyro()) banner(probeBanner, "NO GYROSCOPE ON THIS PHONE", WARN);
+        if (!engine.hasGyro()) {
+            banner(probeBanner, "NO GYROSCOPE ON THIS PHONE", WARN);
+            banner(calStatus, "NO GYROSCOPE ON THIS PHONE", WARN);
+        }
     }
 
     private void selectBuzz(int ms) {
@@ -577,13 +886,25 @@ public class MainActivity extends Activity
 
     /** Zeroing is locked during a check, so nobody can calibrate a magnet away mid-signature. */
     private void updateControls() {
+        if (runButton == null) return; // still building the screen; onCreate calls this again
         boolean idle = !probeRunning && !strongActive;
         enable(runButton, idle);
         enable(longToggle, idle);
         enable(shortToggle, idle);
         enable(zeroButton, idle && engine.hasMagnetometer());
-        runButton.setText(probeRunning ? "Testing…"
+        runButton.setText(probeRunning
+                ? (calRunningStep >= 0 ? "Calibration running…" : "Testing…")
                 : strongActive ? "Strong Check running…" : "Run Haptic Test");
+
+        enable(calMeasure, idle);
+        enable(calPrev, idle && calStep > 0);
+        enable(calNext, idle && calStep < CAL_STEPS.length - 1);
+        enable(calReset, idle);
+        calMeasure.setText(calRunningStep >= 0
+                ? format("Measuring Step %d/%d…", calRunningStep + 1, CAL_STEPS.length)
+                : strongActive ? "Strong Check running…"
+                : probeRunning ? "Haptic Test running…"
+                : format("Measure Step %d/%d (1.4 s)", calStep + 1, CAL_STEPS.length));
     }
 
     private static void enable(View v, boolean enabled) {
@@ -725,5 +1046,33 @@ public class MainActivity extends Activity
 
     private static RippleDrawable pressable(GradientDrawable shape) {
         return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), shape, null);
+    }
+
+    private static final class CalStep {
+        final String label;
+        final String tag;
+        final String title;
+        final String instruction;
+
+        CalStep(String label, String tag, String title, String instruction) {
+            this.label = label;
+            this.tag = tag;
+            this.title = title;
+            this.instruction = instruction;
+        }
+    }
+
+    private static final class CalRow {
+        final LinearLayout view;
+        final TextView badge;
+        final LinearLayout values;
+        final TextView[] cells;
+
+        CalRow(LinearLayout view, TextView badge, LinearLayout values, TextView[] cells) {
+            this.view = view;
+            this.badge = badge;
+            this.values = values;
+            this.cells = cells;
+        }
     }
 }
