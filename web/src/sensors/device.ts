@@ -75,7 +75,7 @@ export interface PulseDevice {
 
 export const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator
 
-const HELLO_WAIT_MS = 4000
+const HELLO_WAIT_MS = 6000
 
 /** Shared by both links: turns one received line into a handler call. */
 function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) => void): void {
@@ -107,8 +107,15 @@ function blank(send: (obj: object) => void, close: () => Promise<void>): PulseDe
   }
 }
 
-async function introduce(device: PulseDevice, helloSeen: Promise<DeviceHello>, what: string): Promise<PulseDevice> {
+/**
+ * Asks the device who it is, again every half second until it answers: opening a USB port can
+ * restart an ESP32, and a question sent while it boots is lost.
+ */
+async function introduce(device: PulseDevice, sayHello: () => void, helloSeen: Promise<DeviceHello>, what: string): Promise<PulseDevice> {
+  sayHello()
+  const asking = setInterval(sayHello, 500)
   const hello = await Promise.race([helloSeen, new Promise<null>((resolve) => setTimeout(() => resolve(null), HELLO_WAIT_MS))])
+  clearInterval(asking)
   if (!hello) {
     await device.close()
     throw new Error(`${what} opened but no Pulse device answered.`)
@@ -161,8 +168,7 @@ export async function connectDevice(): Promise<PulseDevice> {
     if (!closed) device.handlers.onLost?.()
   })()
 
-  send({ cmd: 'hello' })
-  return introduce(device, helloSeen, 'The port')
+  return introduce(device, () => send({ cmd: 'hello' }), helloSeen, 'The port')
 }
 
 /**
@@ -192,6 +198,5 @@ export async function connectDeviceOverNetwork(url: string): Promise<PulseDevice
   ws.onclose = () => {
     if (!closed) device.handlers.onLost?.()
   }
-  ws.send(JSON.stringify({ cmd: 'hello' }))
-  return introduce(device, helloSeen, 'The link')
+  return introduce(device, () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ cmd: 'hello' })), helloSeen, 'The link')
 }
