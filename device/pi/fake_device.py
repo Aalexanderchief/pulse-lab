@@ -2,10 +2,11 @@
 """A device with no camera: the real check and the real signing, in front of a scripted body.
 
 For working on the screen and the network link without the Pi. It announces itself as
-simulated, and the screen labels it so.
+simulated, and the screen labels it so. Like the Pi it gives two face tasks ("tasks": true in its
+hello); the scripted person follows them, or, with --dead, ignores them.
 
     DEVICE_KEY=dev-device-key-change-me python fake_device.py            # a living person
-    DEVICE_KEY=dev-device-key-change-me python fake_device.py --dead     # nothing reacts, no pulse
+    DEVICE_KEY=dev-device-key-change-me python fake_device.py --dead     # no pulse, no reactions, no task followed
 """
 
 from __future__ import annotations
@@ -46,11 +47,11 @@ async def main() -> None:
             m = json.loads(raw)
             if m.get("cmd") == "hello":
                 await send({"type": "hello", "id": "pulse-fake", "fw": "fake", "pulse": True, "gyro": False,
-                            "touch": False, "camera": False, "sim": True})
+                            "touch": False, "camera": False, "tasks": True, "sim": True})
             elif m.get("cmd") == "start":
                 clock = RealClock()
                 body = ScriptedBody(clock, pulse=not args.dead, reacts=not args.dead)
-                check = Check(key=key, body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep)
+                check = Check(key=key, body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep, face_tasks=True)
                 await send(await check.run(m["nonce"], int(m.get("n", 3))))
 
     print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")

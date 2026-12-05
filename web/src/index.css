@@ -680,6 +680,66 @@ input.address {
   gap: 8px;
 }
 
+/* An instruction, over the camera where the eyes already are */
+.cam-prompt {
+  position: absolute;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 22px 12px 12px;
+  border-radius: 999px;
+  background: #fff;
+  color: #17181c;
+  font-size: clamp(1.05rem, 2vw, 1.4rem);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  box-shadow: 0 16px 40px rgb(0 0 0 / 35%);
+  animation: prompt-in 0.35s var(--ease) both;
+}
+
+.cam-prompt-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--pulse);
+  color: #fff;
+  font-size: 22px;
+}
+
+.cam-prompt-time {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 4px;
+  width: 100%;
+  background: var(--pulse);
+  transform-origin: left;
+  animation: drain linear both;
+}
+
+@keyframes prompt-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px) scale(0.92);
+  }
+}
+
+@keyframes drain {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
 .cam-note {
   position: absolute;
   left: 16px;
@@ -750,6 +810,37 @@ input.address {
   max-width: 46ch;
 }
 
+.pulse {
+  background: var(--bg);
+  border-radius: 22px;
+  padding: 16px 18px 12px;
+}
+
+.pulse-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.pulse-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.pulse-state.on {
+  color: var(--ink);
+}
+
+.pulse-state.on .chip-dot {
+  background: var(--pulse);
+  animation: beat 1s infinite;
+}
+
 .bpm-row {
   display: flex;
   align-items: flex-end;
@@ -803,58 +894,74 @@ input.address {
   color: var(--text-muted);
 }
 
-.surprises {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-}
-
-.label {
-  font-size: 0.75rem;
-  font-weight: 800;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-}
-
-.markers {
+.checks {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.marker {
-  width: 42px;
-  height: 42px;
+.check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 14px 6px 6px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line);
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  transition:
+    background-color 0.3s,
+    border-color 0.3s,
+    color 0.3s;
+}
+
+.marker-dot {
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  border: 2px solid var(--line);
+  font-size: 0.85rem;
+  background: var(--bg);
   color: var(--faint);
-  font-weight: 800;
-  font-size: 0.95rem;
 }
 
-.marker-live {
+.check-live {
   border-color: var(--pulse);
-  color: var(--pulse);
+  color: var(--ink);
+}
+
+.check-live .marker-dot {
+  background: var(--pulse);
+  color: #fff;
   animation: ring 0.9s var(--ease) infinite;
 }
 
-.marker-hit {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--card);
-  font-size: 1.2rem;
+.check-hit {
+  border-color: transparent;
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.check-hit .marker-dot {
+  background: var(--good);
+  color: #fff;
   animation: pop 0.4s var(--ease);
 }
 
-.marker-miss {
-  border-color: var(--pulse);
+.check-miss {
+  border-color: transparent;
+  background: var(--pulse-soft);
   color: var(--pulse-ink);
-  font-size: 1.1rem;
+}
+
+.check-miss .marker-dot {
+  background: var(--pulse);
+  color: #fff;
   animation: pop 0.4s var(--ease);
 }
 
@@ -1394,9 +1501,6 @@ input.address {
     width: 100%;
   }
 
-  .surprises {
-    justify-content: space-between;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Pulse device, on a Raspberry Pi with a USB camera.
 
-It watches the face itself, picks the stimulus moments itself, decides and signs. The browser
+It watches the face itself, picks the face tasks and the stimulus moments itself, decides and signs. The browser
 only shows what the device tells it. Protocol: device/PROTOCOL.md.
 
     python pulse_device.py                 # camera 0, port 8765
@@ -27,6 +27,7 @@ import cv2
 import mediapipe as mp
 from websockets.asyncio.server import serve
 
+import signal_math as sm
 from check import Check, Frame
 
 HERE = Path(__file__).resolve().parent
@@ -114,6 +115,8 @@ class Eyes(threading.Thread):
             - score.get("eyeLookInRight", 0.0)
         ) / 2
         h, w, _ = rgb.shape
+        # Head pose for the face tasks, in the picture's own (unmirrored) coordinates.
+        yaw, pitch, roll = sm.head_pose(points, w, h)
         face_width = abs(points[FACE_EDGE_B].x - points[FACE_EDGE_A].x) * w
         patches = []
         for index, pw, ph in ((FOREHEAD, 0.3, 0.12), (CHEEK_A, 0.15, 0.15), (CHEEK_B, 0.15, 0.15)):
@@ -124,9 +127,12 @@ class Eyes(threading.Thread):
                 continue
             patches.append(rgb[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0))
         if not patches:
-            return Frame(t=t, found=False, blink=blink, gaze_x=gaze)
+            return Frame(t=t, found=False, blink=blink, gaze_x=gaze, yaw=yaw, pitch=pitch, roll=roll)
         r, g, b = (sum(p[k] for p in patches) / len(patches) for k in range(3))
-        return Frame(t=t, found=True, blink=blink, gaze_x=gaze, red=float(r), green=float(g), blue=float(b))
+        return Frame(
+            t=t, found=True, blink=blink, gaze_x=gaze, yaw=yaw, pitch=pitch, roll=roll,
+            red=float(r), green=float(g), blue=float(b),
+        )
 
     # The Body interface that check.py asks for.
 
@@ -204,6 +210,9 @@ class DeviceBody:
         if self.lights:
             self.lights.fire(side)
 
+    def instruction(self, index: int, kind: str) -> None:
+        pass  # the screen shows the instruction; this device has no display of its own
+
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -258,6 +267,7 @@ async def main() -> None:
                             "gyro": False,
                             "touch": False,
                             "camera": True,
+                            "tasks": True,
                         }
                     )
                 elif m.get("cmd") == "start" and isinstance(m.get("nonce"), str):
@@ -274,6 +284,7 @@ async def main() -> None:
                             now_ms=now_ms,
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
+                            face_tasks=True,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:
