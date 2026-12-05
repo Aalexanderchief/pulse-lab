@@ -696,6 +696,13 @@ export class CheckSession {
             : 'No infrared pulse found on the second sensor',
         )
       }
+      if (v.knock !== undefined) {
+        reasons.push(
+          v.knock > 0
+            ? `Knock test: the plate shook at ${v.knock} mg and ${v.ring}% of that was left shortly after (measured, not judged yet)`
+            : 'Knock test: no knock was measured',
+        )
+      }
       // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.
       const pupil = pupilReason(stimuli)
       if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)

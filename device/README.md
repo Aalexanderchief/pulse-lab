@@ -23,6 +23,7 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
 | Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
 | Passive buzzer (the hand unit's own beep) | through a transistor | ESP32 GPIO 25 |
+| Relay coil (knock test) | through a transistor, fed from a 9 V battery | ESP32 GPIO 26 |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
 | Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
 
@@ -56,6 +57,31 @@ If you swap them, set that to `false`, and note that the Pi's pin can only switc
 and off, so a passive one stays silent there. ESP32 buzzer circuit: GPIO 25 -> 1 kΩ -> base,
 emitter -> GND, collector -> buzzer -, buzzer + -> 3V3.
 
+**Knock test (relay XJ3FF-12VDC, 9 V battery).** The relay is glued to the same stiff plate as
+the MPU6050, and the hand rests on that plate. Once per check, at a random moment 3 to 6 s after
+the start, the firmware clicks the relay and the MPU6050 measures the tap.
+
+```
+9 V battery + ── relay coil pin 1
+                 relay coil pin 2 ── transistor collector
+ESP32 GPIO 26 ── 1 kΩ ── transistor base
+transistor emitter ── GND          battery - ── GND (joined with the ESP32's GND)
+diode across the two coil pins, stripe toward battery +     (not optional)
+```
+
+The two coil pins read a few hundred ohms on a multimeter; leave the two switch pins unconnected.
+Never let the 9 V touch an ESP32 pin. Unplug the battery when not testing: it is small.
+
+To test the relay circuit alone (no MPU6050 needed), type `{"cmd":"click"}` and Enter in
+`pio device monitor`: the relay clicks once and the board answers `{"type":"click"}`.
+
+Try it by hand first. In `pio device monitor` type `{"cmd":"knock"}` and Enter; the answer is
+`{"type":"knock","peak":<mg>,"ring":<percent>}`. Do it ten times with a hand resting on the plate
+and ten times with the plate on the table, and write the numbers down. **If the two sets do not
+clearly differ, the test does not work with this build and stays out of the pitch.** If they do,
+send the numbers and a threshold can be added. Until then the check only reports them; it does
+not judge, and it runs only when the ESP32 is used alone (not through the Pi).
+
 The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
 hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
 
@@ -73,7 +99,7 @@ are reserved here so nobody wires two things to one pin.
 
 | Planned part | Pin | State |
 |---|---|---|
-| Coin vibration motor (3 V) | ESP32 GPIO 26 -> 1 kΩ -> transistor base; motor between 3V3 and collector; diode across the motor, stripe toward 3V3 | Not bought, no firmware |
+| Coin vibration motor (3 V) | Replaced by the relay knock test on GPIO 26 (see "Knock test" above) | Not used |
 | Magnetometer GY-271 (QMC5883L / HMC5883L) | Same two wires as the MPU6050: SDA GPIO 21, SCL GPIO 22, plus 3V3 and GND | Not bought, no firmware |
 | Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware; the TCRT5000 already detects the finger |
 | Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is now the infrared pulse reading | Dropped by the team |

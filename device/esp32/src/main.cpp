@@ -12,6 +12,9 @@
 // verdict as "bpm2" with "agree" (within 8 beats a minute of the first sensor). It only decides
 // the verdict when REQUIRE_IR_AGREEMENT is true; leave that false until the signal is proven.
 //         Buzzer -> GPIO 25 through a transistor (see device/README.md).
+//         Relay coil (12 V type, fed from a 9 V battery) -> GPIO 26 through a transistor.
+// The relay is the knock test: glued to the plate the hand rests on, beside the MPU6050. Its
+// numbers are reported ("knock", "ring") and nothing decides on them yet.
 // The TCRT5000 sits beside the pulse sensor and tells the device a finger is really there.
 // If it is NOT fitted, set PIN_FINGER to -1, or every check fails on "the finger left".
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
@@ -41,6 +44,14 @@ static const int PIN_FINGER = 27;            // TCRT5000 D0; -1 when not fitted
 static const bool FINGER_ACTIVE_LOW = true;  // most boards pull D0 low when something is close
 static const uint32_t FINGER_GRACE_MS = 3000; // time to settle the finger after the check starts
 static const uint32_t FINGER_GAP_MS = 500;    // a finger gone for longer than this has left
+static const int PIN_RELAY = 26;             // relay coil's transistor; -1 when not fitted
+static const uint32_t KNOCK_REST_US = 40000;   // listen to the still plate first
+static const uint32_t KNOCK_LISTEN_US = 150000; // then to the knock and what follows
+static const float KNOCK_MIN_MG = 30.0f;       // a smaller peak than this is no knock at all
+// The knock lands at a random moment this long after a check starts: early, so that it disturbs
+// neither the reaction windows nor the last 12 s the pulse is read from.
+static const uint32_t KNOCK_MIN_MS = 3000;
+static const uint32_t KNOCK_MAX_MS = 6000;
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
@@ -164,6 +175,10 @@ static void setupMotion() {
   Wire.write(0x6B); // power management: wake the chip
   Wire.write(0x00);
   Wire.endTransmission();
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1C); // accelerometer range: +-8 g, so a knock does not clip
+  Wire.write(0x10);
+  Wire.endTransmission();
 }
 
 static void readMotion() {
@@ -185,6 +200,84 @@ static void readMotion() {
   biasSet = true;
   motion = sqrtf(sumSq);
   motionRest += 0.01f * (motion - motionRest);
+}
+
+// ---- Knock test (relay + MPU6050) -----------------------------------------------------------
+
+struct Knock {
+  int peakMg;  // how hard the plate shook at the tap, in thousandths of g; 0 = no knock measured
+  int ringPct; // how much shaking was left 15 to 80 ms later, as a percentage of the peak
+  int rawMg;   // the largest shake seen, even when it is too small to count as a knock
+  int samples; // how many accelerometer readings the listening time gave
+};
+
+// Acceleration in thousandths of g (4096 counts per g at the +-8 g range).
+static bool readAccel(float a[3]) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B); // first of six accelerometer bytes
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)MPU_ADDR, 6) != 6) return false;
+  for (int axis = 0; axis < 3; axis++) {
+    const int hi = Wire.read();
+    const int lo = Wire.read();
+    a[axis] = (int16_t)((hi << 8) | lo) / 4.096f;
+  }
+  return true;
+}
+
+// Taps once and listens. Takes about 0.2 s, during which nothing else is read.
+// A soft hand on the plate should leave less ringing than a table does; that is the hypothesis
+// these two numbers let the team test.
+static Knock knock() {
+  Knock k = {0, 0, 0, 0};
+  if (PIN_RELAY < 0 || !hasGyro) return k;
+  static float deviation[512];
+  static uint32_t at[512];
+  float a[3];
+  float rest[3] = {0, 0, 0};
+  int n = 0;
+  uint32_t t0 = micros();
+  while (micros() - t0 < KNOCK_REST_US) {
+    if (!readAccel(a)) continue;
+    for (int i = 0; i < 3; i++) rest[i] += a[i];
+    n++;
+  }
+  if (n == 0) return k;
+  for (int i = 0; i < 3; i++) rest[i] /= n; // gravity, as the plate lies now
+
+  // The coil stays on for the whole listening time: letting go makes a second knock.
+  digitalWrite(PIN_RELAY, HIGH);
+  t0 = micros();
+  int count = 0;
+  float peak = 0;
+  uint32_t peakAt = 0;
+  while (micros() - t0 < KNOCK_LISTEN_US && count < 512) {
+    if (!readAccel(a)) continue;
+    const float dx = a[0] - rest[0], dy = a[1] - rest[1], dz = a[2] - rest[2];
+    deviation[count] = sqrtf(dx * dx + dy * dy + dz * dz);
+    at[count] = micros() - t0;
+    if (deviation[count] > peak) {
+      peak = deviation[count];
+      peakAt = at[count];
+    }
+    count++;
+  }
+  digitalWrite(PIN_RELAY, LOW);
+  k.rawMg = (int)lroundf(peak);
+  k.samples = count;
+  if (peak < KNOCK_MIN_MG) return k;
+
+  float sumSq = 0;
+  int m = 0;
+  for (int i = 0; i < count; i++) {
+    if (at[i] >= peakAt + 15000 && at[i] <= peakAt + 80000) {
+      sumSq += deviation[i] * deviation[i];
+      m++;
+    }
+  }
+  k.peakMg = (int)lroundf(peak);
+  k.ringPct = m > 0 ? (int)lroundf(100.0f * sqrtf(sumSq / m) / peak) : 0;
+  return k;
 }
 
 // ---- Signing --------------------------------------------------------------------------------
@@ -209,6 +302,9 @@ static uint32_t endAt = 0;
 static uint32_t lampOffAt = 0;
 static bool buttonWasDown = false;
 static float restAtStimulus = 0;
+static uint32_t knockAt = 0;
+static bool knockDone = false;
+static Knock lastKnock = {0, 0};
 
 // ---- Finger in place (TCRT5000) -------------------------------------------------------------
 
@@ -245,6 +341,9 @@ static void startCheck(const String &newNonce, int n) {
   infrared.beatCount = 0;
   checkStartedAt = millis();
   fingerLeft = false;
+  knockAt = checkStartedAt + KNOCK_MIN_MS + esp_random() % (KNOCK_MAX_MS - KNOCK_MIN_MS + 1);
+  knockDone = false;
+  lastKnock = {0, 0};
   running = true;
 }
 
@@ -280,11 +379,19 @@ static void finishCheck(uint32_t now) {
   const bool pass = pulseCounts && reactions >= min(2, stimuli);
   const int score = (pulseCounts ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
   const String fingerField = PIN_FINGER >= 0 ? String(",\"finger\":") + (fingerStayed ? "true" : "false") : String("");
+  const String knockField = PIN_RELAY >= 0 && hasGyro
+                                ? String(",\"knock\":") + String(lastKnock.peakMg) + ",\"ring\":" + String(lastKnock.ringPct)
+                                : String("");
   Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
-                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, (fingerField + irField).c_str(), sign(nonce, pass, score).c_str());
+                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, (fingerField + irField + knockField).c_str(), sign(nonce, pass, score).c_str());
 }
 
 static void stepCheck(uint32_t now) {
+  if (!knockDone && (int32_t)(now - knockAt) >= 0) {
+    knockDone = true;
+    lastKnock = knock();
+    return; // 0.2 s have passed; carry on with a fresh clock reading
+  }
   if (fired < stimuli && (int32_t)(now - planAt[fired]) >= 0) fire(now);
 
   // A new press counts for the newest stimulus, once, inside its window.
@@ -341,11 +448,21 @@ static bool isHex32(const String &s) {
 static void handleLine(const String &line) {
   const String cmd = field(line, "cmd");
   if (cmd == "hello") {
-    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false");
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s,\"knock\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false", PIN_RELAY >= 0 && hasGyro ? "true" : "false");
   } else if (cmd == "start" && !running) {
     const String n = field(line, "nonce");
     // Only a nonce in the server's own shape is ever signed.
     if (isHex32(n)) startCheck(n, field(line, "n").toInt());
+  } else if (cmd == "click" && !running && PIN_RELAY >= 0) {
+    // For testing the relay circuit alone, with no MPU6050: type {"cmd":"click"} in the serial monitor.
+    digitalWrite(PIN_RELAY, HIGH);
+    delay(150);
+    digitalWrite(PIN_RELAY, LOW);
+    Serial.println("{\"type\":\"click\"}");
+  } else if (cmd == "knock" && !running) {
+    // For trying the knock by hand: type {"cmd":"knock"} in the serial monitor.
+    const Knock k = knock();
+    Serial.printf("{\"type\":\"knock\",\"peak\":%d,\"ring\":%d,\"raw\":%d,\"n\":%d}\n", k.peakMg, k.ringPct, k.rawMg, k.samples);
   }
 }
 
@@ -359,6 +476,10 @@ void setup() {
   analogReadResolution(12);
   setupMotion();
   if (PIN_FINGER >= 0) pinMode(PIN_FINGER, INPUT_PULLUP);
+  if (PIN_RELAY >= 0) {
+    pinMode(PIN_RELAY, OUTPUT);
+    digitalWrite(PIN_RELAY, LOW);
+  }
 }
 
 void loop() {
