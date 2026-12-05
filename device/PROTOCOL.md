@@ -4,10 +4,16 @@ One JSON object per line, in both directions. The same messages are used whateve
 USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser side is
 `web/src/sensors/device.ts`. Change both sides together.
 
-Changes are backward compatible: a browser ignores message types and fields it does not know,
-and a device that does not send them behaves as before. Added on 2026-12-05: `"tasks"` in
+A browser ignores message types and fields it does not know. Added on 2026-12-05: `"tasks"` in
 `hello`, the `task` and `task_done` messages, `"tasks"` in `verdict`, and random first-stimulus
 moments (see the rules below).
+
+**Version 0.2 (2026-12-06) changes the signature**, so devices and server change together: the
+signed text now also covers the transaction (`ctx`) and the device's id, each device signs with
+its own key, `start` carries `ctx` instead of `n`, and every device fires 3 stimuli whatever the
+browser asks. The verdict also names the device and the transaction and reports its `axes`. A
+device on 0.1 is refused with `bad-signature`. The Android app (branch `v0.2-android-enclave`)
+speaks this version too.
 
 ## Browser to device
 
@@ -15,7 +21,7 @@ moments (see the rules below).
 |---|---|
 | `{"cmd":"hello"}` | Introduce yourself. |
 | `{"cmd":"knock"}` | ESP32 with the relay only, and only when no check is running: tap once and answer `{"type":"knock","peak":<mg>,"ring":<percent>,"raw":<mg>,"n":<readings>}`. For trying the knock test by hand: `raw` is the largest shake seen even when it is under the 30 mg that counts as a knock (then `peak` is 0), `n` the number of accelerometer readings taken. |
-| `{"cmd":"start","nonce":"<32 hex>","n":3}` | Run one check with `n` stimuli. The nonce comes from the server and must be signed back. |
+| `{"cmd":"start","nonce":"<32 hex>","ctx":"<64 hex or empty>"}` | Run one check. Both come from the server's challenge and are signed back. `ctx` is empty, or the SHA-256 of what the person is approving (a bank transfer, say). The device refuses to start unless `nonce` is exactly 32 and `ctx` exactly 0 or 64 lowercase hex characters, so no `\|` can reach the signed text. An `"n"` from an older browser is ignored. |
 
 ## Device to browser
 
@@ -28,12 +34,13 @@ moments (see the rules below).
 | `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes the whole screen white and beeps at once. `side` is still sent (it picks the device's own lamp) but the screen no longer shows it (since 2026-12-05). |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |
-| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. An extra `"finger":false` means the finger left the pulse sensor for more than half a second after the first 3 s, so the pulse was not counted; `"finger":true` means it stayed. With a second, infrared pulse sensor there is also `"bpm2"` (its heart rate, 0 when it found none) and `"agree"` (true when the two rates are within 8 beats a minute). With the relay fitted (ESP32 used alone) there are also `"knock"` (how hard the plate shook at the tap, in thousandths of g; 0 when no knock was measured) and `"ring"` (the shaking left 15 to 80 ms later, as a percentage of the peak). These extra fields are not covered by the signature: they explain the verdict, and only `pass` and `score` are signed (they already include the tasks). |
+| `{"type":"verdict","nonce":"<same>","ctx":"<same>","deviceId":"pulse-pi-01","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"axes":{"cardio":"pass","reflex":"pass","physical":"na","stimulusLocked":true},"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `deviceId` is the id the device signed with (the same as in its `hello`). `axes` are the three kinds of evidence: `cardio` (a pulse: `pass`, `warn` when its rhythm is too regular to be sure, `fail`, or `na` with no pulse sensor), `reflex` (reactions to the stimuli: `pass` or `fail`), `physical` (the device's own proof of a body, such as the finger staying on the sensor or a second pulse that agrees: `pass`, `fail` or `na`) and `stimulusLocked` (a response came right after a stimulus). `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. An extra `"finger":false` means the finger left the pulse sensor for more than half a second after the first 3 s, so the pulse was not counted; `"finger":true` means it stayed. With a second, infrared pulse sensor there is also `"bpm2"` (its heart rate, 0 when it found none) and `"agree"` (true when the two rates are within 8 beats a minute). With the relay fitted (ESP32 used alone) there are also `"knock"` (how hard the plate shook at the tap, in thousandths of g; 0 when no knock was measured) and `"ring"` (the shaking left 15 to 80 ms later, as a percentage of the peak). `axes` and these extra fields are not covered by the signature: they explain the verdict, and only `pass` and `score` are signed (they already include the tasks), together with the nonce, the ctx and the device id. |
 
 ## Rules the device must keep
 
-1. **The device chooses the tasks, the moments and the sides**, from its hardware random source.
-   The browser never tells it what or when.
+1. **The device chooses the tasks, the number of stimuli, the moments and the sides**, from its
+   hardware random source. The browser never tells it what, how many or when: every check fires
+   **3 stimuli** (a browser that could ask for one would need a single lucky reaction).
    - With face tasks (Raspberry Pi): two different tasks, never both `left` and `right`. The
      first is given 1.5 s after `start`, the second 1.5 + 3.8 + 0.6 = 5.9 s after it; each may be
      followed from 250 ms to 3.8 s after it is given. The first stimulus fires at a random moment
@@ -45,17 +52,26 @@ moments (see the rules below).
      stimulus fires.
 2. **The device decides.** `pass` and `score` come from what the device measured itself. Nothing
    the browser sends after `start` may change them.
-3. **The signature** is HMAC-SHA256 with the device key over the exact text
-   `<nonce>|<1 or 0>|<score>`, written as 64 lowercase hex characters. `score` is a whole number
-   from 0 to 100. Example text: `522a0e982f4f7be7d6b91fb8187918c8|1|92`.
-   The server builds the same text in `deviceMessage()` in `web/server/core.ts`.
+3. **The signature** is HMAC-SHA256 with the device's own key over the exact text
+   `<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>`, written as 64 lowercase hex characters. `score` is
+   a whole number from 0 to 100; `ctx` may be empty. Example text:
+   `522a0e982f4f7be7d6b91fb8187918c8||pulse-esp-01|1|92`. The server builds the same text in
+   `deviceMessage()` in `web/server/protocol.ts`, and the same vectors are tested on every side
+   (`web/server/core.test.ts`, `pi/test_check.py`, `esp32/test/test_hmac.cpp`).
+   - **The device's own key.** When the server has `DEVICE_MASTER_KEY`, a device's key is
+     HMAC-SHA256(`DEVICE_MASTER_KEY`, deviceId) as 64 lowercase hex characters, used as the key
+     text. A device holds only its own key, never the master key, so a key taken from one device
+     cannot sign for another. Without `DEVICE_MASTER_KEY` the server uses `DEVICE_KEY` for every
+     device (the setup before 0.2), and each device holds that same key.
+   - The server refuses a device listed in `REVOKED_DEVICES`, and a verdict that comes back less
+     than 10 s after its challenge was issued.
 4. The verdict must arrive within 60 s of `start`, or the browser gives up.
 5. Lines that do not start with `{` are ignored by the browser, so boot messages are harmless.
 
 ## What "pass" means on the device
 
 A pulse is present (45 to 180 beats a minute, at least 6 beats, intervals that vary a little but
-not wildly) **and** the body reacted to at least min(2, n) of the n stimuli within 60 to 700 ms
+not wildly) **and** the body reacted to at least 2 of the 3 stimuli within 60 to 700 ms
 **and**, when the device gives face tasks, every task was followed. Which reaction is measured
 depends on the sensors: a flinch on the gyroscope, a touch on the touch pin, or (Raspberry Pi
 with the camera) a startled blink. The flash fills the whole screen, so an eye movement toward a

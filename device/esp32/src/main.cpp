@@ -301,17 +301,21 @@ static Knock knock() {
 
 // ---- Signing --------------------------------------------------------------------------------
 
-// HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
-static String sign(const String &nonce, bool pass, int score) {
+// HMAC-SHA256 over "<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>", as 64 hex characters.
+static String sign(const String &nonce, const String &ctx, bool pass, int score) {
   char hex[65];
-  pulse::signVerdict(DEVICE_KEY, nonce.c_str(), pass, score, hex);
+  pulse::signVerdict(DEVICE_KEY, nonce.c_str(), ctx.c_str(), DEVICE_ID, pass, score, hex);
   return String(hex);
 }
 
 // ---- One check ------------------------------------------------------------------------------
 
+// Every check fires this many, whatever the browser asks: a browser could otherwise ask for one and
+// need a single lucky reaction.
+static const int STIMULI = 3;
 static bool running = false;
 static String nonce;
+static String ctx; // what the person approves: empty, or the SHA-256 of it as 64 hex
 static int stimuli = 0;
 static uint32_t planAt[MAX_STIMULI];
 static uint32_t firedAt[MAX_STIMULI];
@@ -345,9 +349,10 @@ static void readFinger(uint32_t now) {
   }
 }
 
-static void startCheck(const String &newNonce, int n) {
+static void startCheck(const String &newNonce, const String &newCtx) {
   nonce = newNonce;
-  stimuli = constrain(n, 1, MAX_STIMULI);
+  ctx = newCtx;
+  stimuli = STIMULI;
   uint32_t at = millis() + FIRST_MIN_MS + esp_random() % (FIRST_MAX_MS - FIRST_MIN_MS + 1); // the device picks this moment too
   for (int i = 0; i < stimuli; i++) {
     planAt[i] = at;
@@ -401,8 +406,14 @@ static void finishCheck(uint32_t now) {
   const String knockField = PIN_RELAY >= 0 && hasGyro
                                 ? String(",\"knock\":") + String(lastKnock.peakMg) + ",\"ring\":" + String(lastKnock.ringPct)
                                 : String("");
-  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
-                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, (fingerField + irField + knockField).c_str(), sign(nonce, pass, score).c_str());
+  // The three kinds of evidence, for the screen and the site (not signed: pass and score decide).
+  const char *physical = PIN_FINGER >= 0 ? (fingerStayed ? "pass" : "fail") : (twoAgree ? "pass" : "na");
+  const String axesField = String(",\"axes\":{\"cardio\":\"") + (pulseCounts ? "pass" : "fail") + "\",\"reflex\":\"" +
+                           (reactions >= min(2, stimuli) ? "pass" : "fail") + "\",\"physical\":\"" + physical +
+                           "\",\"stimulusLocked\":" + (reactions > 0 ? "true" : "false") + "}";
+  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"ctx\":\"%s\",\"deviceId\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
+                nonce.c_str(), ctx.c_str(), DEVICE_ID, pass ? "true" : "false", score, bpm, reactions,
+                (fingerField + irField + knockField + axesField).c_str(), sign(nonce, ctx, pass, score).c_str());
 }
 
 static void stepCheck(uint32_t now) {
@@ -456,10 +467,12 @@ static String field(const String &line, const char *name) {
   return line.substring(at, stop);
 }
 
-static bool isHex32(const String &s) {
-  if (s.length() != 32) return false;
+// Lowercase only, exactly as the server issues them: then no "|" can ever reach the signed text.
+static bool isLowerHex(const String &s, size_t length) {
+  if (s.length() != length) return false;
   for (size_t i = 0; i < s.length(); i++) {
-    if (!isHexadecimalDigit(s[i])) return false;
+    const char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
   }
   return true;
 }
@@ -467,11 +480,12 @@ static bool isHex32(const String &s) {
 static void handleLine(const String &line) {
   const String cmd = field(line, "cmd");
   if (cmd == "hello") {
-    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s,\"knock\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false", PIN_RELAY >= 0 && hasGyro ? "true" : "false");
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.2\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s,\"knock\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false", PIN_RELAY >= 0 && hasGyro ? "true" : "false");
   } else if (cmd == "start" && !running) {
     const String n = field(line, "nonce");
-    // Only a nonce in the server's own shape is ever signed.
-    if (isHex32(n)) startCheck(n, field(line, "n").toInt());
+    const String c = field(line, "ctx");
+    // Only a nonce and a ctx in the server's own shapes are ever signed. Any "n" is ignored.
+    if (isLowerHex(n, 32) && (c.length() == 0 || isLowerHex(c, 64))) startCheck(n, c);
   } else if (cmd == "click" && !running && PIN_RELAY >= 0) {
     // For testing the relay circuit alone, with no MPU6050: type {"cmd":"click"} in the serial monitor.
     digitalWrite(PIN_RELAY, HIGH);

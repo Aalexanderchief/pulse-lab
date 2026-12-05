@@ -1,5 +1,6 @@
 // One run of the check, from "Start" to the server's answer. Knows nothing about React:
 // the screen passes in its sensors and redraws whenever onChange fires.
+import type { Challenge } from '../../server/protocol'
 import { API_BASE } from '../api'
 import { CONFIG } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
@@ -7,7 +8,7 @@ import { flashStrength, framePupilSize, pupilPhases, REACTION_WINDOW_MS } from '
 import { blinkOnsetsEyes, gazeShift, latencyAfter, outside, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
 import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
-import { decide, pupilMeasured, pupilReason, reacted, type StimulusEvidence, type Verdict } from '../signal/verdict'
+import { decide, pupilMeasured, pupilReason, quickEvidence, reacted, type StimulusEvidence, type Verdict } from '../signal/verdict'
 import type { DeviceVerdict, PulseDevice } from '../sensors/device'
 import { EYE_PATCH_PX, type FaceTracker } from '../sensors/face'
 import { ClockMap, Series } from '../sensors/series'
@@ -102,13 +103,17 @@ export interface SessionOptions {
   /** Strong level demo: edit the device's verdict in the browser before sending it. */
   forge: boolean
   replay: ReplayData | null
+  /** Which site asked for the check; the server uses "pulse-demo" when absent. */
+  siteKey?: string
+  /** What the person is approving: empty, or the SHA-256 of it as 64 hex. The device signs it with its verdict. */
+  ctx?: string
   onChange(s: Snapshot): void
 }
 
 /** A strong check ends by itself when the device has not signed a verdict by then. */
 const DEVICE_TIMEOUT_MS = 60_000
 /** About how long the device takes to sign, for the progress ring only. */
-const STRONG_EXPECTED_MS = 17_000
+const STRONG_EXPECTED_MS = 24_000
 
 export const IDLE: Snapshot = {
   phase: 'idle',
@@ -244,7 +249,7 @@ export class CheckSession {
   private raf = 0
   private stopped = false
   private audio: AudioContext | null = null
-  private challenge: { nonce: string; exp: number; mac: string } | null = null
+  private challenge: Challenge | null = null
   private readonly o: SessionOptions
 
   constructor(options: SessionOptions) {
@@ -281,7 +286,10 @@ export class CheckSession {
     try {
       this.audio = new AudioContext()
       this.set({ phase: 'starting', message: 'Asking the server for a challenge' })
-      this.challenge = await this.call('GET', '/api/challenge')
+      const query = new URLSearchParams()
+      if (this.o.siteKey) query.set('siteKey', this.o.siteKey)
+      if (this.o.ctx) query.set('ctx', this.o.ctx)
+      this.challenge = await this.call('GET', `/api/challenge${query.size ? `?${query}` : ''}`)
       if (!this.challenge?.nonce) throw new Error('The server gave no challenge')
       this.set({ message: 'Loading the face tracker' })
       await this.o.tracker.init()
@@ -383,7 +391,7 @@ export class CheckSession {
       onVerdict: (v) => void this.finishStrong(v),
       onLost: () => this.fail(new Error('The Pulse device was unplugged')),
     }
-    device.start(this.challenge!.nonce, CONFIG.stimulusCount)
+    device.start(this.challenge!.nonce, this.challenge!.ctx)
     this.deviceDeadline = this.startMs + DEVICE_TIMEOUT_MS
   }
 
@@ -655,11 +663,11 @@ export class CheckSession {
       const tasks = this.settleTasks()
       const verdict = decide(reading, stimuli, tasks)
       this.set({ pulse: reading, stimuli, tasks, verdict })
+      // Counts only: the server decides pass and score from them by the same rule as decide().
       const answer: ServerAnswer = await this.call('POST', '/api/verify', {
         challenge: this.challenge,
         level: 'quick',
-        pass: verdict.pass,
-        score: verdict.score,
+        evidence: quickEvidence(reading, stimuli, tasks),
       })
       this.finish(answer)
     } catch (e) {
@@ -720,8 +728,11 @@ export class CheckSession {
       const answer: ServerAnswer = await this.call('POST', '/api/verify', {
         challenge: this.challenge,
         level: 'strong',
+        // A device before v0.2 sends no id in its verdict; its hello names it.
+        deviceId: v.deviceId ?? this.o.device?.hello.id,
         ...sent,
         sig: v.sig,
+        ...(v.axes ? { axes: v.axes } : {}),
       })
       this.finish(answer)
     } catch (e) {

@@ -1,16 +1,21 @@
 """Runs whole checks against scripted bodies on a virtual clock, so 15 s of check take milliseconds."""
 
 import asyncio
+import hashlib
+import hmac
 import math
 import random
 from types import SimpleNamespace
 
 import check
 import signal_math as sm
-from check import Check, Frame, score_of, sign
+import pytest
+
+from check import Check, Frame, parse_start, score_of, sign
 
 KEY = "test-device-key"
 NONCE = "522a0e982f4f7be7d6b91fb8187918c8"
+CTX = "b" * 64  # a transaction, as a bank would bind one
 
 REST_YAW, REST_PITCH, REST_ROLL = 0.02, 0.5, 1.0
 FOLLOW_AFTER_MS = 600  # a person reads the instruction, then moves
@@ -177,7 +182,7 @@ def run(body_factory, n=3, **kwargs):
         sent.append(message)
 
     c = Check(key=KEY, body=body, send=send, now_ms=clock.now, sleep=clock.sleep, **kwargs)
-    verdict = asyncio.run(c.run(NONCE, n))
+    verdict = asyncio.run(c.run(NONCE, CTX, stimuli=n))
     return verdict, sent, body
 
 
@@ -198,7 +203,7 @@ def test_a_living_person_passes_and_the_verdict_is_signed():
     assert 67 <= verdict["bpm"] <= 77
     assert verdict["score"] == 95  # 40 pulse + 35 tasks + 20 reactions; no heart-rate bonus from the face
     assert verdict["nonce"] == NONCE
-    assert verdict["sig"] == sign(KEY, NONCE, True, verdict["score"])
+    assert verdict["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", True, verdict["score"])
     assert [t["done"] for t in verdict["tasks"]] == [True, True]
     assert all(FOLLOW_AFTER_MS <= t["ms"] <= FOLLOW_AFTER_MS + 400 for t in verdict["tasks"])
     done = of_type(sent, "task_done")
@@ -220,7 +225,7 @@ def test_a_face_with_no_pulse_fails_even_when_it_blinks_and_follows_on_time():
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=True))
     assert verdict["pass"] is False
     assert verdict["bpm"] == 0
-    assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+    assert verdict["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", False, verdict["score"])
 
 
 def test_a_person_who_ignores_one_instruction_fails():
@@ -230,7 +235,7 @@ def test_a_person_who_ignores_one_instruction_fails():
     assert [t["done"] for t in verdict["tasks"]] == [True, False]
     assert verdict["tasks"][1]["ms"] is None
     assert verdict["score"] < 95
-    assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+    assert verdict["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", False, verdict["score"])
     missed = of_type(sent, "task_done")[1]
     assert missed["done"] is False and missed["detail"] in ("no blink", "head did not turn", "head did not nod", "head did not tilt")
 
@@ -338,7 +343,7 @@ def test_a_finger_that_leaves_or_never_arrives_fails_the_check():
         verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, finger=finger))
         assert verdict["finger"] is False, finger
         assert verdict["pass"] is False and verdict["bpm"] == 0
-        assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+        assert verdict["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", False, verdict["score"])
 
 
 def test_no_finger_detector_means_no_finger_field():
@@ -371,9 +376,27 @@ def test_no_infrared_sensor_means_no_infrared_fields():
 
 
 def test_signature_matches_the_server():
-    # The same two vectors are pinned in web/server/core.test.ts.
-    assert sign(KEY, NONCE, True, 92) == "07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82"
-    assert sign(KEY, NONCE, False, 0) == "9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e"
+    # The same vectors are pinned in web/server/core.test.ts and device/esp32/test/test_hmac.cpp.
+    assert sign(KEY, NONCE, "", "pulse-01", True, 92) == "3b57cf6e036123060124607e0742d6cb1ec7093046145cf70775c30ab0a9cd44"
+    assert sign(KEY, NONCE, "a" * 64, "pulse-01", False, 0) == "4e9e0390f08d0c5a823ecae58c555840f0a471879aef10c7073989d4c49b12e2"
+    own_key = hmac.new(b"test-master-key", b"pulse-pi-01", hashlib.sha256).hexdigest()
+    assert sign(own_key, NONCE, "a" * 64, "pulse-pi-01", True, 92) == "2c1520c7d24f9c41beeba6bad400e1afc6d053a07f99d83b96006134692bac53"
+
+
+def test_never_signs_a_nonce_ctx_or_id_in_the_wrong_shape():
+    for nonce, ctx, device_id in [(NONCE.upper(), "", "pulse-01"), (NONCE, "a" * 63, "pulse-01"), (NONCE, "", "pulse|01"), (NONCE + "|", "", "pulse-01")]:
+        with pytest.raises(ValueError):
+            sign(KEY, nonce, ctx, device_id, True, 92)
+    assert parse_start({"cmd": "start", "nonce": NONCE, "ctx": CTX, "n": 1}) == (NONCE, CTX)
+    assert parse_start({"cmd": "start", "nonce": NONCE}) == (NONCE, "")
+    assert parse_start({"cmd": "start", "nonce": NONCE, "ctx": "x|y"}) is None
+    assert parse_start({"cmd": "start", "nonce": 5}) is None
+
+
+def test_the_verdict_names_the_device_its_transaction_and_its_evidence():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    assert verdict["ctx"] == CTX and verdict["deviceId"] == "pulse-pi-01"
+    assert verdict["axes"] == {"cardio": "pass", "reflex": "pass", "physical": "na", "stimulusLocked": True}
 
 
 def test_score_weights_match_the_browser():

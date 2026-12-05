@@ -1,92 +1,169 @@
-import { createHmac } from 'node:crypto'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { deviceMessage, newChallenge, siteVerify, verify } from './core.js'
+import { createHash, createHmac } from 'node:crypto'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { CHALLENGE_TTL_S, deriveDeviceKey, deviceMessage, newChallenge, siteVerify, TOKEN_TTL_S, verify, type Evidence } from './core.js'
+import { quickDecision } from './protocol.js'
 
-beforeAll(() => {
+const T0 = 1_800_000_000 // seconds; every call gets its own clock
+const LATER = T0 + 20 // a check takes about 20 s
+const WIRE = createHash('sha256').update('meridian-bank|wire|EUR250000|Hartwell').digest('hex')
+const COFFEE = createHash('sha256').update('meridian-bank|card|EUR5|Cafe').digest('hex')
+
+const ALIVE: Evidence = { pulsePresent: true, bpm: 72, reactions: 2, stimulusCount: 2, hrJumps: 0, tasksDone: 2, taskCount: 2 }
+
+beforeEach(() => {
   process.env.SERVER_SECRET = 'test-server-secret'
-  process.env.DEVICE_KEY = 'test-device-key'
+  process.env.DEVICE_MASTER_KEY = 'test-master-key'
+  process.env.REVOKED_DEVICES = 'pulse-revoked-01'
+  delete process.env.DEVICE_KEY
+  delete process.env.SITE_SECRET
+  delete process.env.REQUIRE_SITE_SECRET
+})
+afterEach(() => {
+  delete process.env.DEVICE_MASTER_KEY
 })
 
-const sign = (nonce: string, pass: boolean, score: number, key = 'test-device-key') =>
-  createHmac('sha256', key).update(deviceMessage(nonce, pass, score)).digest('hex')
+const sign = (nonce: string, ctx: string, deviceId: string, pass: boolean, score: number, key = deriveDeviceKey(deviceId)) =>
+  createHmac('sha256', key).update(deviceMessage(nonce, ctx, deviceId, pass, score)).digest('hex')
 
-describe('verify', () => {
-  it('gives a quick-level token that siteVerify accepts', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: true, score: 90 })
+function strong(o: { ctx?: string; deviceId?: string; pass?: boolean; score?: number; sig?: string; signedPass?: boolean; signedScore?: number } = {}) {
+  const challenge = newChallenge({ siteKey: 'meridian-bank', ctx: o.ctx ?? WIRE }, T0)
+  const deviceId = o.deviceId ?? 'pulse-esp-01'
+  const pass = o.pass ?? true
+  const score = o.score ?? 92
+  const sig = o.sig ?? sign(challenge.nonce, challenge.ctx, deviceId, o.signedPass ?? pass, o.signedScore ?? score)
+  return { challenge, level: 'strong' as const, deviceId, pass, score, sig }
+}
+
+describe('challenge', () => {
+  it('binds the site and the transaction, and refuses shapes that could change what is signed', () => {
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: WIRE.toUpperCase() }, T0)
+    expect(c).toMatchObject({ siteKey: 'meridian-bank', ctx: WIRE, iat: T0, exp: T0 + CHALLENGE_TTL_S })
+    expect(c.nonce).toMatch(/^[0-9a-f]{32}$/)
+    expect(newChallenge({}, T0)).toMatchObject({ siteKey: 'pulse-demo', ctx: '' })
+    expect(() => newChallenge({ siteKey: 'bank|evil' })).toThrow('bad-site-key')
+    expect(() => newChallenge({ ctx: 'abc' })).toThrow('bad-ctx')
+    expect(() => newChallenge({ ctx: `${WIRE.slice(1)}|` })).toThrow('bad-ctx')
+  })
+
+  it('refuses a challenge the server did not issue, one edited, an expired one and an answer that came too fast', () => {
+    const body = strong()
+    expect(verify({ ...body, challenge: { ...body.challenge, nonce: 'ab'.repeat(16) } }, LATER)).toEqual({ ok: false, error: 'bad-challenge' })
+    expect(verify({ ...body, challenge: { ...body.challenge, ctx: COFFEE } }, LATER)).toEqual({ ok: false, error: 'bad-challenge' })
+    expect(verify(body, T0 + CHALLENGE_TTL_S + 1)).toEqual({ ok: false, error: 'challenge-expired' })
+    expect(verify(body, T0 + 2)).toEqual({ ok: false, error: 'too-fast' })
+  })
+})
+
+describe('strong level', () => {
+  it('accepts what the device signed, with its own key', () => {
+    const r = verify(strong(), LATER)
     expect(r.ok).toBe(true)
     if (!r.ok) return
-    expect(siteVerify(r.token)).toEqual({ success: true, human: true, level: 'quick', score: 90 })
+    expect(siteVerify({ token: r.token, expectedSiteKey: 'meridian-bank', expectedCtx: WIRE }, LATER)).toMatchObject({
+      success: true,
+      human: true,
+      level: 'strong',
+      score: 92,
+      deviceId: 'pulse-esp-01',
+      ctx: WIRE,
+    })
   })
 
-  it('accepts a verdict the device signed', () => {
-    const challenge = newChallenge()
-    const r = verify({ challenge, level: 'strong', pass: true, score: 88, sig: sign(challenge.nonce, true, 88) })
+  it('refuses a verdict edited after signing, a key of another device, and a device on the revoked list', () => {
+    expect(verify(strong({ signedPass: false, signedScore: 20 }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    // A key taken from one device cannot sign for another.
+    const c = strong({ deviceId: 'pulse-pi-01' })
+    const stolen = sign(c.challenge.nonce, c.challenge.ctx, 'pulse-pi-01', true, 92, deriveDeviceKey('pulse-esp-01'))
+    expect(verify({ ...c, sig: stolen }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    expect(verify(strong({ sig: sign('ab'.repeat(16), WIRE, 'pulse-esp-01', true, 92) }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    expect(verify(strong({ deviceId: 'pulse-revoked-01' }), LATER)).toEqual({ ok: false, error: 'device-revoked' })
+    expect(verify(strong({ deviceId: 'pulse|01' }), LATER)).toEqual({ ok: false, error: 'bad-device-id' })
+  })
+
+  it('without DEVICE_MASTER_KEY, every device shares DEVICE_KEY (the setup before v0.2)', () => {
+    delete process.env.DEVICE_MASTER_KEY
+    process.env.DEVICE_KEY = 'test-device-key'
+    expect(deriveDeviceKey('pulse-esp-01')).toBe('test-device-key')
+    expect(verify(strong(), LATER).ok).toBe(true)
+  })
+
+  it('a signature for a coffee does not approve a wire transfer', () => {
+    const coffee = strong({ ctx: COFFEE })
+    const wire = newChallenge({ siteKey: 'meridian-bank', ctx: WIRE }, T0)
+    expect(verify({ ...coffee, challenge: wire }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    // And a token for the coffee is refused by a bank expecting the wire.
+    const r = verify(coffee, LATER)
+    if (!r.ok) throw new Error('setup')
+    expect(siteVerify({ token: r.token, expectedCtx: WIRE }, LATER)).toEqual({ success: false, error: 'context-mismatch' })
+    expect(siteVerify({ token: r.token, expectedSiteKey: 'other-site' }, LATER)).toEqual({ success: false, error: 'site-mismatch' })
+  })
+})
+
+describe('quick level', () => {
+  it('decides from the counts by the same rule as the screen, never from a pass the browser claims', () => {
+    const challenge = newChallenge({}, T0)
+    const r = verify({ challenge, level: 'quick', evidence: ALIVE }, LATER)
     expect(r.ok).toBe(true)
+    if (!r.ok) return
+    const site = siteVerify(r.token, LATER)
+    expect(site).toMatchObject({ success: true, human: true, level: 'quick', deviceId: null })
+    if (site.success) expect(site.score).toBe(quickDecision(ALIVE).score)
+    expect(site).toMatchObject({ axes: { cardio: 'pass', reflex: 'pass', physical: 'na', stimulusLocked: true } })
+
+    const missed = verify({ challenge, level: 'quick', evidence: { ...ALIVE, tasksDone: 1 } }, LATER)
+    if (!missed.ok) throw new Error('setup')
+    expect(siteVerify(missed.token, LATER)).toMatchObject({ success: true, human: false })
   })
 
-  it('rejects a strong verdict that was edited after signing', () => {
-    const challenge = newChallenge()
-    const sig = sign(challenge.nonce, false, 20)
-    expect(verify({ challenge, level: 'strong', pass: true, score: 95, sig })).toEqual({
-      ok: false,
-      error: 'bad-signature',
-    })
+  it('refuses counts no real check gives', () => {
+    const challenge = newChallenge({}, T0)
+    const bad = (evidence: unknown) => verify({ challenge, level: 'quick', evidence: evidence as Evidence }, LATER)
+    expect(bad(undefined)).toEqual({ ok: false, error: 'bad-evidence' })
+    expect(bad({ ...ALIVE, reactions: 3 })).toEqual({ ok: false, error: 'bad-evidence' }) // more reactions than flashes
+    expect(bad({ ...ALIVE, stimulusCount: 1, reactions: 1 })).toEqual({ ok: false, error: 'bad-evidence' }) // fewer flashes than the check gives
+    expect(bad({ ...ALIVE, taskCount: 0, tasksDone: 0 })).toEqual({ ok: false, error: 'bad-evidence' })
+    expect(bad({ ...ALIVE, bpm: Number.NaN })).toEqual({ ok: false, error: 'bad-evidence' })
+    expect(bad({ ...ALIVE, pass: true, score: 100, pulsePresent: 'yes' })).toEqual({ ok: false, error: 'bad-evidence' })
   })
 
-  it('rejects a signature made for another challenge, a wrong key, or none', () => {
-    const challenge = newChallenge()
-    const other = newChallenge()
-    const base = { challenge, level: 'strong' as const, pass: true, score: 88 }
-    expect(verify({ ...base, sig: sign(other.nonce, true, 88) }).ok).toBe(false)
-    expect(verify({ ...base, sig: sign(challenge.nonce, true, 88, 'guessed-key') }).ok).toBe(false)
-    expect(verify(base).ok).toBe(false)
-  })
-
-  it('rejects a challenge the server did not issue, and an expired one', () => {
-    const challenge = newChallenge()
-    expect(verify({ challenge: { ...challenge, nonce: 'ab'.repeat(16) }, level: 'quick', pass: true, score: 1 })).toEqual({
-      ok: false,
-      error: 'bad-challenge',
-    })
-    vi.useFakeTimers()
-    vi.setSystemTime(Date.now() + 10 * 60_000)
-    expect(verify({ challenge, level: 'quick', pass: true, score: 1 })).toEqual({ ok: false, error: 'challenge-expired' })
-    vi.useRealTimers()
-  })
-
-  it('rejects malformed bodies without throwing', () => {
-    expect(verify(undefined as never).ok).toBe(false)
-    expect(verify({ challenge: newChallenge(), level: 'quick', pass: true, score: 150 }).ok).toBe(false)
-    expect(verify({ challenge: newChallenge(), level: 'root' as never, pass: true, score: 5 }).ok).toBe(false)
+  it('refuses malformed bodies without throwing', () => {
+    expect(verify(undefined as never, LATER).ok).toBe(false)
+    expect(verify({ challenge: newChallenge({}, T0), level: 'root' } as never, LATER).ok).toBe(false)
   })
 })
 
 describe('device signature', () => {
-  it('matches the vectors pinned in device/pi/test_check.py', () => {
+  // Pinned in device/esp32/test/test_hmac.cpp, device/pi/test_check.py and the Android app's tests too.
+  it('matches the vectors every device is tested against', () => {
     const nonce = '522a0e982f4f7be7d6b91fb8187918c8'
-    expect(sign(nonce, true, 92)).toBe('07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82')
-    expect(sign(nonce, false, 0)).toBe('9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e')
+    const ctx = 'a'.repeat(64)
+    expect(sign(nonce, '', 'pulse-01', true, 92, 'test-device-key')).toBe('3b57cf6e036123060124607e0742d6cb1ec7093046145cf70775c30ab0a9cd44')
+    expect(sign(nonce, ctx, 'pulse-01', false, 0, 'test-device-key')).toBe('4e9e0390f08d0c5a823ecae58c555840f0a471879aef10c7073989d4c49b12e2')
+    expect(deriveDeviceKey('pulse-pi-01')).toBe(createHmac('sha256', 'test-master-key').update('pulse-pi-01').digest('hex'))
+    expect(sign(nonce, ctx, 'pulse-pi-01', true, 92)).toBe('2c1520c7d24f9c41beeba6bad400e1afc6d053a07f99d83b96006134692bac53')
   })
 })
 
 describe('siteVerify', () => {
-  it('rejects an edited token and an expired one', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: false, score: 10 })
+  it('refuses an edited token, an expired one and anything else', () => {
+    const r = verify(strong(), LATER)
     if (!r.ok) throw new Error('setup')
     const [payload, mac] = r.token.split('.')
     const forged = Buffer.from(JSON.stringify({ level: 'strong', pass: true, score: 100, exp: 9e9 })).toString('base64url')
-    expect(siteVerify(`${forged}.${mac}`).success).toBe(false)
-    expect(siteVerify(`${payload}.`).success).toBe(false)
-    expect(siteVerify(42).success).toBe(false)
-    vi.useFakeTimers()
-    vi.setSystemTime(Date.now() + 10 * 60_000)
-    expect(siteVerify(r.token)).toEqual({ success: false, error: 'token-expired' })
-    vi.useRealTimers()
+    expect(siteVerify(`${forged}.${mac}`, LATER).success).toBe(false)
+    expect(siteVerify(`${payload}.`, LATER).success).toBe(false)
+    expect(siteVerify(`${r.token}.x`, LATER).success).toBe(false)
+    expect(siteVerify(42, LATER).success).toBe(false)
+    expect(siteVerify(r.token, LATER + TOKEN_TTL_S + 1)).toEqual({ success: false, error: 'token-expired' })
   })
 
-  it('reports a failed check as not human', () => {
-    const r = verify({ challenge: newChallenge(), level: 'quick', pass: false, score: 10 })
+  it("checks the site's own secret when it sends one, and can require it", () => {
+    const r = verify(strong(), LATER)
     if (!r.ok) throw new Error('setup')
-    expect(siteVerify(r.token)).toMatchObject({ success: true, human: false })
+    process.env.SITE_SECRET = 'bank-secret'
+    expect(siteVerify({ token: r.token, siteSecret: 'bank-secret' }, LATER).success).toBe(true)
+    expect(siteVerify({ token: r.token, siteSecret: 'guess' }, LATER)).toEqual({ success: false, error: 'bad-site-secret' })
+    process.env.REQUIRE_SITE_SECRET = '1'
+    expect(siteVerify({ token: r.token }, LATER)).toEqual({ success: false, error: 'missing-site-secret' })
   })
 })

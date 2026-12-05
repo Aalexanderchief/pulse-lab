@@ -1,3 +1,4 @@
+import { quickDecision, type Evidence } from '../../server/protocol'
 import { CONFIG } from './config'
 import type { PulseReading } from './peaks'
 import type { PupilPhases } from './pupil'
@@ -69,50 +70,48 @@ export function pupilReason(stimuli: readonly StimulusEvidence[]): string | null
 }
 
 /**
+ * What the quick level sends the server: counts only, never a frame or a pulse wave. The server
+ * decides from these by the same rule as decide() (quickDecision in server/protocol.ts).
+ */
+export function quickEvidence(pulse: PulseReading, stimuli: readonly StimulusEvidence[], tasks: readonly TaskResult[] = []): Evidence {
+  return {
+    pulsePresent: pulse.present,
+    bpm: pulse.present ? Math.round(pulse.bpm) : null,
+    reactions: stimuli.filter(reacted).length,
+    stimulusCount: stimuli.length,
+    hrJumps: stimuli.filter((s) => s.heartRateDelta !== null && s.heartRateDelta >= 2).length,
+    tasksDone: tasks.filter((t) => t.done).length,
+    taskCount: tasks.length,
+  }
+}
+
+/**
  * The verdict. With face tasks, every task must be followed as well; without them (older callers,
- * the tests) it is pulse plus reactions only.
+ * the tests) it is pulse plus reactions only. Pass and score come from quickDecision, as on the server.
  */
 export function decide(pulse: PulseReading, stimuli: readonly StimulusEvidence[], tasks: readonly TaskResult[] = []): Verdict {
+  const evidence = quickEvidence(pulse, stimuli, tasks)
+  const { pass, score } = quickDecision(evidence)
   const reasons: string[] = []
-  const reactions = stimuli.filter(reacted).length
-  const needed = Math.min(CONFIG.minReactions, stimuli.length)
+  const { reactions, hrJumps: jumps } = evidence
 
   if (pulse.present) reasons.push(`Pulse found: ${Math.round(pulse.bpm)} beats per minute`)
   else reasons.push(`No pulse: ${pulse.reason.toLowerCase()}`)
 
-  if (reactions >= needed) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
+  if (reactions >= Math.min(CONFIG.minReactions, stimuli.length)) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
   else reasons.push(`Reacted to only ${reactions} of ${stimuli.length} stimuli`)
   const pupil = pupilReason(stimuli)
   if (pupil) reasons.push(pupil)
 
-  const jumps = stimuli.filter((s) => s.heartRateDelta !== null && s.heartRateDelta >= 2).length
   if (jumps > 0) reasons.push(`Heart rate rose after ${jumps} stimul${jumps > 1 ? 'i' : 'us'}`)
 
-  const bonus = stimuli.length > 0 ? (10 * jumps) / stimuli.length : 0
-  if (tasks.length === 0) {
-    const pulsePoints = pulse.present ? 50 : 0
-    const reactionPoints = stimuli.length > 0 ? (40 * reactions) / stimuli.length : 0
-    return {
-      pass: pulse.present && reactions >= needed,
-      score: Math.round(pulsePoints + reactionPoints + bonus),
-      reactions,
-      reasons,
+  if (tasks.length > 0) {
+    const done = evidence.tasksDone
+    if (done === tasks.length) reasons.push(`Followed ${done} of ${tasks.length} instructions`)
+    else {
+      const missed = tasks.filter((t) => !t.done).map((t) => `${TASK_NAME[t.kind].toLowerCase()} (${t.detail})`)
+      reasons.push(`Missed ${missed.join(', ')}`)
     }
   }
-
-  const done = tasks.filter((t) => t.done).length
-  if (done === tasks.length) reasons.push(`Followed ${done} of ${tasks.length} instructions`)
-  else {
-    const missed = tasks.filter((t) => !t.done).map((t) => `${TASK_NAME[t.kind].toLowerCase()} (${t.detail})`)
-    reasons.push(`Missed ${missed.join(', ')}`)
-  }
-  const pulsePoints = pulse.present ? 40 : 0
-  const taskPoints = (35 * done) / tasks.length
-  const reactionPoints = stimuli.length > 0 ? (20 * reactions) / stimuli.length : 0
-  return {
-    pass: pulse.present && reactions >= needed && done === tasks.length,
-    score: Math.min(100, Math.round(pulsePoints + taskPoints + reactionPoints + bonus / 2)),
-    reactions,
-    reasons,
-  }
+  return { pass, score, reactions, reasons }
 }

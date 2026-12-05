@@ -26,6 +26,13 @@ DEVICE_KEY=the-same-key-that-is-flashed-into-the-device
 VITE_DEV_DEVICE_KEY=the-same-key-again     # dev only: lets the stand-in device sign
 ```
 
+With `DEVICE_MASTER_KEY` instead of `DEVICE_KEY` (and `VITE_DEV_DEVICE_MASTER_KEY` instead of
+`VITE_DEV_DEVICE_KEY`) every device signs with its own key, made from the master key and its id,
+so a key taken from one device cannot sign for another. The Android app needs this. How each
+device gets its key: [device/README.md](device/README.md#device-keys). Optional:
+`REVOKED_DEVICES` (device ids to refuse, separated by commas), `SITE_SECRET` and
+`REQUIRE_SITE_SECRET=1` (a site proves itself to `/api/siteverify`).
+
 Use Chrome or Edge on the laptop. A phone needs the deployed https address: browsers give a page
 no camera over plain http, except on localhost.
 
@@ -84,7 +91,7 @@ Not working or not checked yet:
 ## Deploy (Vercel)
 
 Import the repository in Vercel with **Root Directory = `web`**, framework preset Vite. Set the
-environment variables `SERVER_SECRET` and `DEVICE_KEY` (not the `VITE_` one). The files in
+environment variables `SERVER_SECRET` and `DEVICE_KEY` or `DEVICE_MASTER_KEY` (not the `VITE_` ones). The files in
 `web/api/` become the functions.
 
 ## Rules

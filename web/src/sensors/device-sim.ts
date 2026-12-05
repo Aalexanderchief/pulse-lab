@@ -1,6 +1,7 @@
 // A stand-in for the board, for developing the strong check before the hardware exists.
 // Only reachable in `npm run dev`. It signs with the dev key from .env.local, which the
 // deployed site never has, so a simulated verdict cannot pass the real server.
+import { deviceMessage } from '../../server/protocol'
 import { CONFIG } from '../signal/config'
 import { pickTasks } from '../signal/tasks'
 import type { DeviceTask, PulseDevice } from './device'
@@ -10,6 +11,15 @@ async function hmacHex(key: string, message: string): Promise<string> {
   const k = await crypto.subtle.importKey('raw', enc.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   const sig = await crypto.subtle.sign('HMAC', k, enc.encode(message))
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+const SIM_ID = 'sim-01'
+
+/** This stand-in's own key, as the server derives it (server/core.ts deriveDeviceKey) from the dev keys in .env.local. */
+async function simKey(): Promise<string> {
+  const master = import.meta.env.VITE_DEV_DEVICE_MASTER_KEY
+  if (master) return hmacHex(master, SIM_ID)
+  return import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
 }
 
 /**
@@ -22,10 +32,12 @@ export function simulatedDevice(alive: boolean, withTasks = false): PulseDevice 
   let sampler = 0
   // The session swaps `device.handlers` for its own, so always read them off the device.
   const device: PulseDevice = {
-    hello: { id: 'sim-01', fw: 'simulated', pulse: true, gyro: true, touch: false, tasks: withTasks },
+    hello: { id: SIM_ID, fw: 'simulated', pulse: true, gyro: true, touch: false, tasks: withTasks },
     simulated: true,
     handlers: {},
-    start(nonce, stimuli) {
+    start(nonce, ctx) {
+      // As every device does: the count is its own, whatever the browser would like.
+      const stimuli = CONFIG.stimulusCount
       const t0 = performance.now()
       sampler = window.setInterval(() => {
         const ms = performance.now() - t0
@@ -67,9 +79,9 @@ export function simulatedDevice(alive: boolean, withTasks = false): PulseDevice 
           window.clearInterval(sampler)
           const pass = alive
           const score = alive ? 92 : 0
-          const key = import.meta.env.VITE_DEV_DEVICE_KEY ?? ''
-          const sig = await hmacHex(key || 'no-key', `${nonce}|${pass ? 1 : 0}|${score}`)
-          device.handlers.onVerdict?.({ nonce, pass, score, bpm: alive ? 69 : 0, reactions: alive ? stimuli : 0, tasks: given, sig })
+          const sig = await hmacHex(await simKey(), deviceMessage(nonce, ctx, SIM_ID, pass, score))
+          const axes = { cardio: alive ? 'pass' : 'fail', reflex: alive ? 'pass' : 'fail', physical: alive ? 'pass' : 'fail', stimulusLocked: alive } as const
+          device.handlers.onVerdict?.({ nonce, ctx, deviceId: SIM_ID, axes, pass, score, bpm: alive ? 69 : 0, reactions: alive ? stimuli : 0, tasks: given, sig })
         }, lastAt + CONFIG.tailMs),
       )
     },

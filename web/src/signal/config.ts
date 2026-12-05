@@ -1,4 +1,6 @@
 // Every threshold the verdict depends on lives here, so the team tunes one file at the venue.
+import { QUICK_MIN_REACTIONS } from '../../server/protocol'
+
 export const CONFIG = {
   // Pulse
   sampleRateHz: 30, // every pulse series is resampled to this rate before analysis
@@ -89,7 +91,9 @@ export const CONFIG = {
   // Session
   countdownS: 3, // "3, 2, 1" after Start, before the first instruction: time to settle and look at the screen
   baselineMs: 12_000, // the device waits this long before its first stimulus (device/PROTOCOL.md)
-  stimulusCount: 1, // what the device is asked for (strong level)
+  // Strong level: every device fires this many stimuli and needs 2 reactions. The device fixes the count
+  // itself (device/PROTOCOL.md); the browser cannot ask for fewer. Here only for the screen.
+  stimulusCount: 3,
   quickFlashCount: 2, // the quick check's surprise flashes: one real pupil reflex in two is expected about 94% of the time
   // One more flash when neither got a reaction (a real pupil answers about 3 flashes in 4; with a third,
   // about 98% of people pass), or when a flash gave no pupil reading (eyes shut, face turned) while the
@@ -119,6 +123,8 @@ export const CONFIG = {
   flashReadyMaxWaitMs: 3_000,
   tailMs: 3_200, // after the last flash: long enough to see the pupil widen again (flashMs + pupilLateToMs)
   flashMs: 500, // long enough to shrink the pupils too, for the pupil reflex (see #/pupil)
-  minReactions: 1, // flashes that must get a reaction (a pupil reflex, a blink or the device's flinch)
+  // Quick level: flashes that must get a reaction (a pupil reflex or a blink). Set in server/protocol.ts,
+  // because the server decides by the same rule.
+  minReactions: QUICK_MIN_REACTIONS,
   heartRateWindowMs: 6_000,
 } as const

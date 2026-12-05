@@ -8,7 +8,7 @@ only shows what the device tells it. Protocol: device/PROTOCOL.md.
     python pulse_device.py --camera 1 --no-preview
     python pulse_device.py --sensor /dev/ttyUSB0   # also read a contact pulse sensor from the ESP32
 
-The key comes from the DEVICE_KEY environment variable, or from device/secrets.env.
+The key is this device's own (device/README.md): the DEVICE_KEY environment variable, or DEVICE_KEY= in device/secrets.env.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import mediapipe as mp
 from websockets.asyncio.server import serve
 
 import signal_math as sm
-from check import Check, Frame
+from check import Check, Frame, parse_start
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent.parent / "web" / "public" / "models" / "face_landmarker.task"
@@ -313,7 +313,7 @@ async def main() -> None:
                         {
                             "type": "hello",
                             "id": args.id,
-                            "fw": "pi-0.1",
+                            "fw": "pi-0.2",
                             "pulse": True,
                             "gyro": bool(hub and hub.has_motion),
                             "touch": False,
@@ -322,9 +322,10 @@ async def main() -> None:
                             "finger": bool(hub and hub.has_finger),
                         }
                     )
-                elif m.get("cmd") == "start" and isinstance(m.get("nonce"), str):
-                    if busy.locked():
-                        continue  # one check at a time
+                elif m.get("cmd") == "start":
+                    started = parse_start(m)
+                    if started is None or busy.locked():
+                        continue  # a nonce or ctx in the wrong shape is never signed; one check at a time
                     async with busy:
                         eyes.frames()  # drop what was seen before this check
                         if hub:
@@ -334,6 +335,7 @@ async def main() -> None:
                             hub.take_infrared()
                         check = Check(
                             key=key,
+                            device_id=args.id,
                             body=body,
                             send=send,
                             now_ms=now_ms,
@@ -342,7 +344,7 @@ async def main() -> None:
                             face_tasks=True,
                             require_ir_agreement=args.require_ir_agreement,
                         )
-                        await send(await check.run(m["nonce"], int(m.get("n", 3))))
+                        await send(await check.run(*started))
         finally:
             if preview_task:
                 preview_task.cancel()

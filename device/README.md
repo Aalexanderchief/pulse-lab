@@ -110,6 +110,24 @@ Three more points where that document and the code differ today:
 - It describes a signed message `<nonce>|<ctx>|<deviceId>|<1|0>|<score>` with a key derived per device. The code signs `<nonce>|<1 or 0>|<score>` with one shared key (`PROTOCOL.md`, rule 3).
 - It does not mention the TCRT5000 finger detector or the second, infrared pulse reading, which are built.
 
+## Device keys
+
+Every device signs its verdict with its own key (protocol 0.2, [PROTOCOL.md](PROTOCOL.md) rule 3).
+Which key that is depends on what the server has:
+
+- **Only `DEVICE_KEY`** (the setup before 0.2): every device holds that same key. Nothing to change.
+- **`DEVICE_MASTER_KEY`**: each device holds HMAC-SHA256(master key, its id) as 64 hex characters,
+  never the master key. The ids are `pulse-esp-01` (ESP32), `pulse-pi-01` (Raspberry Pi, or its
+  `--id`) and `pulse-phone-01` (the Android app, which makes its own key when it is built). On your
+  own computer, with the master key in `MASTER`, this prints one device's key to put in its secrets
+  file:
+
+  ```
+  python -c "import hmac,hashlib,os,sys; print(hmac.new(os.environ['MASTER'].encode(), sys.argv[1].encode(), hashlib.sha256).hexdigest())" pulse-esp-01
+  ```
+
+A device on the list in the server's `REVOKED_DEVICES` is refused, whatever it signs.
+
 ## Raspberry Pi
 
 Needs Raspberry Pi OS 64-bit and Python 3.9 to 3.12.
@@ -118,7 +136,7 @@ Needs Raspberry Pi OS 64-bit and Python 3.9 to 3.12.
 cd device/pi
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-echo "DEVICE_KEY=the-same-key-as-the-server" > ../secrets.env     # git-ignored
+echo "DEVICE_KEY=this-device-s-own-key" > ../secrets.env     # git-ignored; see "Device keys"
 python pulse_device.py                         # camera only
 python pulse_device.py --sensor /dev/ttyUSB0   # with the hand unit (pulse sensor and gyroscope)
 python pulse_device.py --gpio 17,27,22         # with left lamp, right lamp, buzzer on those pins
@@ -155,7 +173,7 @@ Tape the sensor to a fingertip with light, steady pressure and cover the back of
 
 ```
 cd device/esp32
-cp include/secrets.example.h include/secrets.h     # then set DEVICE_KEY in it
+cp include/secrets.example.h include/secrets.h     # then set this device's own key in it (see "Device keys")
 pio run -t upload
 pio device monitor        # a line of {"type":"s",...} about 50 times a second
 ```

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Protocol
@@ -30,6 +31,9 @@ GAP_MIN_MS = 3_500
 GAP_MAX_MS = 7_000
 TAIL_MS = 2_000
 MIN_REACTIONS = 2
+# Every check fires this many, whatever the browser asks: a browser could otherwise ask for one and need
+# a single lucky reaction.
+STIMULI = 3
 FINGER_GRACE_MS = 3_000  # time to settle the finger after the check starts
 FINGER_GAP_MS = 500  # a finger gone for longer than this has left
 IR_AGREE_BPM = 8  # the two pulse readings agree when they are this close
@@ -87,9 +91,30 @@ class Body(Protocol):
         ...
 
 
-def sign(key: str, nonce: str, passed: bool, score: int) -> str:
-    """HMAC-SHA256 over '<nonce>|<1 or 0>|<score>', as 64 hex characters."""
-    message = f"{nonce}|{1 if passed else 0}|{score}".encode()
+# The shapes the server issues (lowercase only), so no "|" can ever reach the signed text.
+_HEX32 = re.compile(r"^[0-9a-f]{32}$")
+_HEX64_OR_EMPTY = re.compile(r"^([0-9a-f]{64})?$")
+_SAFE_ID = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+
+
+def parse_start(m: dict) -> tuple[str, str] | None:
+    """(nonce, ctx) from a start command, or None when either is not in the server's shape. Any "n" is ignored."""
+    nonce, ctx = m.get("nonce"), m.get("ctx", "")
+    if not isinstance(nonce, str) or not _HEX32.match(nonce):
+        return None
+    if not isinstance(ctx, str) or not _HEX64_OR_EMPTY.match(ctx):
+        return None
+    return nonce, ctx
+
+
+def sign(key: str, nonce: str, ctx: str, device_id: str, passed: bool, score: int) -> str:
+    """HMAC-SHA256 over '<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>', as 64 hex characters.
+
+    `key` is this device's own key (device/README.md says where it comes from).
+    """
+    if not _HEX32.match(nonce) or not _HEX64_OR_EMPTY.match(ctx) or not _SAFE_ID.match(device_id):
+        raise ValueError("refusing to sign a nonce, ctx or device id in the wrong shape")
+    message = f"{nonce}|{ctx}|{device_id}|{1 if passed else 0}|{score}".encode()
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
@@ -109,6 +134,7 @@ class Check:
     send: Callable[[dict], Awaitable[None]]
     now_ms: Callable[[], float]
     sleep: Callable[[float], Awaitable[None]]
+    device_id: str = "pulse-pi-01"  # signed with every verdict; the server checks it with this device's own key
     require_pulse: bool = True
     face_tasks: bool = True  # the device has a camera, so it gives and judges face tasks
     require_ir_agreement: bool = False
@@ -131,7 +157,10 @@ class Check:
     _ir_t: list[float] = field(default_factory=list)
     _ir_v: list[float] = field(default_factory=list)
 
-    async def run(self, nonce: str, stimuli: int) -> dict:
+    async def run(self, nonce: str, ctx: str = "", *, stimuli: int = STIMULI) -> dict:
+        """One check for this nonce and ctx. `stimuli` is for the tests only: the protocol never sets it."""
+        if not _HEX32.match(nonce) or not _HEX64_OR_EMPTY.match(ctx):
+            raise ValueError("nonce or ctx in the wrong shape")
         start = self.now_ms()
         # The tasks, the moments and the sides are chosen here, on the device, and nowhere else.
         kinds = sm.pick_tasks(TASK_COUNT, self.random_index) if self.face_tasks else []
@@ -208,12 +237,21 @@ class Check:
         verdict = {
             "type": "verdict",
             "nonce": nonce,
+            "ctx": ctx,
+            "deviceId": self.device_id,
             "pass": passed,
             "score": score,
             "bpm": round(pulse.bpm) if pulse_counts else 0,
             "reactions": reactions,
             "tasks": [{"kind": r.kind, "done": r.done, "ms": _ms(r.latency_ms)} for r in results],
-            "sig": sign(self.key, nonce, passed, score),
+            # The three kinds of evidence, for the screen and the site (not signed: pass and score decide).
+            "axes": {
+                "cardio": "pass" if pulse_counts else "fail",
+                "reflex": "pass" if reactions >= needed else "fail",
+                "physical": "pass" if (finger_stayed is True or agree) else ("fail" if finger_stayed is False else "na"),
+                "stimulusLocked": reactions > 0,
+            },
+            "sig": sign(self.key, nonce, ctx, self.device_id, passed, score),
         }
         if finger_stayed is not None:
             verdict["finger"] = finger_stayed

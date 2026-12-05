@@ -1,6 +1,7 @@
 // The Pulse device: an ESP32 over USB, or a Raspberry Pi over the local network.
 // One JSON object per line (or per WebSocket message) in both directions.
 // The protocol is written down in device/PROTOCOL.md; change both together.
+import type { AxesSummary } from '../../server/protocol'
 import type { Side } from '../signal/reactions'
 import { TASK_KINDS, type TaskKind } from '../signal/tasks'
 
@@ -29,6 +30,12 @@ export interface DeviceTask {
 
 export interface DeviceVerdict {
   nonce: string
+  /** The transaction the device signed for: empty, or 64 hex (v0.2). */
+  ctx?: string
+  /** Who signed (v0.2). The signature covers it, and the server checks it with this device's own key. */
+  deviceId?: string
+  /** The device's three kinds of evidence (v0.2). Not signed: they explain, pass and score decide. */
+  axes?: AxesSummary
   pass: boolean
   score: number
   bpm: number
@@ -69,7 +76,8 @@ export interface PulseDevice {
   handlers: DeviceHandlers
   /** The device's own picture, for showing on screen only. Set by the screen, kept across checks. */
   onPreview?: (jpegDataUrl: string) => void
-  start(nonce: string, stimuli: number): void
+  /** The device picks the number of stimuli, their moments and sides itself; the browser cannot. */
+  start(nonce: string, ctx: string): void
   close(): Promise<void>
 }
 
@@ -102,7 +110,7 @@ function blank(send: (obj: object) => void, close: () => Promise<void>): PulseDe
     hello: { id: '', fw: '', pulse: false, gyro: false, touch: false },
     simulated: false,
     handlers: {},
-    start: (nonce, stimuli) => send({ cmd: 'start', nonce, n: stimuli }),
+    start: (nonce, ctx) => send({ cmd: 'start', nonce, ctx }),
     close,
   }
 }

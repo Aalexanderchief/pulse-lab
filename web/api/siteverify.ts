@@ -5,6 +5,8 @@ export default {
     if (request.method === 'OPTIONS') return preflight()
     if (request.method !== 'POST') return json({ success: false, error: 'post-only' }, 405)
     const body = await readJson(request)
-    return json(siteVerify(body?.token))
+    return json(
+      siteVerify({ token: body?.token, expectedSiteKey: body?.expectedSiteKey, expectedCtx: body?.expectedCtx, siteSecret: body?.siteSecret }),
+    )
   },
 }

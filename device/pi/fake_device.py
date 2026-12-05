@@ -19,7 +19,7 @@ import time
 
 from websockets.asyncio.server import serve
 
-from check import Check
+from check import Check, parse_start
 from test_check import ScriptedBody
 
 
@@ -49,10 +49,13 @@ async def main() -> None:
                 await send({"type": "hello", "id": "pulse-fake", "fw": "fake", "pulse": True, "gyro": False,
                             "touch": False, "camera": False, "tasks": True, "sim": True})
             elif m.get("cmd") == "start":
+                started = parse_start(m)
+                if started is None:
+                    continue  # a nonce or ctx in the wrong shape is never signed
                 clock = RealClock()
                 body = ScriptedBody(clock, pulse=not args.dead, reacts=not args.dead)
-                check = Check(key=key, body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep, face_tasks=True)
-                await send(await check.run(m["nonce"], int(m.get("n", 3))))
+                check = Check(key=key, device_id="pulse-fake", body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep, face_tasks=True)
+                await send(await check.run(*started))
 
     print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")
     async with serve(handler, "0.0.0.0", args.port):

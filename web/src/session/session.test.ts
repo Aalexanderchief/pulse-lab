@@ -12,6 +12,7 @@
 // crypto.getRandomValues (the session's draws) and Math.random (the simulated device) are seeded, so
 // every run is the same each time the suite runs.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { deviceMessage, quickDecision, type Evidence } from '../../server/protocol'
 import { CONFIG } from '../signal/config'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { TASK_NAME, type TaskKind } from '../signal/tasks'
@@ -77,7 +78,7 @@ interface Post {
   body: Record<string, unknown>
 }
 
-const CHALLENGE = { nonce: 'nonce-1234', exp: 1_900_000_000, mac: 'mac-abcd' }
+const CHALLENGE = { nonce: 'nonce-1234', iat: 1_899_999_880, exp: 1_900_000_000, siteKey: 'pulse-demo', ctx: '', mac: 'mac-abcd' }
 
 /** Answers the two server routes the session calls and records what it sends. */
 function stubServer() {
@@ -399,16 +400,14 @@ describe('CheckSession, quick level', () => {
     expect(r.gets).toBe(1)
     expect(r.posts).toHaveLength(1)
     const { body, raw } = r.posts[0]
-    expect(Object.keys(body).sort()).toEqual(['challenge', 'level', 'pass', 'score'])
+    // Counts only, and the server's rule on them gives exactly what the screen shows.
+    expect(Object.keys(body).sort()).toEqual(['challenge', 'evidence', 'level'])
     expect(body.challenge).toEqual(CHALLENGE)
     expect(body.level).toBe('quick')
-    expect(body.pass).toBe(true)
-    expect(Number.isInteger(body.score)).toBe(true)
-    expect(body.score).toBeGreaterThanOrEqual(0)
-    expect(body.score).toBeLessThanOrEqual(100)
-    expect(body.score).toBe(s.verdict?.score)
-    expect(raw.length).toBeLessThan(200)
-    expect(raw).not.toMatch(/frames|blink|gaze|yaw|red|green|pulse|samples|\[/)
+    expect(Object.keys(body.evidence as Evidence).sort()).toEqual(['bpm', 'hrJumps', 'pulsePresent', 'reactions', 'stimulusCount', 'taskCount', 'tasksDone'])
+    expect(quickDecision(body.evidence as Evidence)).toMatchObject({ pass: true, score: s.verdict?.score })
+    expect(raw.length).toBeLessThan(400)
+    expect(raw).not.toMatch(/frames|blink|gaze|yaw|red|green|samples|\[/)
     // The data panel shows the same bytes that were sent.
     expect(s.net.filter((n) => n.direction === 'sent').map((n) => n.body)).toEqual([raw])
   })
@@ -434,7 +433,7 @@ describe('CheckSession, quick level', () => {
       expect(s.verdict?.pass).toBe(false)
       const missed = TASK_NAME[s.tasks[ignored].kind].toLowerCase()
       expect(s.verdict?.reasons.some((reason) => reason.startsWith('Missed') && reason.includes(missed))).toBe(true)
-      expect(r.posts[0].body.pass).toBe(false)
+      expect(quickDecision(r.posts[0].body.evidence as Evidence).pass).toBe(false)
     }
   })
 
@@ -587,12 +586,15 @@ describe('CheckSession, quick level', () => {
 })
 
 // Real time passes too (the device signs with Web Crypto), and the countdown adds three seconds.
-describe('CheckSession, strong level with the simulated device', { timeout: 15_000 }, () => {
-  const key = () => import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
+describe('CheckSession, strong level with the simulated device', { timeout: 40_000 }, () => {
+  // The simulated device's own key, as the server derives it (server/core.ts deriveDeviceKey).
+  const key = async () =>
+    import.meta.env.VITE_DEV_DEVICE_MASTER_KEY ? hmacHex(import.meta.env.VITE_DEV_DEVICE_MASTER_KEY, 'sim-01') : import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
+  const signed = async (pass: boolean, score: number) => hmacHex(await key(), deviceMessage(CHALLENGE.nonce, CHALLENGE.ctx, 'sim-01', pass, score))
 
   it("forwards the device's signed verdict unchanged", async () => {
     const device = simulatedDevice(true)
-    const r = await runCheck({ seed: 4, level: 'strong', device, pulseSource: 'device', realYield: true, maxMs: 30_000 })
+    const r = await runCheck({ seed: 4, level: 'strong', device, pulseSource: 'device', realYield: true, maxMs: 45_000 })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
     expect(s.deviceVerdict).not.toBeNull()
@@ -605,9 +607,9 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
 
     expect(r.posts).toHaveLength(1)
     const { body } = r.posts[0]
-    expect(Object.keys(body).sort()).toEqual(['challenge', 'level', 'pass', 'score', 'sig'])
-    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', pass: true, score: 92, sig: s.deviceVerdict!.sig })
-    expect(body.sig).toBe(await hmacHex(key(), `${CHALLENGE.nonce}|1|92`))
+    expect(Object.keys(body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
+    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', deviceId: 'sim-01', pass: true, score: 92, sig: s.deviceVerdict!.sig })
+    expect(body.sig).toBe(await signed(true, 92))
     // The check ended when the device signed: baseline + tail after the start.
     expect(r.decidingAt - r.runningAt).toBeGreaterThanOrEqual(CONFIG.baselineMs + CONFIG.tailMs)
     expect(device.handlers).toEqual({})
@@ -623,7 +625,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
       pulseSource: 'device',
       forge: true,
       realYield: true,
-      maxMs: 30_000,
+      maxMs: 45_000,
     })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
@@ -633,8 +635,8 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
     // ... while the browser sends the forged one with the device's real signature.
     const { body } = r.posts[0]
     expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', pass: true, score: 99, sig: s.deviceVerdict!.sig })
-    expect(body.sig).toBe(await hmacHex(key(), `${CHALLENGE.nonce}|0|0`))
-    expect(body.sig).not.toBe(await hmacHex(key(), `${CHALLENGE.nonce}|1|99`))
+    expect(body.sig).toBe(await signed(false, 0))
+    expect(body.sig).not.toBe(await signed(true, 99))
     await device.close()
   })
 
@@ -647,7 +649,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
       pulseSource: 'device',
       behaviour: person({ ignore: [0, 1] }),
       realYield: true,
-      maxMs: 30_000,
+      maxMs: 45_000,
     })
     expect(r.final.tasks.every((t) => !t.done)).toBe(true)
     expect(r.final.verdict?.pass).toBe(true)
@@ -665,7 +667,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
       pulseSource: 'device',
       behaviour: person({ ignore: [0, 1] }), // the device judges, so what this face does not matter
       realYield: true,
-      maxMs: 30_000,
+      maxMs: 45_000,
     })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
@@ -679,7 +681,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
     // The surprise came after the last task window, as on the Pi.
     const lastTaskEnd = CONFIG.taskFirstMs + CONFIG.taskCount * (CONFIG.taskWindowMs + CONFIG.taskGapMs) - CONFIG.taskGapMs
     expect(s.stimuli[0].atMs - r.runningAt).toBeGreaterThanOrEqual(lastTaskEnd + CONFIG.flashAfterTasksMinMs - 50)
-    expect(Object.keys(r.posts[0].body).sort()).toEqual(['challenge', 'level', 'pass', 'score', 'sig'])
+    expect(Object.keys(r.posts[0].body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
     await device.close()
   })
 })

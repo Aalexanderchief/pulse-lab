@@ -759,7 +759,7 @@ const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
 const QUICK_INTRO =
   'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
 const STRONG_INTRO =
-  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 15 seconds. The device reads your pulse and signs its verdict.'
+  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 25 seconds. The device reads your pulse and signs its verdict.'
 function pct(share: number): string {
   return `${Math.abs(Math.round(share * 100))}%`
 }
