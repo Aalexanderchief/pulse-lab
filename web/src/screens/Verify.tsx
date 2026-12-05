@@ -303,6 +303,9 @@ export function Verify() {
             </span>
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
             {device?.simulated && <span className="chip chip-warn">Simulated device</span>}
+            {level === 'strong' && s.fingerOn !== null && (
+              <span className={`chip ${s.fingerOn ? 'chip-ok' : 'chip-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
+            )}
             {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
           </div>

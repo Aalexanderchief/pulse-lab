@@ -149,7 +149,11 @@ class Eyes(threading.Thread):
 
 
 class SensorHub(threading.Thread):
-    """Optional: a contact pulse sensor on an ESP32 that streams {"type":"s","t":..,"p":..} lines over USB."""
+    """Optional: the hand unit, an ESP32 that streams {"type":"s","t":..,"p":..,"m":..} lines over USB.
+
+    p is the contact pulse sensor, m the gyroscope under the hand (0 when it has none),
+    f whether a finger is on the sensor (absent when there is no finger detector).
+    """
 
     def __init__(self, port: str):
         super().__init__(daemon=True)
@@ -157,6 +161,11 @@ class SensorHub(threading.Thread):
 
         self.serial = serial.Serial(port, 115200, timeout=1)
         self.samples: deque[tuple[float, float]] = deque(maxlen=3000)
+        self.motion: deque[tuple[float, float]] = deque(maxlen=3000)
+        self.has_motion = False
+        self.finger: deque[tuple[float, bool]] = deque(maxlen=3000)
+        self.has_finger = False
+        self.infrared: deque[tuple[float, float]] = deque(maxlen=3000)
         self.lock = threading.Lock()
 
     def run(self) -> None:
@@ -171,12 +180,40 @@ class SensorHub(threading.Thread):
             if m.get("type") == "s":
                 with self.lock:
                     # Stamped on arrival with this device's clock; USB adds a few ms at most.
-                    self.samples.append((now_ms(), float(m["p"])))
+                    t = now_ms()
+                    self.samples.append((t, float(m["p"])))
+                    turning = float(m.get("m", 0))
+                    self.has_motion = self.has_motion or turning != 0
+                    if self.has_motion:
+                        self.motion.append((t, turning))
+                    if "f" in m:
+                        self.has_finger = True
+                        self.finger.append((t, bool(m["f"])))
+                    if "p2" in m:
+                        self.infrared.append((t, float(m["p2"])))
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
             out = list(self.samples)
             self.samples.clear()
+        return out
+
+    def take_motion(self) -> list[tuple[float, float]]:
+        with self.lock:
+            out = list(self.motion)
+            self.motion.clear()
+        return out
+
+    def take_finger(self) -> list[tuple[float, bool]]:
+        with self.lock:
+            out = list(self.finger)
+            self.finger.clear()
+        return out
+
+    def take_infrared(self) -> list[tuple[float, float]]:
+        with self.lock:
+            out = list(self.infrared)
+            self.infrared.clear()
         return out
 
 
@@ -206,6 +243,15 @@ class DeviceBody:
     def pulse_samples(self) -> list[tuple[float, float]]:
         return self.hub.take() if self.hub else []
 
+    def motion_samples(self) -> list[tuple[float, float]]:
+        return self.hub.take_motion() if self.hub else []
+
+    def finger_samples(self) -> list[tuple[float, bool]]:
+        return self.hub.take_finger() if self.hub else []
+
+    def ir_samples(self) -> list[tuple[float, float]]:
+        return self.hub.take_infrared() if self.hub else []
+
     def stimulus(self, index: int, side: str) -> None:
         if self.lights:
             self.lights.fire(side)
@@ -222,6 +268,11 @@ async def main() -> None:
     parser.add_argument("--no-preview", action="store_true", help="do not send the picture to the screen")
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
     parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22")
+    parser.add_argument(
+        "--require-ir-agreement",
+        action="store_true",
+        help="no pass unless the infrared pulse reading agrees with the first one. Only once that signal is proven.",
+    )
     parser.add_argument(
         "--pulse-optional",
         action="store_true",
@@ -264,10 +315,11 @@ async def main() -> None:
                             "id": args.id,
                             "fw": "pi-0.1",
                             "pulse": True,
-                            "gyro": False,
+                            "gyro": bool(hub and hub.has_motion),
                             "touch": False,
                             "camera": True,
                             "tasks": True,
+                            "finger": bool(hub and hub.has_finger),
                         }
                     )
                 elif m.get("cmd") == "start" and isinstance(m.get("nonce"), str):
@@ -277,6 +329,9 @@ async def main() -> None:
                         eyes.frames()  # drop what was seen before this check
                         if hub:
                             hub.take()
+                            hub.take_motion()
+                            hub.take_finger()
+                            hub.take_infrared()
                         check = Check(
                             key=key,
                             body=body,
@@ -285,6 +340,7 @@ async def main() -> None:
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
                             face_tasks=True,
+                            require_ir_agreement=args.require_ir_agreement,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:

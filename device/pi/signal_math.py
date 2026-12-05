@@ -49,6 +49,11 @@ TILT_THRESHOLD_DEG = 10
 FACE_EDGE_A, FACE_EDGE_B, NOSE_TIP, CHIN = 234, 454, 1, 152
 EYE_OUTER_A, EYE_OUTER_B = 33, 263  # the subject's right eye (left of the picture), then the left eye
 
+# Hand flinch on the gyroscope, in degrees a second (the same numbers as the ESP32 firmware).
+FLINCH_MIN_DPS = 6.0
+FLINCH_FACTOR = 4.0
+FLINCH_REST_MS = 1000
+
 
 @dataclass
 class PulseReading:
@@ -322,3 +327,24 @@ def judge_task(kind: str, f: PoseFrames, at_ms: float) -> TaskResult:
         if abs(f.roll[i] - rest) >= TILT_THRESHOLD_DEG:
             return done(i, "tilted")
     return fail("head did not tilt")
+
+
+def flinch_latency(t_ms, motion, stimulus_ms: float) -> float | None:
+    """Delay of a sudden hand movement after the stimulus; None when the hand stayed as it was.
+
+    The movement must be several times larger than the hand's own movement in the second
+    before, so a hand that shakes all the time does not count as reacting.
+    """
+    before = [m for t, m in zip(t_ms, motion) if stimulus_ms - FLINCH_REST_MS <= t < stimulus_ms]
+    if not before:
+        return None
+    threshold = max(FLINCH_MIN_DPS, FLINCH_FACTOR * float(np.mean(before)))
+    for t, m in zip(t_ms, motion):
+        d = t - stimulus_ms
+        if d < REACTION_MIN_MS:
+            continue
+        if d > REACTION_MAX_MS:
+            break
+        if m > threshold:
+            return d
+    return None
