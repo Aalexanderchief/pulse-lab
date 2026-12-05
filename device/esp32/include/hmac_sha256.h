@@ -125,10 +125,15 @@ inline void hmacSha256Hex(const char *key, const char *message, char hex[65]) {
   for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
 }
 
-/** The device's signature over "<nonce>|<1 or 0>|<score>" (device/PROTOCOL.md, rule 3). */
-inline void signVerdict(const char *key, const char *nonce, bool pass, int score, char hex[65]) {
-  char message[96];
-  snprintf(message, sizeof(message), "%s|%d|%d", nonce, pass ? 1 : 0, score);
+/**
+ * The device's signature over "<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>" (device/PROTOCOL.md, rule 4).
+ * `key` is this device's own key, never the master key. The caller has already checked the shapes of
+ * nonce (32 hex), ctx (empty or 64 hex) and deviceId (at most 64), so the message always fits.
+ */
+inline void signVerdict(const char *key, const char *nonce, const char *ctx, const char *deviceId, bool pass,
+                        int score, char hex[65]) {
+  char message[192];
+  snprintf(message, sizeof(message), "%s|%s|%s|%d|%d", nonce, ctx, deviceId, pass ? 1 : 0, score);
   hmacSha256Hex(key, message, hex);
 }
 

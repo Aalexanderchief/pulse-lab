@@ -22,11 +22,21 @@ int main() {
   char hex[65];
   const char *nonce = "522a0e982f4f7be7d6b91fb8187918c8";
 
-  pulse::signVerdict("test-device-key", nonce, true, 92, hex);
-  expect("verdict pass 92", hex, "07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82");
+  char ctx[65];
+  memset(ctx, 'a', 64);
+  ctx[64] = 0;
 
-  pulse::signVerdict("test-device-key", nonce, false, 0, hex);
-  expect("verdict fail 0", hex, "9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e");
+  pulse::signVerdict("test-device-key", nonce, "", "pulse-01", true, 92, hex);
+  expect("verdict pass 92, empty ctx", hex, "3b57cf6e036123060124607e0742d6cb1ec7093046145cf70775c30ab0a9cd44");
+
+  pulse::signVerdict("test-device-key", nonce, ctx, "pulse-01", false, 0, hex);
+  expect("verdict fail 0, with ctx", hex, "4e9e0390f08d0c5a823ecae58c555840f0a471879aef10c7073989d4c49b12e2");
+
+  // The key a device really holds: HMAC-SHA256(master, deviceId) as 64 hex characters.
+  char deviceKey[65];
+  pulse::hmacSha256Hex("test-master-key", "pulse-pi-01", deviceKey);
+  pulse::signVerdict(deviceKey, nonce, ctx, "pulse-pi-01", true, 92, hex);
+  expect("per-device key", hex, "2c1520c7d24f9c41beeba6bad400e1afc6d053a07f99d83b96006134692bac53");
 
   // RFC 4231, test case 2.
   pulse::hmacSha256Hex("Jefe", "what do ya want for nothing?", hex);
