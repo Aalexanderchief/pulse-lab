@@ -1,0 +1,161 @@
+"""One run of the check on the device: it picks the moments, watches the body, decides and signs.
+
+This file has no camera, network or GPIO code, so it runs in tests with a scripted body.
+The protocol is in device/PROTOCOL.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Protocol
+
+import signal_math as sm
+
+BASELINE_MS = 12_000
+GAP_MIN_MS = 3_500
+GAP_MAX_MS = 7_000
+TAIL_MS = 2_000
+MIN_REACTIONS = 2
+TICK_MS = 20
+
+
+@dataclass
+class Frame:
+    """What the camera saw at one moment (device clock, ms)."""
+
+    t: float
+    found: bool
+    blink: float = 0.0
+    gaze_x: float = 0.0
+    red: float = 0.0
+    green: float = 0.0
+    blue: float = 0.0
+
+
+class Body(Protocol):
+    """Whatever is in front of the device's sensors."""
+
+    def frames(self) -> list[Frame]:
+        """Frames seen since the last call."""
+        ...
+
+    def pulse_samples(self) -> list[tuple[float, float]]:
+        """(time, value) from a contact pulse sensor since the last call; empty when there is none."""
+        ...
+
+    def stimulus(self, index: int, side: str) -> None:
+        """Fire the device's own lights and buzzer, when it has them."""
+        ...
+
+
+def sign(key: str, nonce: str, passed: bool, score: int) -> str:
+    """HMAC-SHA256 over '<nonce>|<1 or 0>|<score>', as 64 hex characters."""
+    message = f"{nonce}|{1 if passed else 0}|{score}".encode()
+    return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
+
+
+@dataclass
+class Check:
+    key: str
+    body: Body
+    send: Callable[[dict], Awaitable[None]]
+    now_ms: Callable[[], float]
+    sleep: Callable[[float], Awaitable[None]]
+    require_pulse: bool = True
+    random_ms: Callable[[int, int], int] = lambda lo, hi: lo + secrets.randbelow(hi - lo + 1)
+    random_side: Callable[[], str] = lambda: secrets.choice("LR")
+
+    _t: list[float] = field(default_factory=list)
+    _blink: list[float] = field(default_factory=list)
+    _gaze: list[float] = field(default_factory=list)
+    _rgb: tuple[list[float], list[float], list[float]] = field(default_factory=lambda: ([], [], []))
+    _sensor_t: list[float] = field(default_factory=list)
+    _sensor_v: list[float] = field(default_factory=list)
+
+    async def run(self, nonce: str, stimuli: int) -> dict:
+        start = self.now_ms()
+        # The moments and the sides are chosen here, on the device, and nowhere else.
+        at = start + BASELINE_MS
+        plan: list[tuple[float, str]] = []
+        for _ in range(stimuli):
+            plan.append((at, self.random_side()))
+            at += self.random_ms(GAP_MIN_MS, GAP_MAX_MS)
+        end = plan[-1][0] + sm.REACTION_MAX_MS + TAIL_MS if plan else start + BASELINE_MS
+
+        fired: list[tuple[float, str]] = []
+        reported = 0
+        while self.now_ms() < end:
+            await self._collect()
+            now = self.now_ms()
+            if len(fired) < len(plan) and now >= plan[len(fired)][0]:
+                index, side = len(fired), plan[len(fired)][1]
+                self.body.stimulus(index, side)
+                fired.append((now, side))
+                await self.send({"type": "stim", "i": index, "side": side, "t": round(now)})
+            # Tell the screen about each reaction once its window has closed.
+            while reported < len(fired) and now > fired[reported][0] + sm.REACTION_MAX_MS + 100:
+                ms = self._reaction(*fired[reported])
+                if ms is not None:
+                    await self.send({"type": "react", "i": reported, "ms": round(ms)})
+                reported += 1
+            await self.sleep(TICK_MS / 1000)
+        await self._collect()
+
+        first_stimulus = fired[0][0] if fired else self.now_ms()
+        pulse = self._pulse(start, first_stimulus)
+        reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
+        needed = min(MIN_REACTIONS, len(fired))
+        passed = (pulse.present or not self.require_pulse) and reactions >= needed
+        score = round((50 if pulse.present else 0) + (40 * reactions / len(fired) if fired else 0))
+        return {
+            "type": "verdict",
+            "nonce": nonce,
+            "pass": passed,
+            "score": score,
+            "bpm": round(pulse.bpm) if pulse.present else 0,
+            "reactions": reactions,
+            "sig": sign(self.key, nonce, passed, score),
+        }
+
+    async def _collect(self) -> None:
+        for f in self.body.frames():
+            if not f.found:
+                continue
+            self._t.append(f.t)
+            self._blink.append(f.blink)
+            self._gaze.append(f.gaze_x)
+            self._rgb[0].append(f.red)
+            self._rgb[1].append(f.green)
+            self._rgb[2].append(f.blue)
+            await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
+        for t, v in self.body.pulse_samples():
+            self._sensor_t.append(t)
+            self._sensor_v.append(v)
+
+    def _reaction(self, at_ms: float, side: str) -> float | None:
+        """Delay of a blink, or of an eye movement toward the stimulus side; None when neither came."""
+        blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
+        if blink is not None:
+            return blink
+        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side)
+        return delay if toward else None
+
+    def _pulse(self, start_ms: float, first_stimulus_ms: float) -> sm.PulseReading:
+        if self._sensor_t:
+            # A contact sensor is not disturbed by the flash, so the latest 12 s are used.
+            keep = [i for i, t in enumerate(self._sensor_t) if t >= self._sensor_t[-1] - 12_000]
+            return sm.analyse_pulse([self._sensor_t[i] for i in keep], [self._sensor_v[i] for i in keep])
+        # The face's colour is disturbed by the flash, so only the calm stretch before it counts.
+        calm = [i for i, t in enumerate(self._t) if start_ms <= t <= first_stimulus_ms]
+        if len(calm) < 2:
+            return sm.PulseReading(False, "No face seen")
+        t, v = sm.skin_pulse(
+            [self._t[i] for i in calm],
+            [self._rgb[0][i] for i in calm],
+            [self._rgb[1][i] for i in calm],
+            [self._rgb[2][i] for i in calm],
+        )
+        return sm.analyse_pulse(t, v)

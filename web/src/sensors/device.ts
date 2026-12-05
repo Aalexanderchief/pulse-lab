@@ -1,5 +1,6 @@
-// The Pulse device (ESP32) over USB. One JSON object per line in both directions.
-// The protocol is written down in firmware/PROTOCOL.md; change both together.
+// The Pulse device: an ESP32 over USB, or a Raspberry Pi over the local network.
+// One JSON object per line (or per WebSocket message) in both directions.
+// The protocol is written down in device/PROTOCOL.md; change both together.
 import type { Side } from '../signal/reactions'
 
 export interface DeviceHello {
@@ -8,6 +9,10 @@ export interface DeviceHello {
   pulse: boolean
   gyro: boolean
   touch: boolean
+  /** True when the device has its own camera and judges blinks and eye movements itself. */
+  camera?: boolean
+  /** True when the device says it is a stand-in with a scripted body (device/pi/fake_device.py). */
+  sim?: boolean
 }
 
 export interface DeviceVerdict {
@@ -31,42 +36,79 @@ export interface PulseDevice {
   hello: DeviceHello
   /** True for the in-browser stand-in used while developing without the board. */
   simulated: boolean
+  /** Replaced by each check with its own handlers. */
   handlers: DeviceHandlers
+  /** The device's own picture, for showing on screen only. Set by the screen, kept across checks. */
+  onPreview?: (jpegDataUrl: string) => void
   start(nonce: string, stimuli: number): void
   close(): Promise<void>
 }
 
 export const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator
 
+const HELLO_WAIT_MS = 4000
+
+/** Shared by both links: turns one received line into a handler call. */
+function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) => void): void {
+  if (!line.startsWith('{')) return // boot messages from a board
+  let m: any
+  try {
+    m = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (m.type === 'hello') onHello(m)
+  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
+  else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
+  else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
+  else if (m.type === 'verdict') device.handlers.onVerdict?.(m)
+  else if (m.type === 'frame') device.onPreview?.(`data:image/jpeg;base64,${m.jpg}`)
+}
+
+function blank(send: (obj: object) => void, close: () => Promise<void>): PulseDevice {
+  return {
+    hello: { id: '', fw: '', pulse: false, gyro: false, touch: false },
+    simulated: false,
+    handlers: {},
+    start: (nonce, stimuli) => send({ cmd: 'start', nonce, n: stimuli }),
+    close,
+  }
+}
+
+async function introduce(device: PulseDevice, helloSeen: Promise<DeviceHello>, what: string): Promise<PulseDevice> {
+  const hello = await Promise.race([helloSeen, new Promise<null>((resolve) => setTimeout(() => resolve(null), HELLO_WAIT_MS))])
+  if (!hello) {
+    await device.close()
+    throw new Error(`${what} opened but no Pulse device answered.`)
+  }
+  device.hello = hello
+  device.simulated = !!hello.sim
+  return device
+}
+
 /** Asks the user to pick the device's USB port, opens it, and waits for the device to introduce itself. */
 export async function connectDevice(): Promise<PulseDevice> {
   const port = await navigator.serial.requestPort()
   await port.open({ baudRate: 115200 })
   const writer = port.writable!.getWriter()
+  const reader = port.readable!.getReader()
   const encoder = new TextEncoder()
-  const send = (obj: object) => writer.write(encoder.encode(JSON.stringify(obj) + '\n'))
+  let closed = false
+  const send = (obj: object) => void writer.write(encoder.encode(JSON.stringify(obj) + '\n'))
 
   let resolveHello: (h: DeviceHello) => void = () => {}
   const helloSeen = new Promise<DeviceHello>((resolve) => (resolveHello = resolve))
-  const device: PulseDevice = {
-    hello: { id: '', fw: '', pulse: false, gyro: false, touch: false },
-    simulated: false,
-    handlers: {},
-    start: (nonce, stimuli) => void send({ cmd: 'start', nonce, n: stimuli }),
-    async close() {
-      closed = true
-      try {
-        await reader.cancel()
-        writer.releaseLock()
-        await port.close()
-      } catch {
-        // The cable may already be out.
-      }
-    },
-  }
+  const device = blank(send, async () => {
+    closed = true
+    try {
+      await reader.cancel()
+      writer.releaseLock()
+      await port.close()
+    } catch {
+      // The cable may already be out.
+    }
+  })
 
-  let closed = false
-  const reader = port.readable!.getReader()
   const decoder = new TextDecoder()
   void (async () => {
     let pending = ''
@@ -77,20 +119,8 @@ export async function connectDevice(): Promise<PulseDevice> {
         pending += decoder.decode(value, { stream: true })
         let nl: number
         while ((nl = pending.indexOf('\n')) >= 0) {
-          const line = pending.slice(0, nl).trim()
+          receive(device, pending.slice(0, nl).trim(), resolveHello)
           pending = pending.slice(nl + 1)
-          if (!line.startsWith('{')) continue // boot messages from the board
-          let m: any
-          try {
-            m = JSON.parse(line)
-          } catch {
-            continue
-          }
-          if (m.type === 'hello') resolveHello(m)
-          else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
-          else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
-          else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
-          else if (m.type === 'verdict') device.handlers.onVerdict?.(m)
         }
       }
     } catch {
@@ -99,15 +129,37 @@ export async function connectDevice(): Promise<PulseDevice> {
     if (!closed) device.handlers.onLost?.()
   })()
 
-  await send({ cmd: 'hello' })
-  const hello = await Promise.race([
-    helloSeen,
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-  ])
-  if (!hello) {
-    await device.close()
-    throw new Error('The port opened but no Pulse device answered. Is the firmware flashed?')
+  send({ cmd: 'hello' })
+  return introduce(device, helloSeen, 'The port')
+}
+
+/**
+ * Connects to a device on the local network, e.g. ws://raspberrypi.local:8765.
+ * A page served over https may not open a plain ws:// link, so this needs the page on http://localhost.
+ */
+export async function connectDeviceOverNetwork(url: string): Promise<PulseDevice> {
+  if (location.protocol === 'https:' && url.startsWith('ws://')) {
+    throw new Error('A page on https cannot reach a device on the local network. Open the app from http://localhost instead.')
   }
-  device.hello = hello
-  return device
+  const ws = new WebSocket(url)
+  let closed = false
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve()
+    ws.onerror = () => reject(new Error(`Nothing answered at ${url}. Is the device service running and on the same network?`))
+  })
+  let resolveHello: (h: DeviceHello) => void = () => {}
+  const helloSeen = new Promise<DeviceHello>((resolve) => (resolveHello = resolve))
+  const device = blank(
+    (obj) => ws.send(JSON.stringify(obj)),
+    async () => {
+      closed = true
+      ws.close()
+    },
+  )
+  ws.onmessage = (e) => receive(device, String(e.data), resolveHello)
+  ws.onclose = () => {
+    if (!closed) device.handlers.onLost?.()
+  }
+  ws.send(JSON.stringify({ cmd: 'hello' }))
+  return introduce(device, helloSeen, 'The link')
 }

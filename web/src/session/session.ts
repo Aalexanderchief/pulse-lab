@@ -1,5 +1,6 @@
 // One run of the check, from "Start" to the server's answer. Knows nothing about React:
 // the screen passes in its sensors and redraws whenever onChange fires.
+import { API_BASE } from '../api'
 import { CONFIG } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
 import { blinkOnsets, gazeShift, latencyAfter, type Side } from '../signal/reactions'
@@ -432,7 +433,7 @@ export class CheckSession {
   private async call(method: 'GET' | 'POST', url: string, body?: unknown): Promise<any> {
     const text = body === undefined ? '' : JSON.stringify(body)
     if (method === 'POST') this.log('sent', url, text)
-    const response = await fetch(url, {
+    const response = await fetch(API_BASE + url, {
       method,
       headers: method === 'POST' ? { 'content-type': 'application/json' } : undefined,
       body: method === 'POST' ? text : undefined,

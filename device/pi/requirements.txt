@@ -1,0 +1,9 @@
+numpy
+scipy
+websockets>=14
+opencv-python-headless
+mediapipe
+# Only with --sensor:
+pyserial
+# Only with --gpio, on the Pi:
+# gpiozero

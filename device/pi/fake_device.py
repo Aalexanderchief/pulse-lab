@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""A device with no camera: the real check and the real signing, in front of a scripted body.
+
+For working on the screen and the network link without the Pi. It announces itself as
+simulated, and the screen labels it so.
+
+    DEVICE_KEY=dev-device-key-change-me python fake_device.py            # a living person
+    DEVICE_KEY=dev-device-key-change-me python fake_device.py --dead     # nothing reacts, no pulse
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import time
+
+from websockets.asyncio.server import serve
+
+from check import Check
+from test_check import ScriptedBody
+
+
+class RealClock:
+    def __init__(self):
+        self.start = time.monotonic()
+
+    @property
+    def t(self) -> float:
+        return (time.monotonic() - self.start) * 1000
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--dead", action="store_true")
+    args = parser.parse_args()
+    key = os.environ.get("DEVICE_KEY") or "dev-device-key-change-me"
+
+    async def handler(ws) -> None:
+        async def send(message: dict) -> None:
+            await ws.send(json.dumps(message))
+
+        async for raw in ws:
+            m = json.loads(raw)
+            if m.get("cmd") == "hello":
+                await send({"type": "hello", "id": "pulse-fake", "fw": "fake", "pulse": True, "gyro": False,
+                            "touch": False, "camera": False, "sim": True})
+            elif m.get("cmd") == "start":
+                clock = RealClock()
+                body = ScriptedBody(clock, pulse=not args.dead, reacts=not args.dead)
+                check = Check(key=key, body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep)
+                await send(await check.run(m["nonce"], int(m.get("n", 3))))
+
+    print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")
+    async with serve(handler, "0.0.0.0", args.port):
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

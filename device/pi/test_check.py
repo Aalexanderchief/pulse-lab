@@ -1,0 +1,137 @@
+"""Runs whole checks against scripted bodies on a virtual clock, so 30 s of check take milliseconds."""
+
+import asyncio
+import math
+import random
+
+import check
+import signal_math as sm
+from check import Check, Frame, sign
+
+KEY = "test-device-key"
+NONCE = "522a0e982f4f7be7d6b91fb8187918c8"
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.t += seconds * 1000
+
+
+class ScriptedBody:
+    """A face in front of the camera. `pulse` gives it a heartbeat; `reacts` makes it blink after each stimulus."""
+
+    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1):
+        self.clock, self.pulse, self.reacts = clock, pulse, reacts
+        self.fixed_blinks = list(blink_at_ms)  # a recording blinks when it blinked, whatever happens now
+        self.stimuli: list[float] = []
+        self.rand = random.Random(seed)
+        self.last = 0.0
+        self.light = 1.0
+
+    def frames(self) -> list[Frame]:
+        out = []
+        while self.last + 33.3 <= self.clock.t:
+            self.last += 33.3
+            t = self.last
+            self.light += 0.004 * self.rand.gauss(0, 1) - 0.02 * (self.light - 1)
+            beat = math.sin(2 * math.pi * 1.2 * t / 1000 + 0.4 * math.sin(t / 1500)) if self.pulse else 0.0
+            blink_starts = [s + 200 for s in self.stimuli] if self.reacts else []
+            blink_starts += self.fixed_blinks
+            blinking = any(b <= t < b + 150 for b in blink_starts)
+            out.append(
+                Frame(
+                    t=t,
+                    found=True,
+                    blink=0.9 if blinking else 0.05,
+                    gaze_x=0.0,
+                    red=self.light * 150 * (1 + 0.0010 * beat) + 0.05 * self.rand.gauss(0, 1),
+                    green=self.light * 110 * (1 + 0.0023 * beat) + 0.05 * self.rand.gauss(0, 1),
+                    blue=self.light * 90 * (1 + 0.0016 * beat) + 0.05 * self.rand.gauss(0, 1),
+                )
+            )
+        return out
+
+    def pulse_samples(self):
+        return []
+
+    def stimulus(self, index: int, side: str) -> None:
+        self.stimuli.append(self.clock.t)
+
+
+def run(body_factory, **kwargs):
+    clock = Clock()
+    body = body_factory(clock)
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    c = Check(key=KEY, body=body, send=send, now_ms=clock.now, sleep=clock.sleep, **kwargs)
+    verdict = asyncio.run(c.run(NONCE, 3))
+    return verdict, sent, body
+
+
+def test_a_living_person_passes_and_the_verdict_is_signed():
+    verdict, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    assert verdict["pass"] is True
+    assert verdict["reactions"] == 3
+    assert 67 <= verdict["bpm"] <= 77
+    assert verdict["nonce"] == NONCE
+    assert verdict["sig"] == sign(KEY, NONCE, True, verdict["score"])
+    reactions = [m for m in sent if m["type"] == "react"]
+    assert len(reactions) == 3 and all(150 <= m["ms"] <= 280 for m in reactions)
+
+
+def test_a_face_with_no_pulse_fails_even_when_it_blinks_on_time():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=True))
+    assert verdict["pass"] is False
+    assert verdict["bpm"] == 0
+    assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+
+
+def test_a_replay_fails_real_pulse_but_blinks_at_the_recorded_moments():
+    # Blinks land 1.5 s before any stimulus could come, as in a recording of an earlier run.
+    recorded = [check.BASELINE_MS - 1500, check.BASELINE_MS + 1900, check.BASELINE_MS + 2400]
+    for seed in range(1, 6):
+        verdict, _, body = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, blink_at_ms=recorded, seed=seed))
+        on_time = [s for s in body.stimuli if any(sm.REACTION_MIN_MS <= b - s <= sm.REACTION_MAX_MS for b in recorded)]
+        assert verdict["reactions"] == len(on_time)
+        if len(on_time) < 2:
+            assert verdict["pass"] is False
+
+
+def test_the_device_picks_the_moments_inside_the_agreed_ranges():
+    _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    stims = [m for m in sent if m["type"] == "stim"]
+    assert [m["i"] for m in stims] == [0, 1, 2]
+    assert stims[0]["t"] >= check.BASELINE_MS
+    for a, b in zip(stims, stims[1:]):
+        assert check.GAP_MIN_MS <= b["t"] - a["t"] <= check.GAP_MAX_MS + check.TICK_MS
+    assert all(m["side"] in "LR" for m in stims)
+
+
+def test_pulse_can_be_made_optional_but_reactions_never_are():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=True), require_pulse=False)
+    assert verdict["pass"] is True
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=False), require_pulse=False)
+    assert verdict["pass"] is False
+
+
+def test_signature_matches_the_server():
+    # The same two vectors are pinned in web/server/core.test.ts.
+    assert sign(KEY, NONCE, True, 92) == "07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82"
+    assert sign(KEY, NONCE, False, 0) == "9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e"
+
+
+def test_pure_noise_is_never_read_as_a_pulse():
+    for seed in range(1, 21):
+        rand = random.Random(seed)
+        t = [i * 33.3 for i in range(420)]
+        v = [100 + rand.gauss(0, 1) for _ in t]
+        assert sm.analyse_pulse(t, v).present is False

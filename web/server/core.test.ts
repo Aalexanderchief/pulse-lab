@@ -61,6 +61,14 @@ describe('verify', () => {
   })
 })
 
+describe('device signature', () => {
+  it('matches the vectors pinned in device/pi/test_check.py', () => {
+    const nonce = '522a0e982f4f7be7d6b91fb8187918c8'
+    expect(sign(nonce, true, 92)).toBe('07697cf0494f6559d7eeac5dd0cc39f0ce025022972f5f5f2e5f123aab16ad82')
+    expect(sign(nonce, false, 0)).toBe('9cb1e3ea34953963e5b25604cde6074a83524cdfe464cfba1cc83909f661b74e')
+  })
+})
+
 describe('siteVerify', () => {
   it('rejects an edited token and an expired one', () => {
     const r = verify({ challenge: newChallenge(), level: 'quick', pass: false, score: 10 })

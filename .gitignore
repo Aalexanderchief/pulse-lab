@@ -12,7 +12,7 @@ CLAUDE.md
 web/public/mediapipe/
 
 # The device key. Copy secrets.example.h to secrets.h and fill it in.
-firmware/include/secrets.h
+device/esp32/include/secrets.h
 device/secrets.env
 .pio/
 __pycache__/

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { API_BASE } from '../api'
 
 interface SiteAnswer {
   success: boolean
@@ -17,7 +18,7 @@ export function Bank() {
   useEffect(() => {
     if (!token) return
     sessionStorage.removeItem('pulse-token')
-    fetch('/api/siteverify', {
+    fetch(`${API_BASE}/api/siteverify`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ token }),

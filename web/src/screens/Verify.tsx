@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { DataPanel } from '../components/DataPanel'
 import { Wave } from '../components/Wave'
-import { connectDevice, serialSupported, type PulseDevice } from '../sensors/device'
+import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
@@ -64,6 +64,8 @@ export function Verify() {
   const [phoneUrl, setPhoneUrl] = useState('')
   const [device, setDevice] = useState<PulseDevice | null>(null)
   const [deviceError, setDeviceError] = useState('')
+  const [deviceUrl, setDeviceUrl] = useState(() => localStorage.getItem('pulse-device-url') ?? 'ws://raspberrypi.local:8765')
+  const [preview, setPreview] = useState('')
   const [replay, setReplay] = useState<ReplayData | null>(null)
   const [hasFake, setHasFake] = useState(false)
   const [hasReplayVideo, setHasReplayVideo] = useState(false)
@@ -198,10 +200,13 @@ export function Verify() {
     await run.start()
   }, [contestant, device, forge, level, pulseSource, replay])
 
-  const plugIn = async () => {
+  const plugIn = async (overNetwork = false) => {
     setDeviceError('')
     try {
-      setDevice(await connectDevice())
+      const found = overNetwork ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
+      if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl)
+      found.onPreview = setPreview
+      setDevice(found)
     } catch (e) {
       setDeviceError(e instanceof Error ? e.message : String(e))
     }
@@ -218,9 +223,12 @@ export function Verify() {
       ? 'Connect the Pulse device first'
       : contestant === 'replay' && !replay
         ? 'No replay recorded yet'
-        : contestant === 'human' && cameraError
+        : contestant === 'human' && cameraError && !device?.hello.camera
           ? cameraError
           : ''
+
+  // Once the device has decided, its own reading is the one that counts.
+  const shownBpm = s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
 
   const rejected = s.phase === 'done' && s.server !== null && !s.server.ok
   const banner =
@@ -265,10 +273,12 @@ export function Verify() {
       <main className="stage">
         <section className="panel picture">
           <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
+          {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
           <div className="picture-tags">
             <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
             {contestant !== 'human' && <span className="tag tag-warn">Simulated attacker</span>}
             {device?.simulated && <span className="tag tag-warn">Simulated device</span>}
+            {level === 'strong' && device?.hello.camera && <span className="tag tag-ok">Device camera</span>}
           </div>
           {contestant === 'human' && cameraError && <p className="notice">{cameraError}</p>}
           {contestant === 'replay' && !hasReplayVideo && <p className="notice">Replaying recorded sensor data (no video saved).</p>}
@@ -276,11 +286,13 @@ export function Verify() {
 
         <section className="panel readout">
           <div className="heart">
-            <span className={`bpm ${s.pulse?.present ? 'bpm-on' : ''}`}>{s.pulse?.present ? Math.round(s.pulse.bpm) : '--'}</span>
+            <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>{shownBpm ? Math.round(shownBpm) : '--'}</span>
             <span className="unit">beats per minute</span>
           </div>
           <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
-          <p className="muted small">{s.pulse?.present ? 'Pulse found' : (s.pulse?.reason ?? 'Waiting to start')}</p>
+          <p className="muted small">
+            {s.deviceVerdict ? (s.deviceVerdict.bpm ? 'Pulse read and signed by the device' : 'The device found no pulse') : s.pulse?.present ? 'Pulse found' : (s.pulse?.reason ?? 'Waiting to start')}
+          </p>
 
           <ol className="evidence">
             {s.stimuli.length === 0 && <li className="muted">Three stimuli will come at moments nobody can predict.</li>}
@@ -364,13 +376,15 @@ export function Verify() {
               Pulse device
               {device ? (
                 <span>
-                  {device.hello.id} connected ({[device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'touch'].filter(Boolean).join(', ')})
+                  {device.hello.id} connected ({[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button'].filter(Boolean).join(', ')})
                 </span>
               ) : (
                 <span className="row">
                   <button disabled={!serialSupported} onClick={() => void plugIn()}>
                     Connect over USB
                   </button>
+                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
+                  <button onClick={() => void plugIn(true)}>Connect over the network</button>
                   {import.meta.env.DEV && (
                     <>
                       <button onClick={() => setDevice(simulatedDevice(true))}>Simulated device</button>
@@ -382,7 +396,10 @@ export function Verify() {
               {!serialSupported && <span className="muted small">USB devices need Chrome or Edge on a computer.</span>}
               {deviceError && <span className="notice">{deviceError}</span>}
               {device && (
-                <button disabled={running} onClick={() => void device.close().then(() => setDevice(null))}>
+                <button disabled={running} onClick={() => void device.close().then(() => {
+                  setDevice(null)
+                  setPreview('')
+                })}>
                   Disconnect
                 </button>
               )}

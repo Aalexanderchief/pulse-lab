@@ -1,0 +1,262 @@
+// Pulse device firmware for an ESP32 with an analog pulse sensor.
+//
+// Two jobs, both over USB serial at 115200 baud (protocol: device/PROTOCOL.md):
+//   1. Sensor hub: it always streams pulse samples, so a Raspberry Pi can read them.
+//   2. Stand-alone device: on "start" it runs a check itself, decides and signs.
+//
+// Wiring: pulse sensor signal -> GPIO 34, sensor + -> 3V3 (never 5 V), sensor - -> GND.
+// The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
+// flashes. That is a deliberate press, so it proves a hand is here, not a reflex. Say so on stage.
+
+#include <Arduino.h>
+#include <esp_random.h>
+#include <mbedtls/md.h>
+
+#include "secrets.h" // DEVICE_KEY; copy include/secrets.example.h to include/secrets.h
+
+static const char *DEVICE_ID = "pulse-esp-01";
+static const int PIN_PULSE = 34;
+static const int PIN_BUTTON = 0; // BOOT button, pressed = LOW
+static const int PIN_LAMP = 2;   // on-board lamp on most dev boards
+static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
+
+static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
+static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
+static const uint32_t BASELINE_MS = 12000;
+static const uint32_t GAP_MIN_MS = 3500;
+static const uint32_t GAP_MAX_MS = 7000;
+static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
+static const uint32_t REACT_MAX_MS = 800;
+static const uint32_t TAIL_MS = 2000;
+static const uint32_t FLASH_MS = 180;
+static const int MAX_STIMULI = 5;
+static const int MAX_BEATS = 48;
+
+// ---- Beat detection -------------------------------------------------------------------------
+
+static float slowMean = 0;  // follows the sensor's resting level
+static float smooth = 0;    // the pulse wave with the resting level removed
+static float envelope = 1;  // recent size of the wave
+static bool above = false;
+static uint32_t lastBeatMs = 0;
+static uint32_t beats[MAX_BEATS];
+static int beatCount = 0;
+
+static void addBeat(uint32_t at) {
+  if (beatCount == MAX_BEATS) {
+    memmove(beats, beats + 1, sizeof(uint32_t) * (MAX_BEATS - 1));
+    beatCount--;
+  }
+  beats[beatCount++] = at;
+}
+
+static void feedSample(uint32_t now, int raw) {
+  if (slowMean == 0) slowMean = raw;
+  slowMean += 0.01f * (raw - slowMean);           // about 1 s
+  smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
+  envelope = max(envelope * 0.998f, fabsf(smooth));
+  const float threshold = 0.4f * envelope;
+  if (!above && smooth > threshold && now - lastBeatMs > 330) {
+    above = true;
+    lastBeatMs = now;
+    addBeat(now);
+  } else if (above && smooth < 0) {
+    above = false;
+  }
+}
+
+// A pulse counts when the last 12 s hold at least 6 beats at a human rate, with intervals that
+// vary a little (a heart) but not wildly (noise from a sensor nobody is touching).
+static bool readPulse(uint32_t now, int &bpm) {
+  uint32_t recent[MAX_BEATS];
+  int n = 0;
+  for (int i = 0; i < beatCount; i++) {
+    if (now - beats[i] <= 12000) recent[n++] = beats[i];
+  }
+  bpm = 0;
+  if (n < 6) return false;
+  float sum = 0, sumSq = 0, diffSq = 0;
+  const int m = n - 1;
+  float previous = 0;
+  for (int i = 0; i < m; i++) {
+    const float interval = recent[i + 1] - recent[i];
+    sum += interval;
+    sumSq += interval * interval;
+    if (i > 0) diffSq += (interval - previous) * (interval - previous);
+    previous = interval;
+  }
+  const float mean = sum / m;
+  const float variance = max(0.0f, sumSq / m - mean * mean);
+  const float cv = sqrtf(variance) / mean;
+  const float rmssd = m > 1 ? sqrtf(diffSq / (m - 1)) : 0;
+  const float rate = 60000.0f / mean;
+  if (rate < 45 || rate > 180 || cv > 0.25f || rmssd < 2.0f) return false;
+  bpm = (int)lroundf(rate);
+  return true;
+}
+
+// ---- Signing --------------------------------------------------------------------------------
+
+// HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
+static String sign(const String &nonce, bool pass, int score) {
+  const String message = nonce + "|" + (pass ? "1" : "0") + "|" + String(score);
+  unsigned char mac[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                  (const unsigned char *)DEVICE_KEY, strlen(DEVICE_KEY),
+                  (const unsigned char *)message.c_str(), message.length(), mac);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", mac[i]);
+  hex[64] = 0;
+  return String(hex);
+}
+
+// ---- One check ------------------------------------------------------------------------------
+
+static bool running = false;
+static String nonce;
+static int stimuli = 0;
+static uint32_t planAt[MAX_STIMULI];
+static uint32_t firedAt[MAX_STIMULI];
+static int32_t reactionMs[MAX_STIMULI]; // -1 = none
+static int fired = 0;
+static uint32_t endAt = 0;
+static uint32_t lampOffAt = 0;
+static bool buttonWasDown = false;
+
+static void startCheck(const String &newNonce, int n) {
+  nonce = newNonce;
+  stimuli = constrain(n, 1, MAX_STIMULI);
+  uint32_t at = millis() + BASELINE_MS;
+  for (int i = 0; i < stimuli; i++) {
+    planAt[i] = at;
+    reactionMs[i] = -1;
+    at += GAP_MIN_MS + esp_random() % (GAP_MAX_MS - GAP_MIN_MS + 1); // the device picks the moment
+  }
+  endAt = planAt[stimuli - 1] + REACT_MAX_MS + TAIL_MS;
+  fired = 0;
+  beatCount = 0;
+  running = true;
+}
+
+static void fire(uint32_t now) {
+  const char side = (esp_random() & 1) ? 'L' : 'R';
+  firedAt[fired] = now;
+  digitalWrite(PIN_LAMP, HIGH);
+  if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, HIGH);
+  lampOffAt = now + FLASH_MS;
+  Serial.printf("{\"type\":\"stim\",\"i\":%d,\"side\":\"%c\",\"t\":%lu}\n", fired, side, (unsigned long)now);
+  fired++;
+}
+
+static void finishCheck(uint32_t now) {
+  running = false;
+  int bpm = 0;
+  const bool pulse = readPulse(now, bpm);
+  int reactions = 0;
+  for (int i = 0; i < stimuli; i++) {
+    if (reactionMs[i] >= 0) reactions++;
+  }
+  const bool pass = pulse && reactions >= min(2, stimuli);
+  const int score = (pulse ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
+  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d,\"sig\":\"%s\"}\n",
+                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, sign(nonce, pass, score).c_str());
+}
+
+static void stepCheck(uint32_t now) {
+  if (fired < stimuli && (int32_t)(now - planAt[fired]) >= 0) fire(now);
+
+  // A new press counts for the newest stimulus, once, inside its window.
+  const bool down = digitalRead(PIN_BUTTON) == LOW;
+  if (down && !buttonWasDown && fired > 0) {
+    const int i = fired - 1;
+    const uint32_t delay = now - firedAt[i];
+    if (reactionMs[i] < 0 && delay >= REACT_MIN_MS && delay <= REACT_MAX_MS) {
+      reactionMs[i] = delay;
+      Serial.printf("{\"type\":\"react\",\"i\":%d,\"ms\":%lu}\n", i, (unsigned long)delay);
+    }
+  }
+  buttonWasDown = down;
+
+  if ((int32_t)(now - endAt) >= 0) finishCheck(now);
+}
+
+// ---- Commands -------------------------------------------------------------------------------
+
+// The two commands are tiny, so they are read by hand; no JSON library needed.
+static String field(const String &line, const char *name) {
+  const String key = String("\"") + name + "\":";
+  int at = line.indexOf(key);
+  if (at < 0) return "";
+  at += key.length();
+  if (line[at] == '"') {
+    const int close = line.indexOf('"', at + 1);
+    return close < 0 ? "" : line.substring(at + 1, close);
+  }
+  int stop = at;
+  while (stop < (int)line.length() && isDigit(line[stop])) stop++;
+  return line.substring(at, stop);
+}
+
+static bool isHex32(const String &s) {
+  if (s.length() != 32) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    if (!isHexadecimalDigit(s[i])) return false;
+  }
+  return true;
+}
+
+static void handleLine(const String &line) {
+  const String cmd = field(line, "cmd");
+  if (cmd == "hello") {
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":false,\"touch\":true,\"camera\":false}\n", DEVICE_ID);
+  } else if (cmd == "start" && !running) {
+    const String n = field(line, "nonce");
+    // Only a nonce in the server's own shape is ever signed.
+    if (isHex32(n)) startCheck(n, field(line, "n").toInt());
+  }
+}
+
+// ---- Arduino --------------------------------------------------------------------------------
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+  pinMode(PIN_LAMP, OUTPUT);
+  if (PIN_BUZZER >= 0) pinMode(PIN_BUZZER, OUTPUT);
+  analogReadResolution(12);
+}
+
+void loop() {
+  static uint32_t nextSample = 0;
+  static uint32_t nextSend = 0;
+  static String line;
+  const uint32_t now = millis();
+
+  while (Serial.available()) {
+    const char c = Serial.read();
+    if (c == '\n') {
+      handleLine(line);
+      line = "";
+    } else if (line.length() < 200) {
+      line += c;
+    }
+  }
+
+  if ((int32_t)(now - nextSample) >= 0) {
+    nextSample = now + SAMPLE_EVERY_MS;
+    const int raw = analogRead(PIN_PULSE);
+    feedSample(now, raw);
+    if ((int32_t)(now - nextSend) >= 0) {
+      nextSend = now + SEND_EVERY_MS;
+      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":0}\n", (unsigned long)now, raw);
+    }
+  }
+
+  if (lampOffAt && (int32_t)(now - lampOffAt) >= 0) {
+    digitalWrite(PIN_LAMP, LOW);
+    if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, LOW);
+    lampOffAt = 0;
+  }
+
+  if (running) stepCheck(now);
+}

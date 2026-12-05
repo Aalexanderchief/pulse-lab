@@ -54,9 +54,12 @@ web/server/core.ts   challenge, verify, siteverify. No database: everything is s
 web/api/             the three Vercel functions (thin wrappers over server/core.ts)
 web/public/attackers/  the simulated attackers' recordings (see the README there)
 device/PROTOCOL.md   the messages between the browser and the Pulse device
+device/pi/           the Raspberry Pi device service: camera, face tracker, check, signing
+device/esp32/        firmware for the ESP32 with the analog pulse sensor
+device/README.md     how to set both up
 ```
 
-## State on 2026-12-05, 14:15
+## State on 2026-12-05, 14:30
 
 Checked in a browser on one laptop:
 - Strong check with the stand-in device: signed verdict accepted, bank approves the payment.
@@ -68,7 +71,9 @@ Not working or not checked yet:
   It needs a still, evenly lit face and threshold tuning. Until then a real person fails the
   quick check on "no pulse". Use the phone finger sensor as the pulse source to compare.
 - The phone finger sensor and the phone pairing have never run on a phone.
-- The USB device link has never met a real board. No firmware exists yet.
+- The network link to the device works with a scripted stand-in (`device/pi/fake_device.py`).
+  The real Pi service (`pulse_device.py`) and the ESP32 firmware have never run on hardware,
+  and the USB link has never met a real board.
 - The eye-direction sign (`gazeSign` in config.ts) is derived from the tracker's documentation, not
   yet confirmed on a face: look left and right on purpose and check the evidence rows.
 - Nothing is deployed.

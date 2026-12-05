@@ -101,10 +101,22 @@ export function siteVerify(token: unknown): SiteVerifyResult {
   return { success: true, human: data.pass, level: data.level, score: data.score }
 }
 
+// No cookies or accounts are involved, so any page may call these functions.
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type',
+}
+
+/** The answer to a browser asking whether it may call from another address. */
+export function preflight(): Response {
+  return new Response(null, { status: 204, headers: CORS })
+}
+
 export function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...CORS },
   })
 }
 
