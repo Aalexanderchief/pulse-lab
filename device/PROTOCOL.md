@@ -14,7 +14,7 @@ moments (see the rules below).
 | Message | Meaning |
 |---|---|
 | `{"cmd":"hello"}` | Introduce yourself. |
-| `{"cmd":"knock"}` | ESP32 with the relay only, and only when no check is running: tap once and answer `{"type":"knock","peak":<mg>,"ring":<percent>}`. For trying the knock test by hand. |
+| `{"cmd":"knock"}` | ESP32 with the relay only, and only when no check is running: tap once and answer `{"type":"knock","peak":<mg>,"ring":<percent>,"raw":<mg>,"n":<readings>}`. For trying the knock test by hand: `raw` is the largest shake seen even when it is under the 30 mg that counts as a knock (then `peak` is 0), `n` the number of accelerometer readings taken. |
 | `{"cmd":"start","nonce":"<32 hex>","n":3}` | Run one check with `n` stimuli. The nonce comes from the server and must be signed back. |
 
 ## Device to browser
