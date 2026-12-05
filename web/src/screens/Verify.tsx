@@ -269,7 +269,7 @@ export function Verify() {
 
   return (
     <div className={`verify ${lightsDown ? 'lights-down' : ''}`}>
-      {s.flash && <div className={`flash flash-${s.flash}`} />}
+      {s.flash && <div className="flash" />}
 
       <header className="topbar">
         <Link to="/" className="brand" aria-label="Pulse home">
@@ -440,9 +440,8 @@ export function Verify() {
               ))}
               {s.stimuli.map((e, i) => (
                 <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                  <strong>Surprise · {e.side === 'L' ? 'left' : 'right'}</strong>
+                  <strong>Surprise flash</strong>
                   <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
-                  <span>{e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward it' : 'the wrong way'}` : 'eyes still'}</span>
                   {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
                   {e.heartRateDelta !== null && (
                     <span>
@@ -592,6 +591,12 @@ export function Verify() {
             <span className="small muted">Put the two downloaded files in web/public/attackers/.</span>
           </div>
         )}
+        <div className="field">
+          Experiments
+          <Link to="/pupil" className="button lab-link">
+            Pupil reflex experiment
+          </Link>
+        </div>
       </aside>
     </div>
   )

@@ -3,6 +3,7 @@ import { HashRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { Intro } from './components/Intro'
 import { Landing } from './screens/Landing'
 import { Phone } from './screens/Phone'
+import { PupilLab } from './screens/PupilLab'
 import { Verify } from './screens/Verify'
 
 // Addresses live after the # so the site is plain static files with no server routing rules.
@@ -15,6 +16,7 @@ export default function App() {
         <Route path="/" element={<Landing />} />
         <Route path="/verify" element={<Verify />} />
         <Route path="/phone" element={<Phone />} />
+        <Route path="/pupil" element={<PupilLab />} />
       </Routes>
     </HashRouter>
   )
