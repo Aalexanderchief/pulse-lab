@@ -20,6 +20,7 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
 | Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
 | MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
+| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 (not read yet) / 3V3 / GND |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
 | Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
 
@@ -32,6 +33,12 @@ Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long l
 
 Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
 react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
+
+The TCRT5000 sits right beside the pulse sensor, facing the same fingertip. Turn the small
+screw on its board until its light comes on with a finger over it and goes off without. If a
+check then says the finger left while it did not, the board's output is the other way round:
+flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
+`PIN_FINGER` to -1**, or every check fails on "the finger left".
 
 The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
 hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
@@ -102,7 +109,7 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-05
 
-- The check logic, signing and the network link are tested with the scripted body (9 tests; one
+- The check logic, signing and the network link are tested with the scripted body (12 tests; one
   full run through the browser, accepted by the server).
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.

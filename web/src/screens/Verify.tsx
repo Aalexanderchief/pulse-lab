@@ -278,6 +278,9 @@ export function Verify() {
             <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
             {contestant !== 'human' && <span className="tag tag-warn">Simulated attacker</span>}
             {device?.simulated && <span className="tag tag-warn">Simulated device</span>}
+            {level === 'strong' && s.fingerOn !== null && (
+              <span className={`tag ${s.fingerOn ? 'tag-ok' : 'tag-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
+            )}
             {level === 'strong' && device?.hello.camera && <span className="tag tag-ok">Device camera</span>}
           </div>
           {contestant === 'human' && cameraError && <p className="notice">{cameraError}</p>}

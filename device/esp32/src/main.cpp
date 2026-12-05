@@ -7,6 +7,9 @@
 // Wiring: pulse sensor signal -> GPIO 34, sensor + -> 3V3 (never 5 V), sensor - -> GND.
 //         MPU6050 SDA -> GPIO 21, SCL -> GPIO 22, VCC -> 3V3, GND -> GND (optional; found at start-up).
 // With the MPU6050 under the resting hand, a flinch after the flash counts as a reaction too.
+//         TCRT5000 D0 -> GPIO 27, VCC -> 3V3, GND -> GND (A0 -> GPIO 35, not read yet).
+// The TCRT5000 sits beside the pulse sensor and tells the device a finger is really there.
+// If it is NOT fitted, set PIN_FINGER to -1, or every check fails on "the finger left".
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
 // flashes. That is a deliberate press, so it proves a hand is here, not a reflex. Say so on stage.
 
@@ -25,6 +28,10 @@ static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
 static const int PIN_SDA = 21;
 static const int PIN_SCL = 22;
 static const uint8_t MPU_ADDR = 0x68;
+static const int PIN_FINGER = 27;            // TCRT5000 D0; -1 when not fitted
+static const bool FINGER_ACTIVE_LOW = true;  // most boards pull D0 low when something is close
+static const uint32_t FINGER_GRACE_MS = 3000; // time to settle the finger after the check starts
+static const uint32_t FINGER_GAP_MS = 500;    // a finger gone for longer than this has left
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
@@ -170,6 +177,26 @@ static uint32_t lampOffAt = 0;
 static bool buttonWasDown = false;
 static float restAtStimulus = 0;
 
+// ---- Finger in place (TCRT5000) -------------------------------------------------------------
+
+static bool fingerOn = false;
+static bool fingerLeft = false;      // true once the finger was away too long during this check
+static uint32_t fingerOffSince = 0;  // 0 = the finger is on
+static uint32_t checkStartedAt = 0;
+
+static void readFinger(uint32_t now) {
+  if (PIN_FINGER < 0) return;
+  fingerOn = (digitalRead(PIN_FINGER) == LOW) == FINGER_ACTIVE_LOW;
+  if (fingerOn) {
+    fingerOffSince = 0;
+  } else if (fingerOffSince == 0) {
+    fingerOffSince = now ? now : 1;
+  }
+  if (running && !fingerOn && now - checkStartedAt > FINGER_GRACE_MS && now - fingerOffSince > FINGER_GAP_MS) {
+    fingerLeft = true;
+  }
+}
+
 static void startCheck(const String &newNonce, int n) {
   nonce = newNonce;
   stimuli = constrain(n, 1, MAX_STIMULI);
@@ -182,6 +209,8 @@ static void startCheck(const String &newNonce, int n) {
   endAt = planAt[stimuli - 1] + REACT_MAX_MS + TAIL_MS;
   fired = 0;
   beatCount = 0;
+  checkStartedAt = millis();
+  fingerLeft = false;
   running = true;
 }
 
@@ -204,10 +233,15 @@ static void finishCheck(uint32_t now) {
   for (int i = 0; i < stimuli; i++) {
     if (reactionMs[i] >= 0) reactions++;
   }
-  const bool pass = pulse && reactions >= min(2, stimuli);
-  const int score = (pulse ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
-  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d,\"sig\":\"%s\"}\n",
-                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, sign(nonce, pass, score).c_str());
+  // A pulse only counts when the finger stayed on the sensor for the whole check.
+  const bool fingerStayed = PIN_FINGER < 0 || !fingerLeft;
+  const bool pulseCounts = pulse && fingerStayed;
+  if (!pulseCounts) bpm = 0;
+  const bool pass = pulseCounts && reactions >= min(2, stimuli);
+  const int score = (pulseCounts ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
+  const String fingerField = PIN_FINGER >= 0 ? String(",\"finger\":") + (fingerStayed ? "true" : "false") : String("");
+  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
+                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, fingerField.c_str(), sign(nonce, pass, score).c_str());
 }
 
 static void stepCheck(uint32_t now) {
@@ -267,7 +301,7 @@ static bool isHex32(const String &s) {
 static void handleLine(const String &line) {
   const String cmd = field(line, "cmd");
   if (cmd == "hello") {
-    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false}\n", DEVICE_ID, hasGyro ? "true" : "false");
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.1\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false");
   } else if (cmd == "start" && !running) {
     const String n = field(line, "nonce");
     // Only a nonce in the server's own shape is ever signed.
@@ -284,6 +318,7 @@ void setup() {
   if (PIN_BUZZER >= 0) pinMode(PIN_BUZZER, OUTPUT);
   analogReadResolution(12);
   setupMotion();
+  if (PIN_FINGER >= 0) pinMode(PIN_FINGER, INPUT_PULLUP);
 }
 
 void loop() {
@@ -307,9 +342,14 @@ void loop() {
     const int raw = analogRead(PIN_PULSE);
     feedSample(now, raw);
     if (hasGyro) readMotion();
+    readFinger(now);
     if ((int32_t)(now - nextSend) >= 0) {
       nextSend = now + SEND_EVERY_MS;
-      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f}\n", (unsigned long)now, raw, motion);
+      if (PIN_FINGER >= 0) {
+        Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f,\"f\":%d}\n", (unsigned long)now, raw, motion, fingerOn ? 1 : 0);
+      } else {
+        Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f}\n", (unsigned long)now, raw, motion);
+      }
     }
   }
 

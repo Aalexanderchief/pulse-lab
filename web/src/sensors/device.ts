@@ -11,6 +11,8 @@ export interface DeviceHello {
   touch: boolean
   /** True when the device has its own camera and judges blinks and eye movements itself. */
   camera?: boolean
+  /** True when the device can tell whether a finger is on its pulse sensor. */
+  finger?: boolean
   /** True when the device says it is a stand-in with a scripted body (device/pi/fake_device.py). */
   sim?: boolean
 }
@@ -21,11 +23,14 @@ export interface DeviceVerdict {
   score: number
   bpm: number
   reactions: number
+  /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
+  finger?: boolean
   sig: string
 }
 
 export interface DeviceHandlers {
-  onSample?(deviceMs: number, pulse: number, motion: number): void
+  /** `finger` is undefined when the device has no finger detector. */
+  onSample?(deviceMs: number, pulse: number, motion: number, finger?: boolean): void
   onStimulus?(index: number, side: Side, deviceMs: number): void
   onReaction?(index: number, ms: number): void
   onVerdict?(v: DeviceVerdict): void
@@ -58,7 +63,7 @@ function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) =>
     return
   }
   if (m.type === 'hello') onHello(m)
-  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
+  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0, m.f === undefined ? undefined : !!m.f)
   else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
   else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
   else if (m.type === 'verdict') device.handlers.onVerdict?.(m)

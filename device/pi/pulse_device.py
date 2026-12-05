@@ -145,7 +145,8 @@ class Eyes(threading.Thread):
 class SensorHub(threading.Thread):
     """Optional: the hand unit, an ESP32 that streams {"type":"s","t":..,"p":..,"m":..} lines over USB.
 
-    p is the contact pulse sensor, m the gyroscope under the hand (0 when it has none).
+    p is the contact pulse sensor, m the gyroscope under the hand (0 when it has none),
+    f whether a finger is on the sensor (absent when there is no finger detector).
     """
 
     def __init__(self, port: str):
@@ -156,6 +157,8 @@ class SensorHub(threading.Thread):
         self.samples: deque[tuple[float, float]] = deque(maxlen=3000)
         self.motion: deque[tuple[float, float]] = deque(maxlen=3000)
         self.has_motion = False
+        self.finger: deque[tuple[float, bool]] = deque(maxlen=3000)
+        self.has_finger = False
         self.lock = threading.Lock()
 
     def run(self) -> None:
@@ -176,6 +179,9 @@ class SensorHub(threading.Thread):
                     self.has_motion = self.has_motion or turning != 0
                     if self.has_motion:
                         self.motion.append((t, turning))
+                    if "f" in m:
+                        self.has_finger = True
+                        self.finger.append((t, bool(m["f"])))
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
@@ -187,6 +193,12 @@ class SensorHub(threading.Thread):
         with self.lock:
             out = list(self.motion)
             self.motion.clear()
+        return out
+
+    def take_finger(self) -> list[tuple[float, bool]]:
+        with self.lock:
+            out = list(self.finger)
+            self.finger.clear()
         return out
 
 
@@ -218,6 +230,9 @@ class DeviceBody:
 
     def motion_samples(self) -> list[tuple[float, float]]:
         return self.hub.take_motion() if self.hub else []
+
+    def finger_samples(self) -> list[tuple[float, bool]]:
+        return self.hub.take_finger() if self.hub else []
 
     def stimulus(self, index: int, side: str) -> None:
         if self.lights:
@@ -277,6 +292,7 @@ async def main() -> None:
                             "gyro": bool(hub and hub.has_motion),
                             "touch": False,
                             "camera": True,
+                            "finger": bool(hub and hub.has_finger),
                         }
                     )
                 elif m.get("cmd") == "start" and isinstance(m.get("nonce"), str):
@@ -287,6 +303,7 @@ async def main() -> None:
                         if hub:
                             hub.take()
                             hub.take_motion()
+                            hub.take_finger()
                         check = Check(
                             key=key,
                             body=body,

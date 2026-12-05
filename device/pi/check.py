@@ -19,6 +19,8 @@ GAP_MIN_MS = 3_500
 GAP_MAX_MS = 7_000
 TAIL_MS = 2_000
 MIN_REACTIONS = 2
+FINGER_GRACE_MS = 3_000  # time to settle the finger after the check starts
+FINGER_GAP_MS = 500  # a finger gone for longer than this has left
 TICK_MS = 20
 
 
@@ -48,6 +50,10 @@ class Body(Protocol):
 
     def motion_samples(self) -> list[tuple[float, float]]:
         """(time, degrees a second) from a gyroscope under the hand since the last call; empty when there is none."""
+        ...
+
+    def finger_samples(self) -> list[tuple[float, bool]]:
+        """(time, finger on the sensor) from a finger detector since the last call; empty when there is none."""
         ...
 
     def stimulus(self, index: int, side: str) -> None:
@@ -80,6 +86,7 @@ class Check:
     _sensor_v: list[float] = field(default_factory=list)
     _motion_t: list[float] = field(default_factory=list)
     _motion_v: list[float] = field(default_factory=list)
+    _finger: list[tuple[float, bool]] = field(default_factory=list)
 
     async def run(self, nonce: str, stimuli: int) -> dict:
         start = self.now_ms()
@@ -114,17 +121,38 @@ class Check:
         pulse = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
-        passed = (pulse.present or not self.require_pulse) and reactions >= needed
-        score = round((50 if pulse.present else 0) + (40 * reactions / len(fired) if fired else 0))
-        return {
+        # A pulse only counts when the finger stayed on the sensor for the whole check.
+        finger_stayed = self._finger_stayed(start)
+        pulse_counts = pulse.present and finger_stayed is not False
+        passed = (pulse_counts or not self.require_pulse) and reactions >= needed
+        score = round((50 if pulse_counts else 0) + (40 * reactions / len(fired) if fired else 0))
+        verdict = {
             "type": "verdict",
             "nonce": nonce,
             "pass": passed,
             "score": score,
-            "bpm": round(pulse.bpm) if pulse.present else 0,
+            "bpm": round(pulse.bpm) if pulse_counts else 0,
             "reactions": reactions,
             "sig": sign(self.key, nonce, passed, score),
         }
+        if finger_stayed is not None:
+            verdict["finger"] = finger_stayed
+        return verdict
+
+    def _finger_stayed(self, start_ms: float) -> bool | None:
+        """True when the finger was on the sensor throughout; None when there is no finger detector."""
+        if not self._finger:
+            return None
+        off_since: float | None = None
+        for t, on in self._finger:
+            if on:
+                off_since = None
+                continue
+            if off_since is None:
+                off_since = t
+            if t - start_ms > FINGER_GRACE_MS and t - off_since > FINGER_GAP_MS:
+                return False
+        return True
 
     async def _collect(self) -> None:
         for f in self.body.frames():
@@ -136,13 +164,17 @@ class Check:
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
-            await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
+            sample = {"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0}
+            if self._finger:
+                sample["f"] = 1 if self._finger[-1][1] else 0
+            await self.send(sample)
         for t, v in self.body.pulse_samples():
             self._sensor_t.append(t)
             self._sensor_v.append(v)
         for t, v in self.body.motion_samples():
             self._motion_t.append(t)
             self._motion_v.append(v)
+        self._finger.extend(self.body.finger_samples())
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
         """Delay of a blink, an eye movement toward the stimulus side, or a hand flinch; None when none came."""

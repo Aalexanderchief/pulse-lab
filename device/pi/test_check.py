@@ -26,7 +26,9 @@ class Clock:
 class ScriptedBody:
     """A face in front of the camera. `pulse` gives it a heartbeat; `reacts` makes it blink after each stimulus."""
 
-    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, hand=None):
+    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, hand=None, finger=None):
+        self.finger = finger  # None = no detector; "stays", "leaves" (at 8 s) or "never"
+        self.last_finger = 0.0
         self.clock, self.pulse, self.reacts = clock, pulse, reacts
         self.hand = hand  # None = no gyroscope; "flinch", "still" or "shaking"
         self.last_motion = 0.0
@@ -61,6 +63,15 @@ class ScriptedBody:
 
     def pulse_samples(self):
         return []
+
+    def finger_samples(self):
+        out = []
+        while self.finger and self.last_finger + 20 <= self.clock.t:
+            self.last_finger += 20
+            t = self.last_finger
+            on = self.finger == "stays" or (self.finger == "leaves" and not 8000 <= t < 9500)
+            out.append((t, on))
+        return out
 
     def motion_samples(self):
         out = []
@@ -148,6 +159,25 @@ def test_a_still_hand_and_a_hand_that_always_shakes_are_not_reactions():
         verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, hand=hand))
         assert verdict["reactions"] == 0, hand
         assert verdict["pass"] is False
+
+
+def test_a_finger_that_stays_is_reported_and_the_check_passes():
+    verdict, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, finger="stays"))
+    assert verdict["pass"] is True and verdict["finger"] is True
+    assert any(m.get("f") == 1 for m in sent if m["type"] == "s")
+
+
+def test_a_finger_that_leaves_or_never_arrives_fails_the_check():
+    for finger in ("leaves", "never"):
+        verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, finger=finger))
+        assert verdict["finger"] is False, finger
+        assert verdict["pass"] is False and verdict["bpm"] == 0
+        assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+
+
+def test_no_finger_detector_means_no_finger_field():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    assert "finger" not in verdict
 
 
 def test_signature_matches_the_server():
