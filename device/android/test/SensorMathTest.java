@@ -1,6 +1,22 @@
 import com.pulse.enclave.EnclaveContracts;
 import com.pulse.enclave.PulseCrypto;
 
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
 public final class SensorMathTest {
     private static final float RAD_TO_DEG = 57.29578f;
 
@@ -217,11 +233,355 @@ public final class SensorMathTest {
         assertTrue("verdictSigHex64", PulseCrypto.isEmptyOrHex64(sig) && sig.length() == 64);
     }
 
-    public static void main(String[] args) {
+    private static final class EngineBridge {
+        final Class<?> engineClass;
+        final Constructor<?> imuPointCtor;
+        final Method analyzeProbe;
+        final Method computeTiltDriftDeg;
+        final Method computeFlatnessDeg;
+        final Method computeTremorBandRms;
+        final Method computeZChatterRatio;
+        final Method evaluateStrongAxes;
+        final Method formatPulseCalJson;
+
+        EngineBridge(Class<?> engineClass, Constructor<?> imuPointCtor, Method analyzeProbe,
+                     Method computeTiltDriftDeg, Method computeFlatnessDeg,
+                     Method computeTremorBandRms, Method computeZChatterRatio,
+                     Method evaluateStrongAxes, Method formatPulseCalJson) {
+            this.engineClass = engineClass;
+            this.imuPointCtor = imuPointCtor;
+            this.analyzeProbe = analyzeProbe;
+            this.computeTiltDriftDeg = computeTiltDriftDeg;
+            this.computeFlatnessDeg = computeFlatnessDeg;
+            this.computeTremorBandRms = computeTremorBandRms;
+            this.computeZChatterRatio = computeZChatterRatio;
+            this.evaluateStrongAxes = evaluateStrongAxes;
+            this.formatPulseCalJson = formatPulseCalJson;
+        }
+
+        Object newPoint(double tMs, float ax, float ay, float az,
+                        float gx, float gy, float gz,
+                        float gravX, float gravY, float gravZ) throws Exception {
+            return imuPointCtor.newInstance(tMs, ax, ay, az, gx, gy, gz, gravX, gravY, gravZ);
+        }
+
+        EnclaveContracts.HapticProbeResult analyze(List<?> samples, double buzzStartMs, int buzzMs,
+                                                   float peakMagDeltaUt, boolean magAnomaly,
+                                                   String materialLabel) throws Exception {
+            return (EnclaveContracts.HapticProbeResult) analyzeProbe.invoke(
+                    null, samples, buzzStartMs, buzzMs, peakMagDeltaUt, magAnomaly, materialLabel);
+        }
+
+        String pulseCalJson(EnclaveContracts.HapticProbeResult result) throws Exception {
+            return (String) formatPulseCalJson.invoke(null, result);
+        }
+    }
+
+    private static File findAndroidJar() {
+        List<String> sdkCandidates = new ArrayList<>();
+        String envHome = System.getenv("ANDROID_HOME");
+        if (envHome != null && !envHome.isEmpty()) sdkCandidates.add(envHome);
+        String envRoot = System.getenv("ANDROID_SDK_ROOT");
+        if (envRoot != null && !envRoot.isEmpty()) sdkCandidates.add(envRoot);
+        sdkCandidates.add("/home/bogdzzz/Android/Sdk");
+
+        for (String sdk : sdkCandidates) {
+            File exact = new File(sdk, "platforms/android-34/android.jar");
+            if (exact.isFile()) return exact;
+            File platformsDir = new File(sdk, "platforms");
+            File[] dirs = platformsDir.listFiles();
+            if (dirs != null) {
+                Arrays.sort(dirs);
+                for (int i = dirs.length - 1; i >= 0; i--) {
+                    File jar = new File(dirs[i], "android.jar");
+                    if (jar.isFile()) return jar;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static EngineBridge loadSensorEngineBridge() throws Exception {
+        File src = new File("src/com/pulse/enclave/SensorEngine.java");
+        if (!src.isFile()) {
+            URL loc = SensorMathTest.class.getProtectionDomain().getCodeSource().getLocation();
+            File base = new File(loc.toURI()).getParentFile().getParentFile();
+            src = new File(base, "src/com/pulse/enclave/SensorEngine.java");
+        }
+        if (!src.isFile()) {
+            throw new AssertionError("Cannot locate SensorEngine.java at " + src.getAbsolutePath());
+        }
+        File androidJar = findAndroidJar();
+        if (androidJar == null) {
+            throw new AssertionError("Cannot locate android.jar for SensorEngine JVM test compilation");
+        }
+
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            throw new AssertionError("No system JavaCompiler available");
+        }
+        Path tmpDir = Files.createTempDirectory("pulse-sensor-test-classes");
+        tmpDir.toFile().deleteOnExit();
+
+        String cp = System.getProperty("java.class.path") + File.pathSeparator + androidJar.getAbsolutePath();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int rc = compiler.run(null, null, err,
+                "--release", "11",
+                "-cp", cp,
+                "-d", tmpDir.toString(),
+                src.getAbsolutePath());
+        if (rc != 0) {
+            throw new AssertionError("Failed to compile SensorEngine.java:\n" + err.toString(StandardCharsets.UTF_8));
+        }
+
+        URLClassLoader loader = new URLClassLoader(
+                new URL[]{tmpDir.toUri().toURL(), androidJar.toURI().toURL()},
+                SensorMathTest.class.getClassLoader());
+        Class<?> engineCls = loader.loadClass("com.pulse.enclave.SensorEngine");
+        Class<?> imuPointCls = loader.loadClass("com.pulse.enclave.SensorEngine$ImuPoint");
+
+        Constructor<?> ctor = imuPointCls.getDeclaredConstructor(
+                double.class,
+                float.class, float.class, float.class,
+                float.class, float.class, float.class,
+                float.class, float.class, float.class);
+        ctor.setAccessible(true);
+
+        Method analyzeProbe = engineCls.getDeclaredMethod("analyzeHapticProbe",
+                List.class, double.class, int.class, float.class, boolean.class, String.class);
+        analyzeProbe.setAccessible(true);
+
+        Method tiltDrift = engineCls.getDeclaredMethod("computeTiltDriftDeg", List.class);
+        tiltDrift.setAccessible(true);
+
+        Method flatness = engineCls.getDeclaredMethod("computeFlatnessDeg", List.class);
+        flatness.setAccessible(true);
+
+        Method tremorBand = engineCls.getDeclaredMethod("computeTremorBandRms", List.class);
+        tremorBand.setAccessible(true);
+
+        Method zChatter = engineCls.getDeclaredMethod("computeZChatterRatio", List.class);
+        zChatter.setAccessible(true);
+
+        Method evalStrong = engineCls.getDeclaredMethod("evaluateStrongAxes",
+                float.class, float.class, float.class, float.class,
+                int.class, boolean.class, boolean.class);
+        evalStrong.setAccessible(true);
+
+        Method pulseCal = engineCls.getDeclaredMethod("formatPulseCalJson",
+                EnclaveContracts.HapticProbeResult.class);
+        pulseCal.setAccessible(true);
+
+        return new EngineBridge(engineCls, ctor, analyzeProbe, tiltDrift, flatness, tremorBand, zChatter, evalStrong, pulseCal);
+    }
+
+    private static List<Object> buildSyntheticTrace(
+            EngineBridge b,
+            float tiltDeg,
+            float restTremorAmpDps,
+            float restSwayDps,
+            float restNoiseAmpDps,
+            float restAccelAmpMs2,
+            float buzzAmpMs2,
+            float buzzZShare,
+            float buzzGyroAmpDps,
+            float ringDownAmpMs2,
+            float lateRingAmpMs2,
+            float postGyroAmpDps,
+            double flinchAtOffsetMs,
+            float flinchPeakDps) throws Exception {
+        List<Object> pts = new ArrayList<>();
+        double buzzStartMs = 700.0;
+        int buzzMs = 1400;
+        double buzzEndMs = buzzStartMs + buzzMs; // 2100.0
+        double totalMs = 2900.0;
+        double stepMs = 5.0; // 200 Hz
+
+        double rad = tiltDeg / RAD_TO_DEG;
+        float gravX = 0f;
+        float gravY = (float) (9.81 * Math.sin(rad));
+        float gravZ = (float) (9.81 * Math.cos(rad));
+
+        double xyShare = Math.sqrt(Math.max(0.0, 1.0 - buzzZShare * buzzZShare));
+        float buzzAxAmp = (float) (buzzAmpMs2 * xyShare * 0.7071);
+        float buzzAyAmp = (float) (buzzAmpMs2 * xyShare * 0.7071);
+        float buzzAzAmp = buzzAmpMs2 * buzzZShare;
+
+        int idx = 0;
+        for (double t = 0.0; t <= totalMs; t += stepMs, idx++) {
+            double tSec = t / 1000.0;
+            float sign = (idx % 2 == 0) ? 1.0f : -1.0f;
+            float ax, ay, az;
+            float gx, gy, gz;
+
+            if (t < buzzStartMs) {
+                float osc = (float) Math.sin(2.0 * Math.PI * 9.0 * tSec); // 9 Hz physiological tremor
+                float sway = (float) Math.sin(2.0 * Math.PI * 1.2 * tSec); // 1.2 Hz postural sway
+                gx = restSwayDps * sway + restTremorAmpDps * osc + sign * restNoiseAmpDps;
+                gy = 0.4f * restTremorAmpDps * (float) Math.cos(2.0 * Math.PI * 11.0 * tSec) - sign * 0.5f * restNoiseAmpDps;
+                gz = sign * 0.3f * restNoiseAmpDps;
+                ax = restAccelAmpMs2 * osc;
+                ay = restAccelAmpMs2 * 0.5f * sign;
+                az = restAccelAmpMs2 * 0.5f * osc;
+            } else if (t <= buzzEndMs) {
+                float phase = (float) Math.sin(2.0 * Math.PI * 35.0 * tSec);
+                ax = buzzAxAmp * phase * 1.4142f;
+                ay = buzzAyAmp * (float) Math.cos(2.0 * Math.PI * 35.0 * tSec) * 1.4142f;
+                az = buzzAzAmp * phase * 1.4142f;
+                gx = buzzGyroAmpDps * phase * 1.4142f;
+                gy = 0.3f * buzzGyroAmpDps * sign;
+                gz = 0.2f * buzzGyroAmpDps * phase;
+            } else {
+                double afterBuzz = t - buzzEndMs;
+                float ringPhase = (float) Math.sin(2.0 * Math.PI * 25.0 * tSec);
+                float env = (afterBuzz <= 120.0) ? ringDownAmpMs2
+                        : (afterBuzz <= 320.0 ? lateRingAmpMs2 : 0.03f);
+                ax = env * 0.5f * ringPhase;
+                ay = env * 0.4f * sign;
+                az = env * 0.9f * ringPhase;
+
+                float postOsc = (float) Math.sin(2.0 * Math.PI * 6.0 * tSec);
+                gx = postGyroAmpDps * postOsc + sign * restNoiseAmpDps;
+                gy = 0.3f * postGyroAmpDps * sign;
+                gz = 0f;
+                if (flinchAtOffsetMs > 0 && Math.abs(afterBuzz - flinchAtOffsetMs) <= 6.0) {
+                    gx = flinchPeakDps;
+                }
+            }
+
+            pts.add(b.newPoint(t, ax, ay, az, gx, gy, gz, gravX, gravY, gravZ));
+        }
+        return pts;
+    }
+
+    private static void testMaterialAndAntiFabricPhysics() throws Exception {
+        EngineBridge b = loadSensorEngineBridge();
+
+        // Pure math sanity checks on helpers: constant gyro bias MUST be stripped to ~0 deg drift
+        List<Object> biasPts = Arrays.asList(
+                b.newPoint(0.0, 0f, 0f, 0f, 0.5f, 0f, 0f, 0f, 4.145f, 8.891f),
+                b.newPoint(350.0, 0f, 0f, 0f, 0.5f, 0f, 0f, 0f, 4.145f, 8.891f),
+                b.newPoint(700.0, 0f, 0f, 0f, 0.5f, 0f, 0f, 0f, 4.145f, 8.891f)
+        );
+        float biasDrift = (Float) b.computeTiltDriftDeg.invoke(null, biasPts);
+        assertTrue("constantBiasStrippedFromDrift", biasDrift < 1e-4f);
+        float flat = (Float) b.computeFlatnessDeg.invoke(null, biasPts);
+        assertNear("flatness25deg", flat, 25.0f, 0.2f);
+        float slowDriftOnlyTremor = (Float) b.computeTremorBandRms.invoke(null, biasPts);
+        assertTrue("constantDriftHasZeroTremorBand", slowDriftOnlyTremor < 1e-4f);
+
+        // Non-constant postural sway produces real excursion
+        List<Object> swayPts = Arrays.asList(
+                b.newPoint(0.0, 0f, 0f, 0f, 2.0f, 0f, 0f, 0f, 4.145f, 8.891f),
+                b.newPoint(250.0, 0f, 0f, 0f, 2.0f, 0f, 0f, 0f, 4.145f, 8.891f),
+                b.newPoint(500.0, 0f, 0f, 0f, -2.0f, 0f, 0f, 0f, 4.145f, 8.891f),
+                b.newPoint(750.0, 0f, 0f, 0f, -2.0f, 0f, 0f, 0f, 4.145f, 8.891f)
+        );
+        float swayDrift = (Float) b.computeTiltDriftDeg.invoke(null, swayPts);
+        assertTrue("posturalSwayDriftNonZero", swayDrift >= 0.45f);
+
+        // 1. 1-hand living grip -> HUMAN_HAND, isHand = true
+        List<Object> oneHand = buildSyntheticTrace(
+                b, 34f, 1.15f, 1.80f, 0.05f, 0.08f,
+                1.42f, 0.52f, 4.10f, 0.41f, 0.25f, 1.85f, 280.0, 7.5f);
+        EnclaveContracts.HapticProbeResult oneHandRes = b.analyze(oneHand, 700.0, 1400, 1.2f, false, "1-hand");
+        assertEqObj("1handClass", oneHandRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
+        assertTrue("1handIsHand", oneHandRes.isHand);
+        assertNear("1handFlatness", oneHandRes.flatnessDeg, 34.0f, 0.5f);
+        assertTrue("1handTiltDrift", oneHandRes.restTiltDriftDeg >= 0.15f);
+        assertTrue("1handTremorBand", oneHandRes.tremorBandRms >= 0.60f);
+        assertTrue("1handZChatterLow", oneHandRes.zChatterRatio < 0.72f);
+        assertTrue("1handFlinchDetected", oneHandRes.flinchMs >= 1400 + 40 && oneHandRes.flinchMs <= 1400 + 520);
+        assertTrue("1handPostBuzzGyro", oneHandRes.postBuzzGyroRms >= 0.90f);
+
+        String calJson = b.pulseCalJson(oneHandRes);
+        assertTrue("pulseCalHasLabel", calJson.contains("\"label\":\"1-hand\""));
+        assertTrue("pulseCalHasClass", calJson.contains("\"class\":\"HUMAN_HAND\""));
+        assertTrue("pulseCalHasIsHand", calJson.contains("\"isHand\":true"));
+        assertTrue("pulseCalHasFields",
+                calJson.contains("\"tiltDrift\":") && calJson.contains("\"flatDeg\":")
+                        && calJson.contains("\"tremor\":") && calJson.contains("\"zChatter\":")
+                        && calJson.contains("\"decay\":") && calJson.contains("\"postGyro\":"));
+
+        // 2. 2-hand steady living grip (lower tremor ~0.55 deg/s, mild sway, held at 25 deg) -> HUMAN_HAND
+        List<Object> twoHands = buildSyntheticTrace(
+                b, 25f, 0.55f, 0.85f, 0.04f, 0.05f,
+                1.20f, 0.50f, 2.10f, 0.35f, 0.20f, 0.75f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult twoHandsRes = b.analyze(twoHands, 700.0, 1400, 1.0f, false, "2-hands");
+        assertEqObj("2handsClass", twoHandsRes.surfaceClass, EnclaveContracts.SurfaceClass.HUMAN_HAND);
+        assertTrue("2handsIsHand", twoHandsRes.isHand);
+        assertNear("2handsFlatness", twoHandsRes.flatnessDeg, 25.0f, 0.5f);
+        assertTrue("2handsTremorBand", twoHandsRes.tremorBandRms >= 0.30f);
+        assertTrue("2handsRestGyroReasonable", twoHandsRes.restGyroRms >= 0.45f && twoHandsRes.restGyroRms < 1.0f);
+
+        // 3. Soft fabric / pillow / silicone dummy (damped buzz 1.1, clean mag, low Z-chatter, ZERO tremor/drift) -> SOFT_FABRIC, isHand = false
+        List<Object> fabric = buildSyntheticTrace(
+                b, 1.0f, 0f, 0f, 0.08f, 0.015f,
+                1.10f, 0.48f, 0.80f, 0.25f, 0.14f, 0.08f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult fabricRes = b.analyze(fabric, 700.0, 1400, 0.8f, false, "fabric");
+        assertEqObj("fabricClass", fabricRes.surfaceClass, EnclaveContracts.SurfaceClass.SOFT_FABRIC);
+        assertFalse("fabricNotHand", fabricRes.isHand);
+        assertTrue("fabricZeroDrift", fabricRes.restTiltDriftDeg < 0.05f);
+        assertTrue("fabricTinyTremor", fabricRes.tremorBandRms < 0.15f);
+        assertTrue("fabricDampedBuzz", fabricRes.buzzRms < 2.2f);
+        assertTrue("fabricLowZChatter", fabricRes.zChatterRatio < 0.72f);
+
+        // 3b. Tilted rocking pillow (24 deg tilt, slow 1.2 Hz settle sway, ZERO 9 Hz physiological tremor) -> STILL SOFT_FABRIC!
+        List<Object> tiltedPillow = buildSyntheticTrace(
+                b, 24.0f, 0f, 0.65f, 0.05f, 0.015f,
+                1.15f, 0.45f, 0.90f, 0.26f, 0.14f, 0.08f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult pillowRes = b.analyze(tiltedPillow, 700.0, 1400, 0.7f, false, "fabric-tilted");
+        assertEqObj("tiltedPillowClass", pillowRes.surfaceClass, EnclaveContracts.SurfaceClass.SOFT_FABRIC);
+        assertFalse("tiltedPillowNotHand", pillowRes.isHand);
+        assertTrue("tiltedPillowLowTremorBand", pillowRes.tremorBandRms < 0.30f);
+
+        // 4. Ferromagnetic steel (high buzz RMS, high Z-chatter, zero tremor, magAnomaly = true) -> MAGNETIC_METAL, isHand = false
+        List<Object> steel = buildSyntheticTrace(
+                b, 0.5f, 0f, 0f, 0.06f, 0.01f,
+                7.20f, 0.90f, 3.80f, 2.40f, 1.20f, 0.07f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult steelRes = b.analyze(steel, 700.0, 1400, 42.0f, true, "steel");
+        assertEqObj("steelClass", steelRes.surfaceClass, EnclaveContracts.SurfaceClass.MAGNETIC_METAL);
+        assertFalse("steelNotHand", steelRes.isHand);
+        assertTrue("steelHighZChatter", steelRes.zChatterRatio > 0.80f);
+
+        // 5. Plastic / cardboard (higher buzz RMS / hollow decay, zero tremor, clean mag) -> RIGID_SURFACE, isHand = false
+        List<Object> cardboard = buildSyntheticTrace(
+                b, 0.5f, 0f, 0f, 0.07f, 0.015f,
+                4.50f, 0.82f, 2.90f, 2.10f, 1.75f, 0.08f, -1.0, 0f);
+        EnclaveContracts.HapticProbeResult cardboardRes = b.analyze(cardboard, 700.0, 1400, 1.1f, false, "cardboard");
+        assertEqObj("cardboardClass", cardboardRes.surfaceClass, EnclaveContracts.SurfaceClass.RIGID_SURFACE);
+        assertFalse("cardboardNotHand", cardboardRes.isHand);
+        assertTrue("cardboardHollowDecay", cardboardRes.decayRatio > 0.30f);
+
+        // 6. Strong Check anti-fabric axis verification via SensorEngine.evaluateStrongAxes
+        Field physicalField = b.evaluateStrongAxes.getReturnType().getDeclaredField("physicalAxis");
+        Field reflexField = b.evaluateStrongAxes.getReturnType().getDeclaredField("reflexAxis");
+        Field passField = b.evaluateStrongAxes.getReturnType().getDeclaredField("pass");
+        physicalField.setAccessible(true);
+        reflexField.setAccessible(true);
+        passField.setAccessible(true);
+
+        Object fabricStrong = b.evaluateStrongAxes.invoke(null, 0.08f, 0.02f, 1.0f, 0.08f, 0, false, false);
+        assertEqObj("strongFabricPhysicalFail", physicalField.get(fabricStrong), "fail");
+        assertEqObj("strongFabricReflexFail", reflexField.get(fabricStrong), "fail");
+        assertFalse("strongFabricPassFalse", (Boolean) passField.get(fabricStrong));
+
+        Object twoHandStrong = b.evaluateStrongAxes.invoke(null, 0.52f, 0.35f, 25.0f, 0.35f, 2, true, false);
+        assertEqObj("strong2HandPhysicalPass", physicalField.get(twoHandStrong), "pass");
+        assertEqObj("strong2HandReflexPass", reflexField.get(twoHandStrong), "pass");
+        assertTrue("strong2HandPassTrue", (Boolean) passField.get(twoHandStrong));
+
+        Object metalHandStrong = b.evaluateStrongAxes.invoke(null, 0.90f, 0.50f, 30.0f, 0.60f, 3, true, true);
+        assertEqObj("strongMetalPhysicalFail", physicalField.get(metalHandStrong), "fail");
+        assertFalse("strongMetalPassFalse", (Boolean) passField.get(metalHandStrong));
+    }
+
+    public static void main(String[] args) throws Exception {
         testRmsAndUnits();
         testMagnetometerCalibrationAndClassification();
         testDampingAndPostBuzzFlinch();
         testHandClassificationWaveAndStrongAxes();
-        System.out.println("SensorMathTest: all RMS, magnetometer, damping, flinch, wave, and strong-axis assertions passed.");
+        testMaterialAndAntiFabricPhysics();
+        System.out.println("SensorMathTest: all RMS, magnetometer, damping, flinch, wave, strong-axis, and anti-fabric physics assertions passed.");
     }
 }
