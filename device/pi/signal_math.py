@@ -31,6 +31,11 @@ GAZE_SHIFT_THRESHOLD = 0.12
 GAZE_BASELINE_MS = 400
 GAZE_MIN_MS = 120
 
+# Hand flinch on the gyroscope, in degrees a second (the same numbers as the ESP32 firmware).
+FLINCH_MIN_DPS = 6.0
+FLINCH_FACTOR = 4.0
+FLINCH_REST_MS = 1000
+
 
 @dataclass
 class PulseReading:
@@ -97,7 +102,7 @@ def analyse_pulse(t_ms, v) -> PulseReading:
     cv = float(np.std(intervals, ddof=1) / mean_iv) if intervals.size > 1 and mean_iv > 0 else 0.0
     r = PulseReading(False, "", bpm, rmssd, cv, snr, beats)
 
-    if snr < MIN_SNR:
+    if snr < MIN_SNR or snr - cv < 0.35:
         r.reason = "No steady rhythm in the signal"
     elif len(beats) < MIN_BEATS:
         r.reason = "Too few beats"
@@ -178,3 +183,24 @@ def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str) -> tuple[float | Non
         if abs(moved) >= GAZE_SHIFT_THRESHOLD:
             return d, (moved > 0 if side == "R" else moved < 0)
     return None, False
+
+
+def flinch_latency(t_ms, motion, stimulus_ms: float) -> float | None:
+    """Delay of a sudden hand movement after the stimulus; None when the hand stayed as it was.
+
+    The movement must be several times larger than the hand's own movement in the second
+    before, so a hand that shakes all the time does not count as reacting.
+    """
+    before = [m for t, m in zip(t_ms, motion) if stimulus_ms - FLINCH_REST_MS <= t < stimulus_ms]
+    if not before:
+        return None
+    threshold = max(FLINCH_MIN_DPS, FLINCH_FACTOR * float(np.mean(before)))
+    for t, m in zip(t_ms, motion):
+        d = t - stimulus_ms
+        if d < REACTION_MIN_MS:
+            continue
+        if d > REACTION_MAX_MS:
+            break
+        if m > threshold:
+            return d
+    return None

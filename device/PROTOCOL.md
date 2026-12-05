@@ -15,12 +15,12 @@ USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser sid
 
 | Message | Meaning |
 |---|---|
-| `{"type":"hello","id":"pulse-pi-01","fw":"0.2","pulse":true,"gyro":true,"touch":false,"camera":true,"ir":true,"leds":true}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen always labels it as simulated. |
-| `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi forwards contact samples or camera frames while a check runs. `t` = device clock in ms, `p` = pulse value, `m` = gyro motion magnitude (0 when there is no gyroscope). For display only. |
+| `{"type":"hello","id":"pulse-pi-01","fw":"0.2","pulse":true,"gyro":true,"touch":false,"camera":true,"ir":true,"leds":true,"finger":true}` | Answer to `hello`: which sensors this device has (`"finger":true` when a TCRT5000 finger-in-place detector is attached). `"sim":true` marks a stand-in with a scripted body; the screen always labels it as simulated. |
+| `{"type":"s","t":12345,"p":50123,"m":0.02,"f":1,"p2":412}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi forwards contact samples or camera frames while a check runs. `t` = device clock in ms, `p` = pulse value, `m` = hand rotation speed in deg/s (0 when there is no gyroscope), `f` = 1 when a finger is on the pulse sensor, 0 when not (absent without finger detector), `p2` = raw reading of the second infrared pulse sensor (absent when none). For display only. |
 | `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R` (and its own GPIO LEDs/flash when wired). The browser flashes that half of the screen and beeps at once. |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, sent only after authentication. Stays on the local link and is never sent to the server. |
-| `{"type":"verdict","nonce":"<32 hex>","ctx":"<64 hex or empty>","deviceId":"pulse-pi-01","pass":true,"score":92,"bpm":71,"reactions":3,"axes":{"cardio":"pass","reflex":"pass","physical":"pass","stimulusLocked":true},"sig":"<64 hex>"}` | The device's 3-axis decision and its per-device HMAC signature. Ends the check. |
+| `{"type":"verdict","nonce":"<32 hex>","ctx":"<64 hex or empty>","deviceId":"pulse-pi-01","pass":true,"score":92,"bpm":71,"reactions":3,"finger":true,"bpm2":72,"agree":true,"axes":{"cardio":"pass","reflex":"pass","physical":"pass","stimulusLocked":true},"sig":"<64 hex>"}` | The device's 3-axis decision and its per-device HMAC signature. Optional explanatory fields (not signed): `"finger"` (whether the finger stayed on the sensor), `"bpm2"` (second IR pulse BPM), `"agree"` (true when both pulse rates are within 8 BPM). Ends the check. |
 
 ## Rules the device must keep
 

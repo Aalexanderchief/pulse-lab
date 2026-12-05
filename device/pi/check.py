@@ -15,35 +15,31 @@ from typing import Awaitable, Callable, Protocol
 
 import signal_math as sm
 
-STIMULI = 3  # fixed on the device; a count sent by the browser is never read
-BASELINE_MS = 5_000
-GAP_MIN_MS = 1_800
-GAP_MAX_MS = 2_800
-TAIL_MS = 1_200
+STIMULI = 3  # hardcoded on device; browser cannot override stimulus count
+BASELINE_MS = 12_000
+GAP_MIN_MS = 3_500
+GAP_MAX_MS = 7_000
+TAIL_MS = 2_000
 MIN_REACTIONS = 2
+FINGER_GRACE_MS = 3_000  # time to settle the finger after the check starts
+FINGER_GAP_MS = 500  # a finger gone for longer than this has left
+IR_AGREE_BPM = 8  # the two pulse readings agree when they are this close
 TICK_MS = 20
-PREWARM_MS = 7_000  # how much from before "start" may help the pulse reading
-PULSE_WINDOW_MS = 12_000
 
-NONCE_RE = re.compile(r"[0-9a-f]{32}")
-CTX_RE = re.compile(r"(?:[0-9a-f]{64})?")
-DEVICE_ID_RE = re.compile(r"[a-zA-Z0-9._-]{1,64}")
+_HEX32 = re.compile(r"^[0-9a-f]{32}$")
+_HEX64_OR_EMPTY = re.compile(r"^([0-9a-f]{64})?$")
+_SAFE_ID = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 
 
-def valid_start(nonce: object, ctx: object) -> bool:
-    """Only the server's own shapes are ever signed, so no '|' can move a field boundary."""
-    return (
-        isinstance(nonce, str)
-        and isinstance(ctx, str)
-        and NONCE_RE.fullmatch(nonce) is not None
-        and CTX_RE.fullmatch(ctx) is not None
-    )
-
-
-def parse_start(message: dict) -> tuple[str, str] | None:
-    """(nonce, ctx) from a "start" command, or None. Every other field, "n" included, is ignored."""
-    nonce, ctx = message.get("nonce"), message.get("ctx", "")
-    return (nonce, ctx) if valid_start(nonce, ctx) else None
+def parse_start(m: dict) -> tuple[str, str] | None:
+    """Validate (nonce, ctx) from a start command; returns None on malformed/injection input."""
+    nonce = m.get("nonce")
+    ctx = m.get("ctx", "")
+    if not isinstance(nonce, str) or not _HEX32.match(nonce):
+        return None
+    if not isinstance(ctx, str) or not _HEX64_OR_EMPTY.match(ctx):
+        return None
+    return nonce, ctx
 
 
 @dataclass
@@ -66,8 +62,20 @@ class Body(Protocol):
         """Frames seen since the last call."""
         ...
 
-    def pulse_samples(self) -> list[tuple[float, float, float]]:
-        """(time, pulse, gyro motion) from a contact sensor since the last call; empty when there is none."""
+    def pulse_samples(self) -> list[tuple[float, float]]:
+        """(time, value) from a contact pulse sensor since the last call; empty when there is none."""
+        ...
+
+    def motion_samples(self) -> list[tuple[float, float]]:
+        """(time, degrees a second) from a gyroscope under the hand since the last call; empty when there is none."""
+        ...
+
+    def ir_samples(self) -> list[tuple[float, float]]:
+        """(time, value) from a second, infrared pulse sensor since the last call; empty when there is none."""
+        ...
+
+    def finger_samples(self) -> list[tuple[float, bool]]:
+        """(time, finger on the sensor) from a finger detector since the last call; empty when there is none."""
         ...
 
     def stimulus(self, index: int, side: str) -> None:
@@ -76,25 +84,23 @@ class Body(Protocol):
 
 
 def sign(key: str, nonce: str, ctx: str, device_id: str, passed: bool, score: int) -> str:
-    """HMAC-SHA256 over '<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>', as 64 hex characters.
-
-    `key` is this device's own key, HMAC-SHA256(DEVICE_MASTER_KEY, deviceId) in hex, never the master key.
-    """
+    """HMAC-SHA256 over '<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>', as 64 hex characters."""
+    if not _HEX32.match(nonce) or not _HEX64_OR_EMPTY.match(ctx) or not _SAFE_ID.match(device_id):
+        raise ValueError("Refusing to sign malformed nonce, ctx, or device_id")
     message = f"{nonce}|{ctx}|{device_id}|{1 if passed else 0}|{score}".encode()
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
 @dataclass
 class Check:
-    """One check. Make a new one for each "start"."""
-
     key: str
-    device_id: str
     body: Body
     send: Callable[[dict], Awaitable[None]]
     now_ms: Callable[[], float]
     sleep: Callable[[float], Awaitable[None]]
+    device_id: str = "pulse-pi-01"
     require_pulse: bool = True
+    require_ir_agreement: bool = False
     random_ms: Callable[[int, int], int] = lambda lo, hi: lo + secrets.randbelow(hi - lo + 1)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
 
@@ -104,27 +110,28 @@ class Check:
     _rgb: tuple[list[float], list[float], list[float]] = field(default_factory=lambda: ([], [], []))
     _sensor_t: list[float] = field(default_factory=list)
     _sensor_v: list[float] = field(default_factory=list)
+    _motion_t: list[float] = field(default_factory=list)
+    _motion_v: list[float] = field(default_factory=list)
+    _finger: list[tuple[float, bool]] = field(default_factory=list)
+    _ir_t: list[float] = field(default_factory=list)
+    _ir_v: list[float] = field(default_factory=list)
 
     async def run(self, nonce: str, ctx: str = "") -> dict:
-        if not valid_start(nonce, ctx):
-            raise ValueError("nonce or ctx has the wrong shape")
-        if not DEVICE_ID_RE.fullmatch(self.device_id):
-            raise ValueError("device id has the wrong shape")
+        if not _HEX32.match(nonce) or not _HEX64_OR_EMPTY.match(ctx) or not _SAFE_ID.match(self.device_id):
+            raise ValueError("Invalid nonce, ctx, or device_id")
         start = self.now_ms()
-        # What the sensors saw just before "start" helps the pulse reading only; it is not sent on.
-        await self._collect(since=start - PREWARM_MS, forward=False)
-        # The moments and the sides are chosen here, on the device, and nowhere else.
+        # The moments, sides, and count (STIMULI=3) are chosen here, on the device, and nowhere else.
         at = start + BASELINE_MS
         plan: list[tuple[float, str]] = []
         for _ in range(STIMULI):
             plan.append((at, self.random_side()))
             at += self.random_ms(GAP_MIN_MS, GAP_MAX_MS)
-        end = plan[-1][0] + sm.REACTION_MAX_MS + TAIL_MS
+        end = plan[-1][0] + sm.REACTION_MAX_MS + TAIL_MS if plan else start + BASELINE_MS
 
         fired: list[tuple[float, str]] = []
         reported = 0
         while self.now_ms() < end:
-            await self._collect(since=start - PREWARM_MS)
+            await self._collect()
             now = self.now_ms()
             if len(fired) < len(plan) and now >= plan[len(fired)][0]:
                 index, side = len(fired), plan[len(fired)][1]
@@ -138,51 +145,73 @@ class Check:
                     await self.send({"type": "react", "i": reported, "ms": round(ms)})
                 reported += 1
             await self.sleep(TICK_MS / 1000)
-        await self._collect(since=start - PREWARM_MS)
+        await self._collect()
 
-        pulse = self._pulse(fired[0][0] if fired else self.now_ms())
+        first_stimulus = fired[0][0] if fired else self.now_ms()
+        pulse = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
-        axes = self._axes(pulse, reactions)
-        passed_axes = sum(1 for name in ("cardio", "reflex", "physical") if axes[name] == "pass")
-        passed = passed_axes >= 2 and axes["stimulusLocked"]
-        if not self.require_pulse:
-            passed = axes["reflex"] == "pass"
-        # The same points as web/src/signal/verdict.ts, without its heart-rate-jump bonus.
-        score = round(
-            {"pass": 45, "warn": 15}.get(axes["cardio"], 0)
-            + 35 * reactions / STIMULI
-            + (15 if axes["physical"] == "pass" else 0)
+        needed = min(MIN_REACTIONS, len(fired))
+        # A pulse only counts when the finger stayed on the sensor for the whole check.
+        finger_stayed = self._finger_stayed(start)
+        pulse_counts = pulse.present and finger_stayed is not False
+        # A second pulse reading in infrared, on another finger, should show the same heart.
+        infrared = self._recent_pulse(self._ir_t, self._ir_v) if self._ir_t else None
+        agree = bool(
+            infrared and pulse.present and infrared.present and abs(pulse.bpm - infrared.bpm) <= IR_AGREE_BPM
         )
-        return {
+        if self.require_ir_agreement and not agree:
+            pulse_counts = False
+        passed = (pulse_counts or not self.require_pulse) and reactions >= needed
+        score = round((50 if pulse_counts else 0) + (40 * reactions / len(fired) if fired else 0))
+        axes = {
+            "cardio": "pass" if pulse_counts else "fail",
+            "reflex": "pass" if reactions >= needed else "fail",
+            "physical": "pass" if (finger_stayed is True or agree) else ("fail" if finger_stayed is False else "na"),
+            "stimulusLocked": reactions >= needed,
+        }
+        verdict = {
             "type": "verdict",
             "nonce": nonce,
             "ctx": ctx,
             "deviceId": self.device_id,
             "pass": passed,
             "score": score,
-            "bpm": round(pulse.bpm) if axes["cardio"] != "fail" else 0,
+            "bpm": round(pulse.bpm) if pulse_counts else 0,
             "reactions": reactions,
             "axes": axes,
             "sig": sign(self.key, nonce, ctx, self.device_id, passed, score),
         }
+        if finger_stayed is not None:
+            verdict["finger"] = finger_stayed
+        if infrared is not None:
+            verdict["bpm2"] = round(infrared.bpm) if infrared.present else 0
+            verdict["agree"] = agree
+        return verdict
 
     @staticmethod
-    def _axes(pulse: sm.PulseReading, reactions: int) -> dict:
-        cardio = "pass" if pulse.present else "warn" if pulse.rhythm == "regular" else "fail"
-        reflex = "pass" if reactions >= MIN_REACTIONS else "fail"
-        # "physical" stays "na": there is no IR or calibrated gyroscope check yet, and the pulse
-        # sensor's signal already counts under "cardio". Only a reaction locks to a stimulus.
-        return {"cardio": cardio, "reflex": reflex, "physical": "na", "stimulusLocked": reflex == "pass"}
+    def _recent_pulse(t: list[float], v: list[float]) -> sm.PulseReading:
+        """The pulse in the latest 12 s of a contact sensor's samples."""
+        keep = [i for i, at in enumerate(t) if at >= t[-1] - 12_000]
+        return sm.analyse_pulse([t[i] for i in keep], [v[i] for i in keep])
 
-    async def _collect(self, since: float, forward: bool = True) -> None:
-        samples = [x for x in self.body.pulse_samples() if x[0] >= since]
-        for t, v, motion in samples:
-            self._sensor_t.append(t)
-            self._sensor_v.append(v)
-            if forward:
-                await self.send({"type": "s", "t": round(t), "p": round(v, 3), "m": round(motion, 4)})
+    def _finger_stayed(self, start_ms: float) -> bool | None:
+        """True when the finger was on the sensor throughout; None when there is no finger detector."""
+        if not self._finger:
+            return None
+        off_since: float | None = None
+        for t, on in self._finger:
+            if on:
+                off_since = None
+                continue
+            if off_since is None:
+                off_since = t
+            if t - start_ms > FINGER_GRACE_MS and t - off_since > FINGER_GAP_MS:
+                return False
+        return True
+
+    async def _collect(self) -> None:
         for f in self.body.frames():
-            if not f.found or f.t < since:
+            if not f.found:
                 continue
             self._t.append(f.t)
             self._blink.append(f.blink)
@@ -190,25 +219,37 @@ class Check:
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
-            # One trace on the screen: the face's colour only when no contact sensor is talking.
-            if forward and not self._sensor_t:
-                await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
+            sample = {"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0}
+            if self._finger:
+                sample["f"] = 1 if self._finger[-1][1] else 0
+            await self.send(sample)
+        for t, v in self.body.pulse_samples():
+            self._sensor_t.append(t)
+            self._sensor_v.append(v)
+        for t, v in self.body.motion_samples():
+            self._motion_t.append(t)
+            self._motion_v.append(v)
+        self._finger.extend(self.body.finger_samples())
+        for t, v in self.body.ir_samples():
+            self._ir_t.append(t)
+            self._ir_v.append(v)
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
-        """Delay of a blink, or of an eye movement toward the stimulus side; None when neither came."""
+        """Delay of a blink, an eye movement toward the stimulus side, or a hand flinch; None when none came."""
         blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
         if blink is not None:
             return blink
         delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side)
-        return delay if toward else None
+        if toward:
+            return delay
+        return sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
 
-    def _pulse(self, first_stimulus_ms: float) -> sm.PulseReading:
+    def _pulse(self, start_ms: float, first_stimulus_ms: float) -> sm.PulseReading:
         if self._sensor_t:
             # A contact sensor is not disturbed by the flash, so the latest 12 s are used.
-            keep = [i for i, t in enumerate(self._sensor_t) if t >= self._sensor_t[-1] - PULSE_WINDOW_MS]
-            return sm.analyse_pulse([self._sensor_t[i] for i in keep], [self._sensor_v[i] for i in keep])
+            return self._recent_pulse(self._sensor_t, self._sensor_v)
         # The face's colour is disturbed by the flash, so only the calm stretch before it counts.
-        calm = [i for i, t in enumerate(self._t) if first_stimulus_ms - PULSE_WINDOW_MS <= t <= first_stimulus_ms]
+        calm = [i for i, t in enumerate(self._t) if start_ms <= t <= first_stimulus_ms]
         if len(calm) < 2:
             return sm.PulseReading(False, "No face seen")
         t, v = sm.skin_pulse(

@@ -4,28 +4,59 @@ The strong check's hardware. It measures the body itself, picks the stimulus mom
 decides, and signs its verdict with a key the browser never sees. Messages: `PROTOCOL.md`.
 
 ```
-USB camera ──> Raspberry Pi ──(Wi-Fi or cable, WebSocket)──> the check screen on the laptop
-                    ^
-pulse sensor ──> ESP32 ──(USB)        optional: lamps and buzzer on the Pi's pins
+   head unit (Pi 5 behind it)
+   [LED left] ───── USB camera ───── [LED right]      about 30 cm apart, paper over each LED
+                      buzzer
+                        │ USB                          Pi ──(Wi-Fi, WebSocket)──> check screen on the laptop
+   hand unit (ESP32): fingertip on the pulse sensor, hand resting on the MPU6050
 ```
+
+Build the hand unit first: it is also the fallback device if the Pi path fails.
+
+## Wiring
+
+| Part | Pin | Goes to |
+|---|---|---|
+| Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
+| Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
+| MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
+| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
+| Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
+| LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
+| Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
+
+Each white LED needs a transistor, because it wants about 3.2 V and more current than a Pi pin gives:
+
+```
+Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long leg
+          emitter ── GND                   LED short leg ── collector
+```
+
+Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
+react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
+
+The TCRT5000 sits right beside the pulse sensor, facing the same fingertip. Turn the small
+screw on its board until its light comes on with a finger over it and goes off without. If a
+check then says the finger left while it did not, the board's output is the other way round:
+flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
+`PIN_FINGER` to -1**, or every check fails on "the finger left".
+
+**Second pulse reading, in infrared.** GPIO 35 is streamed as `p2` in every sample line. With a
+finger resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through
+the fingertip), watch `p2` in `pio device monitor`: it should rise and fall about once a second,
+by more than a few counts. The device finds beats in it and reports `bpm2` and `agree` in the
+verdict; the screen shows them. By default this is **reported only**. Once the signal is proven
+on several people, make it count: `REQUIRE_IR_AGREEMENT = true` in `esp32/src/main.cpp`, or
+`--require-ir-agreement` on the Pi.
+
+The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
+hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
 
 - **Raspberry Pi (`pi/`)**: the trusted part. The camera plugs into it, so the picture never
   passes through software an attacker controls. It reads blinks, eye movements and the face's
   pulse, and signs.
 - **ESP32 (`esp32/`)**: reads the analog pulse sensor and streams it to the Pi over USB. On its
   own (no Pi) it can also run a simpler signed check: pulse plus a button press after its lamp flashes.
-
-## Device keys
-
-Each device holds only its own key, `HMAC-SHA256(DEVICE_MASTER_KEY, deviceId)` in hex. Never put the
-master key on a device. Make a device's key on a trusted machine that has the master key set:
-
-```
-node -e "console.log(require('crypto').createHmac('sha256', process.env.DEVICE_MASTER_KEY).update(process.argv[1]).digest('hex'))" pulse-pi-01
-```
-
-The ids are `pulse-pi-01` (Pi, or its `--id`), `pulse-esp-01` (ESP32 alone) and `pulse-fake`.
-A server with no `DEVICE_MASTER_KEY` uses `DEVICE_KEY` as it is; then give the devices that same value.
 
 ## Raspberry Pi
 
@@ -35,20 +66,14 @@ Needs Raspberry Pi OS 64-bit and Python 3.9 to 3.12.
 cd device/pi
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-echo "DEVICE_KEY=this-device-key" > ../secrets.env     # git-ignored, see "Device keys"
-echo "PAIRING_TOKEN=pick-a-token" >> ../secrets.env    # else a random one is printed at each start
+echo "DEVICE_KEY=the-same-key-as-the-server" > ../secrets.env     # git-ignored
 python pulse_device.py                         # camera only
-python pulse_device.py --sensor /dev/ttyUSB0   # with the ESP32 pulse sensor
+python pulse_device.py --sensor /dev/ttyUSB0   # with the hand unit (pulse sensor and gyroscope)
 python pulse_device.py --gpio 17,27,22         # with left lamp, right lamp, buzzer on those pins
 ```
 
-The service accepts only pages from `http://localhost:5173`, `http://127.0.0.1:5173` and
-`http://localhost:4173` (change with `--allowed-origins`), and only one screen at a time. Nothing,
-the camera picture included, is sent until the screen gives the pairing token (`--pairing-token`,
-`PAIRING_TOKEN`). The link is plain `ws://`, so use a network you trust.
-
 Then on the laptop open the app **from http://localhost** (`npm run dev` in `web/`), choose
-Strong check, type `ws://<the Pi's address>:8765` enter the pairing token and press "Connect over the network". A page
+Strong check, type `ws://<the Pi's address>:8765` and press "Connect over the network". A page
 on https cannot open a link to a device on the local network, so the deployed site cannot be
 used for this; set `VITE_API_BASE=https://<the deployed site>` in `web/.env.local` if the
 verdict should still be verified by the deployed server.
@@ -56,10 +81,6 @@ verdict should still be verified by the deployed server.
 **First thing to check on the Pi:** `pip install mediapipe` must succeed and the service must
 keep up (it prints nothing while healthy; watch the picture on the check screen). If the face
 tracker does not install on this Pi, tell the team at once: the fallback is the ESP32-only device.
-
-A check takes about 12 s: 3 stimuli (always 3) after a 5 s baseline. It passes with a pulse and at
-least 2 reactions. The "physical" axis is always `na` (no IR or gyroscope check exists yet), so a
-flat rhythm (`warn`, e.g. a pacemaker) cannot pass on this hardware.
 
 `--pulse-optional` passes on reactions alone. If you use it, do not say on stage that this
 device reads a pulse.
@@ -69,7 +90,7 @@ device reads a pulse.
 ```
 python fake_device.py --port 8765          # a scripted living person
 python fake_device.py --port 8765 --dead   # no pulse, no reactions: signs a failed verdict
-python -m unittest                         # the check logic on a virtual clock (pytest works too)
+python -m pytest -q                        # the check logic on a virtual clock (pip install pytest)
 ```
 
 The fake runs the real check and the real signing in front of a scripted body, and the screen
@@ -82,7 +103,7 @@ Tape the sensor to a fingertip with light, steady pressure and cover the back of
 
 ```
 cd device/esp32
-cp include/secrets.example.h include/secrets.h     # then set DEVICE_KEY to the key for pulse-esp-01
+cp include/secrets.example.h include/secrets.h     # then set DEVICE_KEY in it
 pio run -t upload
 pio device monitor        # a line of {"type":"s",...} about 50 times a second
 ```
@@ -91,22 +112,19 @@ For an ESP32-S3 change `board` in `platformio.ini` and check the pin numbers at 
 `src/main.cpp` (the on-board lamp and the BOOT button differ between boards).
 
 Used alone: in the app choose Strong check and "Connect over USB" (Chrome or Edge). When the
-board's lamp flashes, press the BOOT button. That press is deliberate, not a reflex: it proves
-a hand is at the device, and the pulse proves the hand is alive. Say it that way on stage.
-A press counts from 60 to 700 ms after the flash. If no pulse is found with a finger on the sensor,
-tune `NOISE_FLOOR`, `ENVELOPE_MAX` and `RAIL_MARGIN` at the top of `src/main.cpp`.
+board's lamp flashes, press the BOOT button, or with the MPU6050 fitted just keep the hand
+resting on it: a flinch counts. The press is deliberate, not a reflex: it proves a hand is at
+the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-05
 
-- The check logic and signing are tested with the scripted body (13 tests). The browser has not
-  been run against this version of the device code.
-- `pulse_device.py` has **never run on a Pi** or with a camera. Its origin, token and single-screen
-  rules and its serial parser were tried once with the camera libraries stubbed out.
-- In 500 simulated faces with drifting light and no pulse, 8 were read as having one
-  (`MIN_SNR = 0.32`). A pass still needs the reactions too.
-- The flat-rhythm `warn` is unreliable: timing jitter alone usually lifts a perfectly regular
-  signal over the 2 ms limit, so it reads as `pass`.
-- The ESP32 firmware has **not been compiled for the board** since this change and has **never run
-  on one**. It was built and run on a PC against a stand-in for Arduino, with a synthetic signal;
-  its signing matches the server's (`esp32/test/test_hmac.cpp`).
-- The web app must send the pairing token in `hello` before it can talk to the Pi.
+- The check logic, signing and the network link are tested with the scripted body (15 tests; one
+  full run through the browser, accepted by the server).
+- `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
+  when it was written.
+- The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
+  against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
+  the beat detection, the button timing and the flinch thresholds are untested against real
+  sensors. **Whether a flash and a beep make a resting hand flinch enough to measure is not known:**
+  try it on a few people and adjust `FLINCH_MIN_DPS` and `FLINCH_FACTOR` (the same numbers are in
+  `esp32/src/main.cpp` and `pi/signal_math.py`).

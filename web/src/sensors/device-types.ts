@@ -13,6 +13,8 @@ export interface DeviceHello {
   ir?: boolean
   /** True when physical hardware stimulus LEDs / flash are attached. */
   leds?: boolean
+  /** True when the device can tell whether a finger is on its pulse sensor (TCRT5000). */
+  finger?: boolean
   /** True when the device is a stand-in with a scripted body (device/pi/fake_device.py or Virtual Enclave). */
   sim?: boolean
 }
@@ -25,12 +27,19 @@ export interface DeviceVerdict {
   score: number
   bpm: number
   reactions: number
+  /** Heart rate from a second infrared pulse sensor (0 = none found); absent when none is attached. */
+  bpm2?: number
+  /** True when both pulse readings agree within 8 BPM. */
+  agree?: boolean
+  /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
+  finger?: boolean
   axes?: AxesSummary
   sig: string
 }
 
 export interface DeviceHandlers {
-  onSample?(deviceMs: number, pulse: number, motion: number): void
+  /** `finger` is undefined when the device has no finger detector. */
+  onSample?(deviceMs: number, pulse: number, motion: number, finger?: boolean): void
   onStimulus?(index: number, side: Side, deviceMs: number): void
   onReaction?(index: number, ms: number): void
   onAxes?(axes: AxesSummary): void

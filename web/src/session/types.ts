@@ -48,6 +48,8 @@ export interface Snapshot {
   /** 0 to 1 through the run. */
   progress: number
   faceFound: boolean
+  /** Whether a finger is on the device's pulse sensor (TCRT5000); null when the device cannot tell. */
+  fingerOn: boolean | null
   framesAnalysed: number
   pulse: PulseReading | null
   axes: AxesSummary | null
@@ -109,6 +111,7 @@ export const IDLE: Snapshot = {
   message: '',
   progress: 0,
   faceFound: false,
+  fingerOn: null,
   framesAnalysed: 0,
   pulse: null,
   axes: null,

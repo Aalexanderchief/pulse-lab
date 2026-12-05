@@ -572,6 +572,9 @@ export function Verify() {
             ) : (
               s.phase !== 'idle' && <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
             )}
+            {strong && s.fingerOn !== null && (
+              <span className={`tag ${s.fingerOn ? 'tag-ok' : 'tag-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
+            )}
             {attack !== 'none' && <span className="tag tag-warn">Simulated attack</span>}
             {usingVirtual && <span className="tag tag-warn">Simulated hardware enclave</span>}
             {strong && realDevice?.simulated && <span className="tag tag-warn">Simulated device</span>}

@@ -4,106 +4,114 @@
 //   1. Sensor hub: it always streams pulse samples, so a Raspberry Pi can read them.
 //   2. Stand-alone device: on "start" it runs a check itself, decides and signs.
 //
-// secrets.h holds DEVICE_KEY: this device's own key, HMAC-SHA256(DEVICE_MASTER_KEY, "pulse-esp-01")
-// in hex, never the master key itself.
-//
 // Wiring: pulse sensor signal -> GPIO 34, sensor + -> 3V3 (never 5 V), sensor - -> GND.
+//         MPU6050 SDA -> GPIO 21, SCL -> GPIO 22, VCC -> 3V3, GND -> GND (optional; found at start-up).
+// With the MPU6050 under the resting hand, a flinch after the flash counts as a reaction too.
+//         TCRT5000 D0 -> GPIO 27, A0 -> GPIO 35, VCC -> 3V3, GND -> GND.
+// GPIO 35 is a second pulse reading in infrared, streamed as "p2". Its heart rate goes into the
+// verdict as "bpm2" with "agree" (within 8 beats a minute of the first sensor). It only decides
+// the verdict when REQUIRE_IR_AGREEMENT is true; leave that false until the signal is proven.
+// The TCRT5000 sits beside the pulse sensor and tells the device a finger is really there.
+// If it is NOT fitted, set PIN_FINGER to -1, or every check fails on "the finger left".
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
 // flashes. That is a deliberate press, so it proves a hand is here, not a reflex. Say so on stage.
 
 #include <Arduino.h>
+#include <Wire.h>
 #include <esp_random.h>
 
 #include "hmac_sha256.h"
-#include "secrets.h" // DEVICE_KEY (the per-device key); copy include/secrets.example.h to include/secrets.h
+#include "secrets.h" // DEVICE_KEY; copy include/secrets.example.h to include/secrets.h
 
 static const char *DEVICE_ID = "pulse-esp-01";
 static const int PIN_PULSE = 34;
 static const int PIN_BUTTON = 0; // BOOT button, pressed = LOW
 static const int PIN_LAMP = 2;   // on-board lamp on most dev boards
 static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
+static const int PIN_SDA = 21;
+static const int PIN_SCL = 22;
+static const uint8_t MPU_ADDR = 0x68;
+static const int PIN_PULSE_IR = 35;          // infrared detector's analog output; -1 when not fitted
+static const bool REQUIRE_IR_AGREEMENT = false; // true: no pass unless both pulse readings agree
+static const int IR_AGREE_BPM = 8;
+static const int PIN_FINGER = 27;            // TCRT5000 D0; -1 when not fitted
+static const bool FINGER_ACTIVE_LOW = true;  // most boards pull D0 low when something is close
+static const uint32_t FINGER_GRACE_MS = 3000; // time to settle the finger after the check starts
+static const uint32_t FINGER_GAP_MS = 500;    // a finger gone for longer than this has left
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
-static const int STIMULI = 3; // fixed on the device; a count sent by the browser is never read
-static const uint32_t BASELINE_MS = 5000;
-static const uint32_t GAP_MIN_MS = 1800;
-static const uint32_t GAP_MAX_MS = 2800;
-static const uint32_t REACT_MIN_MS = 60;
-static const uint32_t REACT_MAX_MS = 700;
-static const uint32_t TAIL_MS = 1200;
+static const uint32_t BASELINE_MS = 12000;
+static const uint32_t GAP_MIN_MS = 3500;
+static const uint32_t GAP_MAX_MS = 7000;
+static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
+static const uint32_t REACT_MAX_MS = 800;
+static const uint32_t TAIL_MS = 2000;
+// A flinch is a reflex, so it may come sooner than a deliberate press.
+static const uint32_t FLINCH_MIN_MS = 60;
+static const uint32_t FLINCH_MAX_MS = 700;
+static const float FLINCH_MIN_DPS = 6.0f; // degrees a second; below this it is only tremor
+static const float FLINCH_FACTOR = 4.0f;  // times the hand's own movement just before the flash
 static const uint32_t FLASH_MS = 180;
-static const uint32_t DEBOUNCE_MS = 20;
+static const int MAX_STIMULI = 5;
 static const int MAX_BEATS = 48;
-static const size_t MAX_LINE = 300;
 
-// 12-bit ADC counts. Untested on a board: tune these three against the real sensor.
-static const float NOISE_FLOOR = 25;   // a wave smaller than this is nobody touching the sensor
-static const float ENVELOPE_MAX = 900; // one knock must not set the threshold above every real beat
-static const int RAIL_MARGIN = 8;      // this close to 0 or 4095 the signal is clipped
-static const uint32_t SETTLE_MS = 1000; // the filters need this long after a reset
+// The infrared pulse is a tiny ripple on a large reading, so many reads are averaged into one.
+static int readAveraged(int pin, int times) {
+  long sum = 0;
+  for (int i = 0; i < times; i++) sum += analogRead(pin);
+  return (int)(sum / times);
+}
 
 // ---- Beat detection -------------------------------------------------------------------------
 
-static float slowMean = 0;  // follows the sensor's resting level
-static float smooth = 0;    // the pulse wave with the resting level removed
-static float envelope = NOISE_FLOOR; // recent size of the wave
-static uint32_t filterSince = 0;
-static bool above = false;
-static uint32_t lastBeatMs = 0;
-static uint32_t beats[MAX_BEATS];
-static int beatCount = 0;
+// One of these per pulse sensor: the green one and the infrared one each find their own beats.
+struct BeatDetector {
+  float slowMean = 0;  // follows the sensor's resting level
+  float smooth = 0;    // the pulse wave with the resting level removed
+  float envelope = 1;  // recent size of the wave
+  bool above = false;
+  uint32_t lastBeatMs = 0;
+  uint32_t beats[MAX_BEATS];
+  int beatCount = 0;
 
-static void addBeat(uint32_t at) {
-  if (beatCount == MAX_BEATS) {
-    memmove(beats, beats + 1, sizeof(uint32_t) * (MAX_BEATS - 1));
-    beatCount--;
+  void add(uint32_t at) {
+    if (beatCount == MAX_BEATS) {
+      memmove(beats, beats + 1, sizeof(uint32_t) * (MAX_BEATS - 1));
+      beatCount--;
+    }
+    beats[beatCount++] = at;
   }
-  beats[beatCount++] = at;
-}
 
-static void resetFilter(uint32_t now) {
-  slowMean = 0;
-  smooth = 0;
-  envelope = NOISE_FLOOR;
-  above = false;
-  lastBeatMs = now;
-  filterSince = now;
-  beatCount = 0;
-}
-
-static void feedSample(uint32_t now, int raw) {
-  if (raw <= RAIL_MARGIN || raw >= 4095 - RAIL_MARGIN) { // clipped: learn nothing from it
-    envelope = NOISE_FLOOR;
-    above = false;
-    return;
+  void feed(uint32_t now, int raw) {
+    if (slowMean == 0) slowMean = raw;
+    slowMean += 0.01f * (raw - slowMean);           // about 1 s
+    smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
+    envelope = max(envelope * 0.998f, fabsf(smooth));
+    const float threshold = 0.4f * envelope;
+    if (!above && smooth > threshold && now - lastBeatMs > 330) {
+      above = true;
+      lastBeatMs = now;
+      add(now);
+    } else if (above && smooth < 0) {
+      above = false;
+    }
   }
-  if (slowMean == 0) slowMean = raw;
-  slowMean += 0.01f * (raw - slowMean);           // about 1 s
-  smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
-  // With no beat for 2 s the envelope is probably left over from a knock, so it shrinks faster.
-  const float decay = now - lastBeatMs > 2000 ? 0.98f : 0.998f;
-  envelope = min(ENVELOPE_MAX, max(max(envelope * decay, fabsf(smooth)), NOISE_FLOOR));
-  const float threshold = max(0.4f * envelope, NOISE_FLOOR);
-  if (!above && smooth > threshold && now - lastBeatMs > 330) {
-    above = true;
-    lastBeatMs = now;
-    if (now - filterSince >= SETTLE_MS) addBeat(now);
-  } else if (above && smooth < 0) {
-    above = false;
-  }
-}
+};
 
-// "pass" when the last 12 s hold at least 6 beats at a human rate, with intervals that vary a little
-// (a heart) but not wildly (noise). "warn" when they hardly vary at all (synthetic or pacemaker).
-static const char *readPulse(uint32_t now, int &bpm) {
+static BeatDetector green;
+static BeatDetector infrared;
+
+// A pulse counts when the last 12 s hold at least 6 beats at a human rate, with intervals that
+// vary a little (a heart) but not wildly (noise from a sensor nobody is touching).
+static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
   uint32_t recent[MAX_BEATS];
   int n = 0;
-  for (int i = 0; i < beatCount; i++) {
-    if (now - beats[i] <= 12000) recent[n++] = beats[i];
+  for (int i = 0; i < d.beatCount; i++) {
+    if (now - d.beats[i] <= 12000) recent[n++] = d.beats[i];
   }
   bpm = 0;
-  if (n < 6) return "fail";
+  if (n < 6) return false;
   float sum = 0, sumSq = 0, diffSq = 0;
   const int m = n - 1;
   float previous = 0;
@@ -119,47 +127,120 @@ static const char *readPulse(uint32_t now, int &bpm) {
   const float cv = sqrtf(variance) / mean;
   const float rmssd = m > 1 ? sqrtf(diffSq / (m - 1)) : 0;
   const float rate = 60000.0f / mean;
-  if (rate < 45 || rate > 180 || cv > 0.25f) return "fail";
+  if (rate < 45 || rate > 180 || cv > 0.25f || rmssd < 2.0f) return false;
   bpm = (int)lroundf(rate);
-  return rmssd < 2.0f ? "warn" : "pass";
+  return true;
+}
+
+// ---- Motion (MPU6050) -----------------------------------------------------------------------
+
+static bool hasGyro = false;
+static bool biasSet = false;
+static float gyroBias[3] = {0, 0, 0};
+static float motion = 0;     // how fast the hand is turning right now, degrees a second
+static float motionRest = 0; // its usual level over the last second or so
+
+static void setupMotion() {
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  Wire.beginTransmission(MPU_ADDR);
+  hasGyro = Wire.endTransmission() == 0;
+  if (!hasGyro) return;
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); // power management: wake the chip
+  Wire.write(0x00);
+  Wire.endTransmission();
+}
+
+static void readMotion() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x43); // first of six gyroscope bytes
+  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.requestFrom((int)MPU_ADDR, 6) != 6) return;
+  float sumSq = 0;
+  for (int axis = 0; axis < 3; axis++) {
+    const int hi = Wire.read();
+    const int lo = Wire.read();
+    const float dps = (int16_t)((hi << 8) | lo) / 131.0f; // 131 counts per degree a second
+    // The chip reads a few degrees a second even when still; follow that offset slowly and remove it.
+    if (!biasSet) gyroBias[axis] = dps;
+    gyroBias[axis] += 0.002f * (dps - gyroBias[axis]);
+    const float d = dps - gyroBias[axis];
+    sumSq += d * d;
+  }
+  biasSet = true;
+  motion = sqrtf(sumSq);
+  motionRest += 0.01f * (motion - motionRest);
+}
+
+// ---- Signing --------------------------------------------------------------------------------
+
+// HMAC-SHA256 over "<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>", as 64 hex characters.
+static String sign(const String &nonce, const String &ctx, bool pass, int score) {
+  char hex[65];
+  pulse::signVerdict(DEVICE_KEY, nonce.c_str(), ctx.c_str(), DEVICE_ID, pass, score, hex);
+  return String(hex);
 }
 
 // ---- One check ------------------------------------------------------------------------------
 
+static const int STIMULI = 3; // hardcoded on device; browser cannot lower stimulus count
 static bool running = false;
 static String nonce;
 static String ctx;
-static uint32_t planAt[STIMULI];
-static uint32_t firedAt[STIMULI];
-static int32_t reactionMs[STIMULI]; // -1 = none
+static int stimuli = STIMULI;
+static uint32_t planAt[MAX_STIMULI];
+static uint32_t firedAt[MAX_STIMULI];
+static int32_t reactionMs[MAX_STIMULI]; // -1 = none
 static int fired = 0;
 static uint32_t endAt = 0;
 static uint32_t lampOffAt = 0;
-static bool buttonRaw = false;      // as last read
-static bool buttonDown = false;     // after debouncing
-static uint32_t buttonChangedAt = 0;
+static bool buttonWasDown = false;
+static float restAtStimulus = 0;
+
+// ---- Finger in place (TCRT5000) -------------------------------------------------------------
+
+static bool fingerOn = false;
+static bool fingerLeft = false;      // true once the finger was away too long during this check
+static uint32_t fingerOffSince = 0;  // 0 = the finger is on
+static uint32_t checkStartedAt = 0;
+
+static void readFinger(uint32_t now) {
+  if (PIN_FINGER < 0) return;
+  fingerOn = (digitalRead(PIN_FINGER) == LOW) == FINGER_ACTIVE_LOW;
+  if (fingerOn) {
+    fingerOffSince = 0;
+  } else if (fingerOffSince == 0) {
+    fingerOffSince = now ? now : 1;
+  }
+  if (running && !fingerOn && now - checkStartedAt > FINGER_GRACE_MS && now - fingerOffSince > FINGER_GAP_MS) {
+    fingerLeft = true;
+  }
+}
 
 static void startCheck(const String &newNonce, const String &newCtx) {
-  const uint32_t now = millis();
   nonce = newNonce;
   ctx = newCtx;
-  uint32_t at = now + BASELINE_MS;
-  for (int i = 0; i < STIMULI; i++) {
+  stimuli = STIMULI;
+  uint32_t at = millis() + BASELINE_MS;
+  for (int i = 0; i < stimuli; i++) {
     planAt[i] = at;
     reactionMs[i] = -1;
     at += GAP_MIN_MS + esp_random() % (GAP_MAX_MS - GAP_MIN_MS + 1); // the device picks the moment
   }
-  endAt = planAt[STIMULI - 1] + REACT_MAX_MS + TAIL_MS;
+  endAt = planAt[stimuli - 1] + REACT_MAX_MS + TAIL_MS;
   fired = 0;
-  resetFilter(now);
-  buttonRaw = buttonDown = digitalRead(PIN_BUTTON) == LOW; // a button already held is not a press
-  buttonChangedAt = now;
+  green.beatCount = 0;
+  infrared.beatCount = 0;
+  checkStartedAt = millis();
+  fingerLeft = false;
   running = true;
 }
 
 static void fire(uint32_t now) {
   const char side = (esp_random() & 1) ? 'L' : 'R';
   firedAt[fired] = now;
+  restAtStimulus = motionRest;
   digitalWrite(PIN_LAMP, HIGH);
   if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, HIGH);
   lampOffAt = now + FLASH_MS;
@@ -170,42 +251,51 @@ static void fire(uint32_t now) {
 static void finishCheck(uint32_t now) {
   running = false;
   int bpm = 0;
-  const char *cardio = readPulse(now, bpm);
+  const bool pulse = readPulse(green, now, bpm);
+  int bpm2 = 0;
+  const bool pulse2 = PIN_PULSE_IR >= 0 && readPulse(infrared, now, bpm2);
+  const bool twoAgree = pulse && pulse2 && abs(bpm - bpm2) <= IR_AGREE_BPM;
+  const String irField = PIN_PULSE_IR >= 0
+                             ? String(",\"bpm2\":") + String(bpm2) + ",\"agree\":" + (twoAgree ? "true" : "false")
+                             : String("");
   int reactions = 0;
-  for (int i = 0; i < STIMULI; i++) {
+  for (int i = 0; i < stimuli; i++) {
     if (reactionMs[i] >= 0) reactions++;
   }
-  // Two axes are needed and this board has no physicality sensor, so both of these must pass.
-  const bool reflex = reactions >= 2;
-  const bool pass = strcmp(cardio, "pass") == 0 && reflex;
-  const int cardioPoints = strcmp(cardio, "pass") == 0 ? 45 : strcmp(cardio, "warn") == 0 ? 15 : 0;
-  const int score = (int)lroundf(cardioPoints + 35.0f * reactions / STIMULI);
-  char sig[65];
-  pulse::signVerdict(DEVICE_KEY, nonce.c_str(), ctx.c_str(), DEVICE_ID, pass, score, sig);
-  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"ctx\":\"%s\",\"deviceId\":\"%s\",\"pass\":%s,\"score\":%d,"
-                "\"bpm\":%d,\"reactions\":%d,\"axes\":{\"cardio\":\"%s\",\"reflex\":\"%s\",\"physical\":\"na\","
-                "\"stimulusLocked\":%s},\"sig\":\"%s\"}\n",
-                nonce.c_str(), ctx.c_str(), DEVICE_ID, pass ? "true" : "false", score, bpm, reactions, cardio,
-                reflex ? "pass" : "fail", reflex ? "true" : "false", sig);
+  // A pulse only counts when the finger stayed on the sensor for the whole check.
+  const bool fingerStayed = PIN_FINGER < 0 || !fingerLeft;
+  const bool pulseCounts = pulse && fingerStayed && (!REQUIRE_IR_AGREEMENT || twoAgree);
+  if (!pulseCounts) bpm = 0;
+  const bool pass = pulseCounts && reactions >= min(2, stimuli);
+  const int score = (pulseCounts ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
+  const String fingerField = PIN_FINGER >= 0 ? String(",\"finger\":") + (fingerStayed ? "true" : "false") : String("");
+  Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"ctx\":\"%s\",\"deviceId\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
+                nonce.c_str(), ctx.c_str(), DEVICE_ID, pass ? "true" : "false", score, bpm, reactions, (fingerField + irField).c_str(), sign(nonce, ctx, pass, score).c_str());
 }
 
 static void stepCheck(uint32_t now) {
-  if (fired < STIMULI && (int32_t)(now - planAt[fired]) >= 0) fire(now);
+  if (fired < stimuli && (int32_t)(now - planAt[fired]) >= 0) fire(now);
 
-  const bool raw = digitalRead(PIN_BUTTON) == LOW;
-  if (raw != buttonRaw) {
-    buttonRaw = raw;
-    buttonChangedAt = now;
-  } else if (raw != buttonDown && now - buttonChangedAt >= DEBOUNCE_MS) {
-    buttonDown = raw;
-    // A new press counts for the newest stimulus, once, timed from when the contact first closed.
-    if (buttonDown && fired > 0) {
-      const int i = fired - 1;
-      const int32_t delay = (int32_t)(buttonChangedAt - firedAt[i]);
-      if (reactionMs[i] < 0 && delay >= (int32_t)REACT_MIN_MS && delay <= (int32_t)REACT_MAX_MS) {
-        reactionMs[i] = delay;
-        Serial.printf("{\"type\":\"react\",\"i\":%d,\"ms\":%ld}\n", i, (long)delay);
-      }
+  // A new press counts for the newest stimulus, once, inside its window.
+  const bool down = digitalRead(PIN_BUTTON) == LOW;
+  if (down && !buttonWasDown && fired > 0) {
+    const int i = fired - 1;
+    const uint32_t delay = now - firedAt[i];
+    if (reactionMs[i] < 0 && delay >= REACT_MIN_MS && delay <= REACT_MAX_MS) {
+      reactionMs[i] = delay;
+      Serial.printf("{\"type\":\"react\",\"i\":%d,\"ms\":%lu}\n", i, (unsigned long)delay);
+    }
+  }
+  buttonWasDown = down;
+
+  // A flinch: the hand suddenly moves several times more than it did just before the flash.
+  if (hasGyro && fired > 0) {
+    const int i = fired - 1;
+    const uint32_t delay = now - firedAt[i];
+    if (reactionMs[i] < 0 && delay >= FLINCH_MIN_MS && delay <= FLINCH_MAX_MS &&
+        motion > max(FLINCH_MIN_DPS, FLINCH_FACTOR * restAtStimulus)) {
+      reactionMs[i] = delay;
+      Serial.printf("{\"type\":\"react\",\"i\":%d,\"ms\":%lu}\n", i, (unsigned long)delay);
     }
   }
 
@@ -215,48 +305,46 @@ static void stepCheck(uint32_t now) {
 // ---- Commands -------------------------------------------------------------------------------
 
 // The two commands are tiny, so they are read by hand; no JSON library needed.
-static int skipSpace(const String &line, int at) {
-  while (at < (int)line.length() && isSpace(line[at])) at++;
-  return at;
-}
-
-// The text of a string field. False when the field is there but is not a complete string;
-// a field that is absent gives true and leaves `value` empty.
-static bool field(const String &line, const char *name, String &value) {
-  const String key = String("\"") + name + "\"";
-  value = "";
-  for (int found = line.indexOf(key); found >= 0; found = line.indexOf(key, found + 1)) {
-    int at = skipSpace(line, found + key.length());
-    if (line[at] != ':') continue; // the same text as somebody's value, not a field name
-    at = skipSpace(line, at + 1);
-    if (line[at] != '"') return false;
+static String field(const String &line, const char *name) {
+  const String key = String("\"") + name + "\":";
+  int at = line.indexOf(key);
+  if (at < 0) return "";
+  at += key.length();
+  if (line[at] == '"') {
     const int close = line.indexOf('"', at + 1);
-    if (close < 0) return false;
-    value = line.substring(at + 1, close);
-    return true;
+    return close < 0 ? "" : line.substring(at + 1, close);
+  }
+  int stop = at;
+  while (stop < (int)line.length() && isDigit(line[stop])) stop++;
+  return line.substring(at, stop);
+}
+
+static bool isLowerHex(const String &s, size_t expectedLen) {
+  if (s.length() != expectedLen) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    const char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
   }
   return true;
 }
 
-// Lowercase hex of exactly this length: the server's shape, so no '|' is ever signed.
-static bool isLowerHex(const String &s, size_t length) {
-  if (s.length() != length) return false;
-  for (size_t i = 0; i < length; i++) {
-    if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
-  }
-  return true;
+static bool isHex32(const String &s) {
+  return isLowerHex(s, 32);
+}
+
+static bool isEmptyOrHex64(const String &s) {
+  return s.length() == 0 || isLowerHex(s, 64);
 }
 
 static void handleLine(const String &line) {
-  String cmd, newNonce, newCtx;
-  if (!field(line, "cmd", cmd)) return;
+  const String cmd = field(line, "cmd");
   if (cmd == "hello") {
-    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"0.2\",\"pulse\":true,\"gyro\":false,\"touch\":true,"
-                  "\"camera\":false,\"ir\":false,\"leds\":true}\n",
-                  DEVICE_ID);
+    Serial.printf("{\"type\":\"hello\",\"id\":\"%s\",\"fw\":\"esp-0.2\",\"pulse\":true,\"gyro\":%s,\"touch\":true,\"camera\":false,\"finger\":%s}\n", DEVICE_ID, hasGyro ? "true" : "false", PIN_FINGER >= 0 ? "true" : "false");
   } else if (cmd == "start" && !running) {
-    if (!field(line, "nonce", newNonce) || !field(line, "ctx", newCtx)) return;
-    if (isLowerHex(newNonce, 32) && (newCtx.length() == 0 || isLowerHex(newCtx, 64))) startCheck(newNonce, newCtx);
+    const String n = field(line, "nonce");
+    const String c = field(line, "ctx");
+    // Only strict lowercase hex nonce/ctx are ever signed (blocks "|" delimiter injection).
+    if (isHex32(n) && isEmptyOrHex64(c)) startCheck(n, c);
   }
 }
 
@@ -268,35 +356,43 @@ void setup() {
   pinMode(PIN_LAMP, OUTPUT);
   if (PIN_BUZZER >= 0) pinMode(PIN_BUZZER, OUTPUT);
   analogReadResolution(12);
+  setupMotion();
+  if (PIN_FINGER >= 0) pinMode(PIN_FINGER, INPUT_PULLUP);
 }
 
 void loop() {
   static uint32_t nextSample = 0;
   static uint32_t nextSend = 0;
   static String line;
-  static bool tooLong = false;
   const uint32_t now = millis();
 
   while (Serial.available()) {
     const char c = Serial.read();
     if (c == '\n') {
-      if (!tooLong) handleLine(line); // a cut-off line is dropped, not guessed at
+      handleLine(line);
       line = "";
-      tooLong = false;
-    } else if (line.length() < MAX_LINE) {
+    } else if (line.length() < 200) {
       line += c;
-    } else {
-      tooLong = true;
     }
   }
 
   if ((int32_t)(now - nextSample) >= 0) {
     nextSample = now + SAMPLE_EVERY_MS;
     const int raw = analogRead(PIN_PULSE);
-    feedSample(now, raw);
+    green.feed(now, raw);
+    int raw2 = 0;
+    if (PIN_PULSE_IR >= 0) {
+      raw2 = readAveraged(PIN_PULSE_IR, 16);
+      infrared.feed(now, raw2);
+    }
+    if (hasGyro) readMotion();
+    readFinger(now);
     if ((int32_t)(now - nextSend) >= 0) {
       nextSend = now + SEND_EVERY_MS;
-      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":0}\n", (unsigned long)now, raw);
+      Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f", (unsigned long)now, raw, motion);
+      if (PIN_FINGER >= 0) Serial.printf(",\"f\":%d", fingerOn ? 1 : 0);
+      if (PIN_PULSE_IR >= 0) Serial.printf(",\"p2\":%d", raw2);
+      Serial.print("}\n");
     }
   }
 

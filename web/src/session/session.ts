@@ -86,6 +86,7 @@ export class CheckSession {
   private replayPulseIndex = 0
   private replayLoops = 0
   private frameCount = 0
+  private fingerNow: boolean | null = null
   private deviceDeadline = Infinity
   private raf = 0
   private warmRaf = 0
@@ -324,10 +325,11 @@ export class CheckSession {
     const device = this.o.device
     if (!device) throw new Error('No Pulse device is connected')
     device.handlers = {
-      onSample: (deviceMs, pulse) => {
+      onSample: (deviceMs, pulse, _motion, finger) => {
         if (this.o.pulseSource === 'device' && !this.o.replay) {
           this.ownPulse.push(this.deviceClock.toLocal(deviceMs, performance.now()), pulse)
         }
+        if (finger !== undefined) this.fingerNow = finger
       },
       // The device picks the moment and the side; the screen only obeys.
       onStimulus: (_i, side) => this.fire(side),
@@ -414,7 +416,7 @@ export class CheckSession {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
       const total = this.o.level === 'strong' ? 11_000 : this.endMs - this.startMs
-      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
+      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount, fingerOn: this.fingerNow })
     }
 
     if (this.o.level !== 'strong' && this.nextPlanned === this.plan.length && now >= this.endMs) {
@@ -547,6 +549,16 @@ export class CheckSession {
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
         `Signed by ${deviceId}`,
       ]
+      if (v.bpm2 !== undefined) {
+        reasons.splice(
+          1,
+          0,
+          v.bpm2 > 0
+            ? `Infrared pulse on a second finger: ${v.bpm2} beats per minute, ${v.agree ? 'the same heart' : 'which does not match'}`
+            : 'No infrared pulse found on the second sensor',
+        )
+      }
+      if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       const axes: AxesSummary = v.axes ?? {
         cardio: v.bpm > 0 ? 'pass' : 'fail',
         reflex: v.reactions >= CONFIG.minReactions ? 'pass' : 'fail',
