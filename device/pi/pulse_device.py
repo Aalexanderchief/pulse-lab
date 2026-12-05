@@ -159,6 +159,7 @@ class SensorHub(threading.Thread):
         self.has_motion = False
         self.finger: deque[tuple[float, bool]] = deque(maxlen=3000)
         self.has_finger = False
+        self.infrared: deque[tuple[float, float]] = deque(maxlen=3000)
         self.lock = threading.Lock()
 
     def run(self) -> None:
@@ -182,6 +183,8 @@ class SensorHub(threading.Thread):
                     if "f" in m:
                         self.has_finger = True
                         self.finger.append((t, bool(m["f"])))
+                    if "p2" in m:
+                        self.infrared.append((t, float(m["p2"])))
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
@@ -199,6 +202,12 @@ class SensorHub(threading.Thread):
         with self.lock:
             out = list(self.finger)
             self.finger.clear()
+        return out
+
+    def take_infrared(self) -> list[tuple[float, float]]:
+        with self.lock:
+            out = list(self.infrared)
+            self.infrared.clear()
         return out
 
 
@@ -234,6 +243,9 @@ class DeviceBody:
     def finger_samples(self) -> list[tuple[float, bool]]:
         return self.hub.take_finger() if self.hub else []
 
+    def ir_samples(self) -> list[tuple[float, float]]:
+        return self.hub.take_infrared() if self.hub else []
+
     def stimulus(self, index: int, side: str) -> None:
         if self.lights:
             self.lights.fire(side)
@@ -247,6 +259,11 @@ async def main() -> None:
     parser.add_argument("--no-preview", action="store_true", help="do not send the picture to the screen")
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
     parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22")
+    parser.add_argument(
+        "--require-ir-agreement",
+        action="store_true",
+        help="no pass unless the infrared pulse reading agrees with the first one. Only once that signal is proven.",
+    )
     parser.add_argument(
         "--pulse-optional",
         action="store_true",
@@ -304,6 +321,7 @@ async def main() -> None:
                             hub.take()
                             hub.take_motion()
                             hub.take_finger()
+                            hub.take_infrared()
                         check = Check(
                             key=key,
                             body=body,
@@ -311,6 +329,7 @@ async def main() -> None:
                             now_ms=now_ms,
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
+                            require_ir_agreement=args.require_ir_agreement,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:

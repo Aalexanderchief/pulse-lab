@@ -41,10 +41,13 @@ check then says the finger left while it did not, the board's output is the othe
 flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
 `PIN_FINGER` to -1**, or every check fails on "the finger left".
 
-**Infrared pulse experiment.** GPIO 35 is streamed as `p2` in every sample line. With a finger
-resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through the
-fingertip), watch `p2` in `pio device monitor`: if it rises and falls about once a second, by
-more than a few counts, a second pulse reading is worth building. Nothing decides on it yet.
+**Second pulse reading, in infrared.** GPIO 35 is streamed as `p2` in every sample line. With a
+finger resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through
+the fingertip), watch `p2` in `pio device monitor`: it should rise and fall about once a second,
+by more than a few counts. The device finds beats in it and reports `bpm2` and `agree` in the
+verdict; the screen shows them. By default this is **reported only**. Once the signal is proven
+on several people, make it count: `REQUIRE_IR_AGREEMENT = true` in `esp32/src/main.cpp`, or
+`--require-ir-agreement` on the Pi.
 
 The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
 hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
@@ -115,7 +118,7 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-05
 
-- The check logic, signing and the network link are tested with the scripted body (12 tests; one
+- The check logic, signing and the network link are tested with the scripted body (15 tests; one
   full run through the browser, accepted by the server).
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.

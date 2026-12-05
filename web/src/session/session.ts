@@ -408,6 +408,15 @@ export class CheckSession {
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
         `Signed by ${this.o.device?.hello.id ?? 'the device'}`,
       ]
+      if (v.bpm2 !== undefined) {
+        reasons.splice(
+          1,
+          0,
+          v.bpm2 > 0
+            ? `Infrared pulse on a second finger: ${v.bpm2} beats per minute, ${v.agree ? 'the same heart' : 'which does not match'}`
+            : 'No infrared pulse found on the second sensor',
+        )
+      }
       if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       this.set({
         pulse: reading,

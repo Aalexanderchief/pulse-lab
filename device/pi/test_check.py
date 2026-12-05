@@ -26,7 +26,10 @@ class Clock:
 class ScriptedBody:
     """A face in front of the camera. `pulse` gives it a heartbeat; `reacts` makes it blink after each stimulus."""
 
-    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, hand=None, finger=None):
+    def __init__(self, clock: Clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, hand=None, finger=None, sensors=None):
+        self.sensors = sensors  # None = camera only; "agree", "ir-flat" or "ir-other" = two contact sensors
+        self.last_sensor = 0.0
+        self.pending_ir: list[tuple[float, float]] = []
         self.finger = finger  # None = no detector; "stays", "leaves" (at 8 s) or "never"
         self.last_finger = 0.0
         self.clock, self.pulse, self.reacts = clock, pulse, reacts
@@ -62,7 +65,25 @@ class ScriptedBody:
         return out
 
     def pulse_samples(self):
-        return []
+        """The green contact sensor; the infrared one is filled alongside, from the same heart or not."""
+        out = []
+        while self.sensors and self.last_sensor + 20 <= self.clock.t:
+            self.last_sensor += 20
+            t = self.last_sensor
+            phase = 2 * math.pi * 1.2 * t / 1000 + 0.4 * math.sin(t / 1500)
+            out.append((t, 2000 + 60 * math.sin(phase) + self.rand.gauss(0, 4)))
+            if self.sensors == "agree":
+                ir = -8 * math.sin(phase - 0.3)  # the same heart: weaker, upside down, slightly later
+            elif self.sensors == "ir-other":
+                ir = 8 * math.sin(2 * math.pi * 1.65 * t / 1000 + 0.4 * math.sin(t / 1300))  # some other rhythm
+            else:
+                ir = 0.0
+            self.pending_ir.append((t, 3100 + ir + self.rand.gauss(0, 1.5)))
+        return out
+
+    def ir_samples(self):
+        out, self.pending_ir = self.pending_ir, []
+        return out
 
     def finger_samples(self):
         out = []
@@ -178,6 +199,30 @@ def test_a_finger_that_leaves_or_never_arrives_fails_the_check():
 def test_no_finger_detector_means_no_finger_field():
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
     assert "finger" not in verdict
+
+
+def test_two_pulse_readings_from_the_same_heart_agree():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensors="agree"))
+    assert verdict["pass"] is True and verdict["agree"] is True
+    assert abs(verdict["bpm"] - verdict["bpm2"]) <= 3 and 67 <= verdict["bpm2"] <= 77
+
+
+def test_a_missing_or_different_infrared_pulse_is_reported_and_can_be_made_to_fail():
+    for sensors in ("ir-flat", "ir-other"):
+        verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensors=sensors))
+        assert verdict["agree"] is False, sensors
+        assert verdict["pass"] is True  # reported only, by default
+        strict, _, _ = run(
+            lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensors=sensors), require_ir_agreement=True
+        )
+        assert strict["pass"] is False and strict["bpm"] == 0, sensors
+    flat, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensors="ir-flat"))
+    assert flat["bpm2"] == 0
+
+
+def test_no_infrared_sensor_means_no_infrared_fields():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    assert "bpm2" not in verdict and "agree" not in verdict
 
 
 def test_signature_matches_the_server():

@@ -23,6 +23,10 @@ export interface DeviceVerdict {
   score: number
   bpm: number
   reactions: number
+  /** Heart rate from the second, infrared pulse sensor (0 = none found); absent when there is no such sensor. */
+  bpm2?: number
+  /** True when both pulse readings show the same heart rate. */
+  agree?: boolean
   /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
   finger?: boolean
   sig: string
