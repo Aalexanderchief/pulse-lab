@@ -4,6 +4,11 @@ One JSON object per line, in both directions. The same messages are used whateve
 USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser side is
 `web/src/sensors/device.ts`. Change both sides together.
 
+Changes are backward compatible: a browser ignores message types and fields it does not know,
+and a device that does not send them behaves as before. Added on 2026-12-05: `"tasks"` in
+`hello`, the `task` and `task_done` messages, `"tasks"` in `verdict`, and random first-stimulus
+moments (see the rules below).
+
 ## Browser to device
 
 | Message | Meaning |
@@ -15,18 +20,28 @@ USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser sid
 
 | Message | Meaning |
 |---|---|
-| `{"type":"hello","id":"pulse-01","fw":"0.1","pulse":true,"gyro":false,"touch":true,"camera":false}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen labels it. |
+| `{"type":"hello","id":"pulse-01","fw":"0.1","pulse":true,"gyro":false,"touch":true,"camera":false}` | Answer to `hello`: which sensors this device has. `"sim":true` marks a stand-in with a scripted body; the screen labels it. `"tasks":true` (Raspberry Pi and its stand-in) means the device gives and judges face tasks itself; absent or false (ESP32) means it gives none. |
+| `{"type":"task","i":0,"kind":"left","t":15500,"ms":3800}` | The device has just given face task `i`. `kind` is one of `blink` (blink twice), `left` (turn your head left), `right` (turn your head right), `nod` (nod your head), `tilt` (tilt your head to either side); left and right are the subject's own. `t` = device clock in ms, `ms` = how long the subject has to follow it. The browser shows the instruction at once and hides it after `ms`. |
+| `{"type":"task_done","i":0,"done":true,"ms":640,"detail":"turned after 640 ms"}` | The window of task `i` has closed and the device judged it. `ms` = from the instruction to the first sign of following it, `null` when not done. `detail` is one line for the evidence list (for example `turned the wrong way`, `only one blink`, `head did not nod`). For display only. |
 | `{"type":"s","t":12345,"p":50123,"m":0.02}` | One sample. The ESP32 sends about 50 a second all the time (so a Pi can read them); the Pi sends one per camera frame while a check runs. `t` = device clock in ms, `p` = raw pulse value, `m` = motion size (0 when there is no gyroscope). For display only. |
 | `{"type":"stim","i":0,"side":"L","t":15000}` | The device has just fired stimulus `i` on side `L` or `R`. The browser flashes that half of the screen and beeps at once. |
 | `{"type":"react","i":0,"ms":210}` | The device measured a reaction to stimulus `i`, `ms` after it. For display only. |
 | `{"type":"frame","jpg":"<base64 JPEG>"}` | Raspberry Pi only: a small picture from the device's camera, about 10 a second, for showing on the screen. It goes to the user's own browser over the local link and is never sent to the server. |
-| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. |
+| `{"type":"verdict","nonce":"<same>","pass":true,"score":92,"bpm":71,"reactions":3,"tasks":[{"kind":"left","done":true,"ms":640},{"kind":"blink","done":true,"ms":910}],"sig":"<64 hex>"}` | The device's decision and its signature. Ends the check. `tasks` lists every face task given, in order (`ms` is `null` when not done); it is empty or absent when the device gave none. It is for display only: `pass` and `score` already include the tasks, and the signature does not cover the list. |
 
 ## Rules the device must keep
 
-1. **The device chooses the moments and the sides.** After `start` it waits a baseline of 12 s,
-   then fires each stimulus after a random gap of 3.5 to 7 s, from its hardware random source.
-   The browser never tells it when.
+1. **The device chooses the tasks, the moments and the sides**, from its hardware random source.
+   The browser never tells it what or when.
+   - With face tasks (Raspberry Pi): two different tasks, never both `left` and `right`. The
+     first is given 1.5 s after `start`, the second 1.5 + 3.8 + 0.6 = 5.9 s after it; each may be
+     followed from 250 ms to 3.8 s after it is given. The first stimulus fires at a random moment
+     0.3 to 1.8 s after the last task window ends (so 10 to 11.5 s after `start`).
+   - Without face tasks (ESP32): the first stimulus fires at a random moment 9 to 12 s after `start`.
+   - Each further stimulus follows after a random gap of 3.5 to 7 s. The first moment is never a
+     fixed one: with a single stimulus, a fixed moment could be learned and played back.
+   - The device judges each task once its window has closed (and sends `task_done`) before any
+     stimulus fires.
 2. **The device decides.** `pass` and `score` come from what the device measured itself. Nothing
    the browser sends after `start` may change them.
 3. **The signature** is HMAC-SHA256 with the device key over the exact text
@@ -39,6 +54,24 @@ USB serial at 115200 baud (ESP32) or a WebSocket (Raspberry Pi). The browser sid
 ## What "pass" means on the device
 
 A pulse is present (45 to 180 beats a minute, at least 6 beats, intervals that vary a little but
-not wildly) **and** the body reacted to at least 2 of the 3 stimuli within 60 to 700 ms. Which
-reaction is measured depends on the sensors: a flinch on the gyroscope, a touch on the touch pin,
-or (Raspberry Pi with the camera) a blink or an eye movement toward the stimulus side.
+not wildly) **and** the body reacted to at least min(2, n) of the n stimuli within 60 to 700 ms
+**and**, when the device gives face tasks, every task was followed. Which reaction is measured
+depends on the sensors: a flinch on the gyroscope, a touch on the touch pin, or (Raspberry Pi
+with the camera) a blink or an eye movement toward the stimulus side.
+
+A face task is judged on the device's own camera, by the same rules as `judgeTask` in
+`web/src/signal/tasks.ts` (thresholds in `pi/signal_math.py`, kept in step with
+`web/src/signal/config.ts`). The rest pose is the median of the last 200 ms before the
+instruction; nothing earlier than 250 ms after the instruction counts.
+
+| Task | Followed when |
+|---|---|
+| `blink` | 2 blink onsets inside the window. |
+| `left`, `right` | The first head turn of at least 0.25 (yaw, in face widths) goes the asked way. A first turn the wrong way fails the task, whatever follows. |
+| `nod` | The head goes down by at least 0.07 (pitch, share of the eyes-to-chin distance), then back to within half of that. |
+| `tilt` | The head tilts at least 10 degrees to either side. |
+
+Score: with face tasks, 40 for the pulse + 35 × the share of tasks followed + 20 × the share of
+stimuli answered + up to 5 when the heart rate rose by 2 beats a minute or more after a stimulus
+(read only from a contact sensor), at most 100. Without face tasks, 50 for the pulse + 40 × the
+share of stimuli answered.

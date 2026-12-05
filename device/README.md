@@ -1,7 +1,7 @@
 # The Pulse device
 
-The strong check's hardware. It measures the body itself, picks the stimulus moments itself,
-decides, and signs its verdict with a key the browser never sees. Messages: `PROTOCOL.md`.
+The strong check's hardware. It measures the body itself, picks the face tasks and the stimulus
+moments itself, decides, and signs its verdict with a key the browser never sees. Messages: `PROTOCOL.md`.
 
 ```
 USB camera ──> Raspberry Pi ──(Wi-Fi or cable, WebSocket)──> the check screen on the laptop
@@ -10,8 +10,9 @@ pulse sensor ──> ESP32 ──(USB)        optional: lamps and buzzer on the 
 ```
 
 - **Raspberry Pi (`pi/`)**: the trusted part. The camera plugs into it, so the picture never
-  passes through software an attacker controls. It reads blinks, eye movements and the face's
-  pulse, and signs.
+  passes through software an attacker controls. It reads blinks, eye movements, the head's pose
+  and the face's pulse; it gives two face tasks (blink twice, turn left or right, nod, tilt) and
+  judges them on its own camera, so they are covered by its signature.
 - **ESP32 (`esp32/`)**: reads the analog pulse sensor and streams it to the Pi over USB. On its
   own (no Pi) it can also run a simpler signed check: pulse plus a button press after its lamp flashes.
 
@@ -45,8 +46,8 @@ device reads a pulse.
 ### Without the Pi
 
 ```
-python fake_device.py --port 8765          # a scripted living person
-python fake_device.py --port 8765 --dead   # no pulse, no reactions: signs a failed verdict
+python fake_device.py --port 8765          # a scripted living person: follows both tasks, reacts
+python fake_device.py --port 8765 --dead   # no pulse, no reactions, no task followed: signs a failed verdict
 python -m pytest -q                        # the check logic on a virtual clock (pip install pytest)
 ```
 
@@ -74,10 +75,15 @@ a hand is at the device, and the pulse proves the hand is alive. Say it that way
 
 ## State on 2026-12-05
 
-- The check logic, signing and the network link are tested with the scripted body (7 tests; one
-  full run through the browser, accepted by the server).
+- The check logic, signing and the network link are tested with the scripted body (one full run
+  through the browser, accepted by the server, before the face tasks were added).
+- Face tasks on the Pi (head pose, task picking and judging, the random first stimulus) are
+  tested on the virtual clock (20 tests in `pi/test_check.py`) and the fake device was checked
+  over a WebSocket. The browser does not yet show the device's `task` messages, and the
+  head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.
 - The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
   against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
-  the beat detection and the button timing are untested against a real sensor.
+  the beat detection and the button timing are untested against a real sensor. Its first
+  stimulus now comes at a random moment 9 to 12 s after start; that change has not been compiled.

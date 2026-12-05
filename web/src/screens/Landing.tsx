@@ -36,7 +36,7 @@ export function Landing() {
         <div className="cta">
           <Link to="/verify?level=quick" className="button primary big">
             Start quick check
-            <span className="button-sub">Camera · about 30 seconds</span>
+            <span className="button-sub">Camera · about 15 seconds</span>
           </Link>
           <Link to="/verify?level=strong" className="button big">
             Strong check

@@ -19,6 +19,7 @@ import {
   type Snapshot,
 } from '../session/session'
 import { CONFIG } from '../signal/config'
+import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { reacted } from '../signal/verdict'
 
 const FAKE_VIDEO = '/attackers/fake.mp4'
@@ -252,13 +253,19 @@ export function Verify() {
   }, [drawer])
 
   // The room goes dark while the check runs, so the white flash lands hard.
-  const lightsDown = s.phase === 'starting' || s.phase === 'baseline' || s.phase === 'stimuli' || s.phase === 'deciding'
+  const lightsDown = s.phase === 'starting' || s.phase === 'running' || s.phase === 'deciding'
   const step = STEP_OF[s.phase]
   const head = HEAD[s.phase]
   // Read the clock while drawing: a surprise is "watching" until its reaction window closes. The
   // session redraws several times a second while a check runs, so this stays current.
   // oxlint-disable-next-line react/purity
   const now = performance.now()
+  const pulseLabel =
+    level === 'strong' && device?.hello.pulse
+      ? 'Pulse sensor'
+      : pulseSource === 'phone' && contestant === 'human'
+        ? 'Pulse · phone fingertip'
+        : 'Pulse · from the camera'
 
   return (
     <div className={`verify ${lightsDown ? 'lights-down' : ''}`}>
@@ -299,6 +306,15 @@ export function Verify() {
             {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
           </div>
+          {s.task && (
+            <div className="cam-prompt" key={s.task.index} role="status">
+              <span className="cam-prompt-icon" aria-hidden="true">
+                <TaskIcon kind={s.task.kind} />
+              </span>
+              <span>{TASK_TEXT[s.task.kind]}</span>
+              <span className="cam-prompt-time" style={{ animationDuration: `${CONFIG.taskWindowMs}ms` }} aria-hidden="true" />
+            </div>
+          )}
           {contestant === 'human' && cameraError && <p className="cam-note">{cameraError}</p>}
           {contestant === 'replay' && !hasReplayVideo && <p className="cam-note">Replaying recorded sensor data (no video saved).</p>}
         </section>
@@ -336,12 +352,29 @@ export function Verify() {
             </div>
           ) : (
             <div className="headline">
-              <h1>{s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}</h1>
-              <p>{s.phase === 'error' ? s.message : s.phase === 'idle' ? (level === 'strong' ? STRONG_INTRO : QUICK_INTRO) : head.sub}</p>
+              <h1>{s.task ? TASK_TEXT[s.task.kind] : s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}</h1>
+              <p>
+                {s.task
+                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. Keep your finger on the sensor.`
+                  : s.phase === 'error'
+                    ? s.message
+                    : s.phase === 'idle'
+                      ? level === 'strong'
+                        ? STRONG_INTRO
+                        : QUICK_INTRO
+                      : head.sub}
+              </p>
             </div>
           )}
 
           <div className="pulse">
+            <div className="pulse-head">
+              <span className="label">{pulseLabel}</span>
+              <span className={`pulse-state ${s.pulse?.present || shownBpm ? 'on' : ''}`}>
+                <span className="chip-dot" aria-hidden="true" />
+                {s.pulse?.present || shownBpm ? 'Reading' : running ? 'Waiting for a beat' : 'Ready'}
+              </span>
+            </div>
             <div className="bpm-row">
               <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>
                 {shownBpm ? Math.round(shownBpm) : '--'}
@@ -367,28 +400,47 @@ export function Verify() {
             </p>
           </div>
 
-          <div className="surprises">
-            <span className="label">Surprises</span>
-            <ol className="markers">
-              {Array.from({ length: CONFIG.stimulusCount }, (_, i) => {
-                const e = s.stimuli[i]
-                const state = !e ? 'wait' : reacted(e) ? 'hit' : now - e.atMs < CONFIG.reactionMaxMs + 150 && s.phase === 'stimuli' ? 'live' : 'miss'
-                return (
-                  <li key={i} className={`marker marker-${state}`} aria-label={`Surprise ${i + 1}: ${MARKER_LABEL[state]}`}>
+          <ol className="checks" aria-label="Checks">
+            {Array.from({ length: s.taskTotal || CONFIG.taskCount }, (_, i) => {
+              const done = s.tasks[i]
+              const live = s.task?.index === i
+              const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
+              const name = done ? TASK_NAME[done.kind] : live && s.task ? TASK_NAME[s.task.kind] : `Instruction ${i + 1}`
+              return (
+                <li key={`t${i}`} className={`check-item check-${state}`} aria-label={`${name}: ${MARKER_LABEL[state]}`}>
+                  <span className="marker-dot" aria-hidden="true">
                     {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : i + 1}
-                  </li>
-                )
-              })}
-            </ol>
-          </div>
+                  </span>
+                  {name}
+                </li>
+              )
+            })}
+            {Array.from({ length: CONFIG.stimulusCount }, (_, i) => {
+              const e = s.stimuli[i]
+              const state = !e ? 'wait' : reacted(e) ? 'hit' : now - e.atMs < CONFIG.reactionMaxMs + 150 && s.phase === 'running' ? 'live' : 'miss'
+              return (
+                <li key={`s${i}`} className={`check-item check-${state}`} aria-label={`Surprise: ${MARKER_LABEL[state]}`}>
+                  <span className="marker-dot" aria-hidden="true">
+                    {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : <BoltIcon />}
+                  </span>
+                  Surprise
+                </li>
+              )
+            })}
+          </ol>
 
-          {s.phase === 'done' && s.stimuli.length > 0 && (
+          {s.phase === 'done' && (s.stimuli.length > 0 || s.tasks.length > 0) && (
             <ol className="evidence">
+              {s.tasks.map((t, i) => (
+                <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
+                  <strong>{TASK_NAME[t.kind]}</strong>
+                  <span>{t.detail}</span>
+                  {level === 'strong' && <span>{device?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                </li>
+              ))}
               {s.stimuli.map((e, i) => (
                 <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                  <strong>
-                    {i + 1} · {e.side === 'L' ? 'left' : 'right'}
-                  </strong>
+                  <strong>Surprise · {e.side === 'L' ? 'left' : 'right'}</strong>
                   <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
                   <span>{e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward it' : 'the wrong way'}` : 'eyes still'}</span>
                   {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
@@ -545,19 +597,20 @@ export function Verify() {
   )
 }
 
-const STEPS = ['Ready', 'Hold still', 'React', 'Verdict']
-const STEP_OF: Record<Snapshot['phase'], number> = { idle: 0, starting: 0, baseline: 1, stimuli: 2, deciding: 3, done: 3, error: 0 }
+const STEPS = ['Ready', 'Follow the prompts', 'Verdict']
+const STEP_OF: Record<Snapshot['phase'], number> = { idle: 0, starting: 0, running: 1, deciding: 2, done: 2, error: 0 }
 const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
   idle: { title: "Let's check you're alive", sub: '' },
-  starting: { title: 'Getting ready', sub: 'Lights down. Look at the screen.' },
-  baseline: { title: 'Hold still', sub: 'Reading your pulse. Relax and keep your face in the oval.' },
-  stimuli: { title: 'Keep looking at the screen', sub: "Don't try to react. Your body will." },
-  deciding: { title: 'Deciding', sub: 'Weighing your pulse and your reactions.' },
+  starting: { title: 'Getting ready', sub: 'Lights down. Finger on the sensor, eyes on the screen.' },
+  running: { title: 'Keep looking at the screen', sub: 'Keep your finger on the sensor. Instructions appear over the camera.' },
+  deciding: { title: 'Deciding', sub: 'Weighing your pulse, your moves and your reflexes.' },
   done: { title: '', sub: '' },
   error: { title: 'Something went wrong', sub: '' },
 }
-const QUICK_INTRO = 'Face the camera in even light and turn the sound on. About 30 seconds. Nothing you show the camera leaves this device.'
-const STRONG_INTRO = 'The Pulse device measures you itself, picks the surprises and signs its verdict. Nothing in this browser can change it.'
+const QUICK_INTRO =
+  'Face the camera in even light and turn the sound on. Two quick instructions, then a surprise. About 15 seconds. Nothing you show the camera leaves this device.'
+const STRONG_INTRO =
+  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 15 seconds. The device reads your pulse and signs its verdict.'
 const MARKER_LABEL = { wait: 'not yet', live: 'watching', hit: 'your body reacted', miss: 'no reaction' }
 
 function CheckIcon() {
@@ -572,6 +625,30 @@ function CrossIcon() {
   return (
     <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round">
       <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
+    </svg>
+  )
+}
+
+/** One simple line icon per instruction. Left and right are the subject's own, as on a mirror. */
+function TaskIcon({ kind }: { kind: TaskKind }) {
+  const paths: Record<TaskKind, string> = {
+    blink: 'M3 12c2.5-4 5.5-6 9-6s6.5 2 9 6M3 12c2.5 4 5.5 6 9 6s6.5-2 9-6M12 10v4',
+    left: 'M19 12H5M11 6l-6 6 6 6',
+    right: 'M5 12h14M13 6l6 6-6 6',
+    nod: 'M12 4v16M7 15l5 5 5-5M7 9l5-5 5 5',
+    tilt: 'M7 5a8 8 0 0 0 0 14M17 5a8 8 0 0 1 0 14M9 16l8-8',
+  }
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d={paths[kind]} />
+    </svg>
+  )
+}
+
+function BoltIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round">
+      <path d="M13 3L5 14h6l-1 7 8-11h-6l1-7z" />
     </svg>
   )
 }

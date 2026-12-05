@@ -27,12 +27,28 @@ export const CONFIG = {
   // Eyes cannot answer a surprise faster than this; an earlier move was already under way.
   gazeMinMs: 120,
 
+  // Face tasks: instructions the subject follows while the pulse is read.
+  taskCount: 2,
+  taskFirstMs: 1_500, // first instruction, after the subject settles
+  taskWindowMs: 3_800, // time allowed to follow one instruction
+  taskGapMs: 600,
+  taskMinMs: 250, // nobody reads and obeys faster than this: earlier movement was already under way
+  taskBaselineMs: 200, // rest pose = the last moment before the instruction, so a move already under way does not count
+  taskBlinks: 2, // "Blink twice"
+  headYawSign: 1, // positive yaw = the subject turns to their own left. Confirm on a face, as gazeSign.
+  headTurnThreshold: 0.25, // change in yaw (face widths, about -1 to 1)
+  nodThreshold: 0.07, // change in pitch (share of the eyes-to-chin distance)
+  tiltThresholdDeg: 10,
+
   // Session
-  baselineMs: 12_000,
-  stimulusCount: 3,
+  baselineMs: 12_000, // the device waits this long before its first stimulus (device/PROTOCOL.md)
+  stimulusCount: 1,
   stimulusGapMinMs: 3_500,
   stimulusGapMaxMs: 7_000,
-  tailMs: 4_000,
+  // Quick check: the surprise lands at a random moment this long after the last instruction.
+  flashAfterTasksMinMs: 300,
+  flashAfterTasksMaxMs: 1_800,
+  tailMs: 2_000,
   flashMs: 180,
   minReactions: 2, // of stimulusCount
   heartRateWindowMs: 6_000,

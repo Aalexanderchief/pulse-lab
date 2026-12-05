@@ -5,6 +5,7 @@ import { CONFIG } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
 import { blinkOnsets, gazeShift, latencyAfter, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
+import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
 import { decide, type StimulusEvidence, type Verdict } from '../signal/verdict'
 import type { DeviceVerdict, PulseDevice } from '../sensors/device'
 import type { FaceTracker } from '../sensors/face'
@@ -13,7 +14,7 @@ import { ClockMap, Series } from '../sensors/series'
 export type Level = 'quick' | 'strong'
 export type Contestant = 'human' | 'fake' | 'replay'
 export type PulseSourceKind = 'face' | 'phone' | 'device'
-export type Phase = 'idle' | 'starting' | 'baseline' | 'stimuli' | 'deciding' | 'done' | 'error'
+export type Phase = 'idle' | 'starting' | 'running' | 'deciding' | 'done' | 'error'
 
 export interface NetEntry {
   direction: 'sent' | 'received'
@@ -37,6 +38,12 @@ export interface Snapshot {
   framesAnalysed: number
   pulse: PulseReading | null
   stimuli: StimulusEvidence[]
+  /** The instruction on screen now, if any. */
+  task: ActiveTask | null
+  /** Instructions already judged, in order. */
+  tasks: TaskResult[]
+  /** How many instructions this run will give. */
+  taskTotal: number
   flash: Side | null
   verdict: Verdict | null
   /** Strong level: what the device signed, before anything in the browser touched it. */
@@ -45,11 +52,29 @@ export interface Snapshot {
   net: NetEntry[]
 }
 
+export interface ActiveTask {
+  kind: TaskKind
+  index: number
+  atMs: number
+  untilMs: number
+}
+
 /** A recorded run, replayed by the "replay" attacker. Times are ms from the start of that run. */
 export interface ReplayData {
   durationMs: number
   source: PulseSourceKind
-  frames: { t: number[]; blink: number[]; gazeX: number[]; red: number[]; green: number[]; blue: number[] }
+  frames: {
+    t: number[]
+    blink: number[]
+    gazeX: number[]
+    red: number[]
+    green: number[]
+    blue: number[]
+    /** Head pose; missing in recordings made before face tasks existed. */
+    yaw?: number[]
+    pitch?: number[]
+    roll?: number[]
+  }
   pulse: { t: number[]; v: number[] }
 }
 
@@ -70,6 +95,8 @@ export interface SessionOptions {
 
 /** A strong check ends by itself when the device has not signed a verdict by then. */
 const DEVICE_TIMEOUT_MS = 60_000
+/** About how long the device takes to sign, for the progress ring only. */
+const STRONG_EXPECTED_MS = 17_000
 
 export const IDLE: Snapshot = {
   phase: 'idle',
@@ -79,6 +106,9 @@ export const IDLE: Snapshot = {
   framesAnalysed: 0,
   pulse: null,
   stimuli: [],
+  task: null,
+  tasks: [],
+  taskTotal: 0,
   flash: null,
   verdict: null,
   deviceVerdict: null,
@@ -92,7 +122,7 @@ function randomBetween(min: number, max: number): number {
 }
 
 export class CheckSession {
-  private s: Snapshot = { ...IDLE, net: [], stimuli: [] }
+  private s: Snapshot = { ...IDLE, net: [], stimuli: [], tasks: [] }
   private frames = {
     t: [] as number[],
     blink: [] as number[],
@@ -100,7 +130,14 @@ export class CheckSession {
     red: [] as number[],
     green: [] as number[],
     blue: [] as number[],
+    yaw: [] as number[],
+    pitch: [] as number[],
+    roll: [] as number[],
   }
+  private taskPlan: { kind: TaskKind; offsetMs: number }[] = []
+  private nextTask = 0
+  private judged: TaskResult[] = []
+  private deviceTaskKinds = new Map<number, TaskKind>()
   private ownPulse = new Series()
   private deviceClock = new ClockMap()
   private deviceReactions = new Map<number, number>()
@@ -136,7 +173,14 @@ export class CheckSession {
   }
 
   private get pulseSeries(): Series {
+    // A replay brings its own recorded pulse; a phone still paired with the screen must not lend it one.
+    if (this.o.replay) return this.ownPulse
     return this.o.pulseSource === 'phone' && this.o.phoneSeries ? this.o.phoneSeries : this.ownPulse
+  }
+
+  /** Strong level with a device that gives and judges the face tasks itself (the Raspberry Pi). */
+  private get deviceGivesTasks(): boolean {
+    return this.o.level === 'strong' && !!this.o.device?.hello.tasks
   }
 
   /** Must be called from a click, so the browser lets the page make sound. */
@@ -151,9 +195,12 @@ export class CheckSession {
       if (this.stopped) return
 
       this.startMs = performance.now()
+      // When the device gives the tasks, the browser plans none and only shows what the device sends.
+      if (!this.deviceGivesTasks) this.planTasks()
+      const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
       if (this.o.level === 'strong') this.startDevice()
       else this.planStimuli()
-      this.set({ phase: 'baseline', message: 'Hold still. Reading your pulse.' })
+      this.set({ phase: 'running', message: 'Reading your pulse', taskTotal })
       this.raf = requestAnimationFrame(this.loop)
     } catch (e) {
       this.fail(e)
@@ -184,8 +231,17 @@ export class CheckSession {
     this.set({ phase: 'error', message: e instanceof Error ? e.message : String(e), flash: null })
   }
 
+  /** The instructions and their moments. Both levels give them; the screen shows each in turn. */
+  private planTasks(): void {
+    const kinds = pickTasks(CONFIG.taskCount, () => randomBetween(0, 1))
+    this.taskPlan = kinds.map((kind, i) => ({ kind, offsetMs: CONFIG.taskFirstMs + i * (CONFIG.taskWindowMs + CONFIG.taskGapMs) }))
+  }
+
+  /** Quick level: the surprise lands at a random moment after the last instruction. */
   private planStimuli(): void {
-    let at = CONFIG.baselineMs
+    const last = this.taskPlan[this.taskPlan.length - 1]
+    const tasksEnd = last ? last.offsetMs + CONFIG.taskWindowMs : CONFIG.baselineMs
+    let at = tasksEnd + randomBetween(CONFIG.flashAfterTasksMinMs, CONFIG.flashAfterTasksMaxMs)
     for (let i = 0; i < CONFIG.stimulusCount; i++) {
       this.plan.push({ offsetMs: at, side: randomBetween(0, 1) < 0.5 ? 'L' : 'R' })
       at += randomBetween(CONFIG.stimulusGapMinMs, CONFIG.stimulusGapMaxMs)
@@ -203,6 +259,19 @@ export class CheckSession {
       // The device picks the moment and the side; the screen only obeys.
       onStimulus: (_i, side) => this.fire(side),
       onReaction: (i, ms) => this.deviceReactions.set(i, ms),
+      onTask: (i, kind, windowMs) => {
+        const now = performance.now()
+        const total = Math.max(this.s.taskTotal, i + 1)
+        this.deviceTaskKinds.set(i, kind)
+        this.set({ task: { kind, index: i, atMs: now, untilMs: now + windowMs }, taskTotal: total, message: 'Follow the instruction' })
+      },
+      onTaskDone: (i, done, ms, detail) => {
+        const kind = this.s.task?.index === i ? this.s.task.kind : this.deviceTaskKinds.get(i)
+        if (!kind) return
+        const atMs = this.s.task?.index === i ? this.s.task.atMs : 0
+        this.judged[i] = { kind, atMs, done, latencyMs: ms, detail: detail || (done ? 'followed' : 'not followed') }
+        this.set({ task: this.s.task?.index === i ? null : this.s.task, tasks: this.judged.filter(Boolean) })
+      },
       onVerdict: (v) => void this.finishStrong(v),
       onLost: () => this.fail(new Error('The Pulse device was unplugged')),
     }
@@ -216,7 +285,6 @@ export class CheckSession {
     this.flashUntil = now + CONFIG.flashMs
     this.beep()
     this.set({
-      phase: 'stimuli',
       flash: side,
       message: 'Keep looking at the screen',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
@@ -257,11 +325,16 @@ export class CheckSession {
           this.frames.red.push(frame.red)
           this.frames.green.push(frame.green)
           this.frames.blue.push(frame.blue)
+          this.frames.yaw.push(frame.yaw)
+          this.frames.pitch.push(frame.pitch)
+          this.frames.roll.push(frame.roll)
         }
         this.frameCount++
         if (frame.found !== this.s.faceFound) this.set({ faceFound: frame.found })
       }
     }
+
+    this.runTasks(now, elapsed)
 
     if (this.o.level === 'quick' && this.nextPlanned < this.plan.length && elapsed >= this.plan[this.nextPlanned].offsetMs) {
       this.fire(this.plan[this.nextPlanned++].side)
@@ -282,7 +355,7 @@ export class CheckSession {
     if (now - this.lastPulseAt > 400) {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
-      const total = this.o.level === 'quick' ? this.endMs - this.startMs : 40_000
+      const total = this.o.level === 'quick' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
       this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
     }
 
@@ -315,12 +388,45 @@ export class CheckSession {
       this.frames.red.push(r.frames.red[i])
       this.frames.green.push(r.frames.green[i])
       this.frames.blue.push(r.frames.blue[i])
+      this.frames.yaw.push(r.frames.yaw?.[i] ?? 0)
+      this.frames.pitch.push(r.frames.pitch?.[i] ?? 0)
+      this.frames.roll.push(r.frames.roll?.[i] ?? 0)
       this.frameCount++
     }
     for (; this.replayPulseIndex < r.pulse.t.length && r.pulse.t[this.replayPulseIndex] <= at; this.replayPulseIndex++) {
       this.ownPulse.push(base + r.pulse.t[this.replayPulseIndex], r.pulse.v[this.replayPulseIndex])
     }
     if (!this.s.faceFound) this.set({ faceFound: true })
+  }
+
+  /** Shows each instruction at its moment and judges it once its window has closed. */
+  private runTasks(now: number, elapsed: number): void {
+    const active = this.s.task
+    if (this.deviceGivesTasks) {
+      // The device judges; the browser only hides an instruction whose window has passed.
+      if (active && now > active.untilMs + 1_000) this.set({ task: null })
+      return
+    }
+    if (active && now > active.untilMs + 150) {
+      this.judged.push(judgeTask(active.kind, this.frames, active.atMs))
+      this.set({ task: null, tasks: [...this.judged] })
+    }
+    if (!this.s.task && this.nextTask < this.taskPlan.length && elapsed >= this.taskPlan[this.nextTask].offsetMs) {
+      const { kind } = this.taskPlan[this.nextTask]
+      const task: ActiveTask = { kind, index: this.nextTask, atMs: now, untilMs: now + CONFIG.taskWindowMs }
+      this.nextTask++
+      this.set({ task, message: 'Follow the instruction' })
+    }
+  }
+
+  /** Judges an instruction still open when the run ends, so every one counts. */
+  private settleTasks(): TaskResult[] {
+    if (this.deviceGivesTasks) return this.judged.filter(Boolean)
+    if (this.s.task) {
+      this.judged.push(judgeTask(this.s.task.kind, this.frames, this.s.task.atMs))
+      this.set({ task: null })
+    }
+    return [...this.judged]
   }
 
   /** The pulse signal between two moments: the face's colours combined, or the sensor's samples. */
@@ -378,8 +484,9 @@ export class CheckSession {
       this.set({ phase: 'deciding', message: 'Deciding', flash: null, progress: 1 })
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
-      const verdict = decide(reading, stimuli)
-      this.set({ pulse: reading, stimuli, verdict })
+      const tasks = this.settleTasks()
+      const verdict = decide(reading, stimuli, tasks)
+      this.set({ pulse: reading, stimuli, tasks, verdict })
       const answer: ServerAnswer = await this.call('POST', '/api/verify', {
         challenge: this.challenge,
         level: 'quick',
@@ -398,14 +505,24 @@ export class CheckSession {
       this.set({ phase: 'deciding', message: 'The device has signed its verdict', flash: null, progress: 1 })
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
+      const tasks = this.deviceTasks(v)
+      const done = tasks.filter((t) => t.done).length
       const reasons = [
         v.bpm > 0 ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute` : 'Device found no pulse',
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
         `Signed by ${this.o.device?.hello.id ?? 'the device'}`,
       ]
+      if (this.deviceGivesTasks) {
+        // The device judged them, and its signed pass and score include them.
+        if (tasks.length > 0) reasons.splice(2, 0, `Device saw ${done} of ${tasks.length} instructions followed`)
+      } else if (tasks.length > 0) {
+        // A device without a camera gives no tasks: they are checked here and are not part of the signature.
+        reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
+      }
       this.set({
         pulse: reading,
         stimuli,
+        tasks,
         deviceVerdict: v,
         verdict: { pass: v.pass, score: v.score, reactions: v.reactions, reasons },
       })
@@ -422,6 +539,18 @@ export class CheckSession {
     } catch (e) {
       this.fail(e)
     }
+  }
+
+  /** Strong level: the instructions as the device judged them, or as this browser judged them. */
+  private deviceTasks(v: DeviceVerdict): TaskResult[] {
+    if (!this.deviceGivesTasks) return this.settleTasks()
+    const listed = (v.tasks ?? []).filter((t) => TASK_KINDS.includes(t.kind))
+    if (listed.length === 0) return this.judged.filter(Boolean)
+    // The verdict lists every task the device gave; it fills in any task_done message that never arrived.
+    return listed.map(
+      (t, i): TaskResult =>
+        this.judged[i] ?? { kind: t.kind, atMs: 0, done: t.done, latencyMs: t.ms, detail: t.done ? 'followed' : 'not followed' },
+    )
   }
 
   private finish(answer: ServerAnswer): void {

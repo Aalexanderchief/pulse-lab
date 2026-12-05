@@ -1,4 +1,4 @@
-"""One run of the check on the device: it picks the moments, watches the body, decides and signs.
+"""One run of the check on the device: it picks the tasks and the moments, watches the body, decides and signs.
 
 This file has no camera, network or GPIO code, so it runs in tests with a scripted body.
 The protocol is in device/PROTOCOL.md.
@@ -14,12 +14,26 @@ from typing import Awaitable, Callable, Protocol
 
 import signal_math as sm
 
-BASELINE_MS = 12_000
+# Face tasks (the judging thresholds are in signal_math.py, next to the other face rules).
+TASK_COUNT = 2
+TASK_FIRST_MS = 1_500  # first instruction, after the subject settles
+TASK_GAP_MS = 600  # between one instruction's window and the next instruction
+TASK_SETTLE_MS = 150  # frames reach the check a little late, so a window is judged this long after it closes
+
+# Stimuli. With face tasks the first one lands at a random moment this long after the last task window.
+FLASH_AFTER_TASKS_MIN_MS = 300
+FLASH_AFTER_TASKS_MAX_MS = 1_800
+# Without face tasks the first one lands at a random moment this long after start.
+FIRST_STIMULUS_MIN_MS = 9_000
+FIRST_STIMULUS_MAX_MS = 12_000
 GAP_MIN_MS = 3_500
 GAP_MAX_MS = 7_000
 TAIL_MS = 2_000
 MIN_REACTIONS = 2
-TICK_MS = 20
+TICK_MS = 20  # longest pause between two looks at the body
+MIN_PAUSE_MS = 1
+
+_RANDOM = secrets.SystemRandom()  # the operating system's hardware-seeded random source
 
 
 @dataclass
@@ -30,6 +44,9 @@ class Frame:
     found: bool
     blink: float = 0.0
     gaze_x: float = 0.0
+    yaw: float = 0.0  # head turn, positive toward the subject's own left (signal_math.head_pose)
+    pitch: float = 0.0  # grows when the subject looks down
+    roll: float = 0.0  # head tilt in degrees
     red: float = 0.0
     green: float = 0.0
     blue: float = 0.0
@@ -50,11 +67,24 @@ class Body(Protocol):
         """Fire the device's own lights and buzzer, when it has them."""
         ...
 
+    def instruction(self, index: int, kind: str) -> None:
+        """An instruction has just been given (the screen shows it); a device display could show it too."""
+        ...
+
 
 def sign(key: str, nonce: str, passed: bool, score: int) -> str:
     """HMAC-SHA256 over '<nonce>|<1 or 0>|<score>', as 64 hex characters."""
     message = f"{nonce}|{1 if passed else 0}|{score}".encode()
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
+
+
+def score_of(pulse: bool, reactions: int, stimuli: int, tasks_done: int, tasks: int, jumps: int) -> int:
+    """0 to 100. The same weights as decide() in web/src/signal/verdict.ts."""
+    reaction_share = reactions / stimuli if stimuli else 0.0
+    if tasks == 0:
+        return round((50 if pulse else 0) + 40 * reaction_share)
+    bonus = 10 * jumps / stimuli if stimuli else 0.0  # heart rate rose after a stimulus; never required
+    return min(100, round((40 if pulse else 0) + 35 * tasks_done / tasks + 20 * reaction_share + bonus / 2))
 
 
 @dataclass
@@ -65,31 +95,53 @@ class Check:
     now_ms: Callable[[], float]
     sleep: Callable[[float], Awaitable[None]]
     require_pulse: bool = True
-    random_ms: Callable[[int, int], int] = lambda lo, hi: lo + secrets.randbelow(hi - lo + 1)
+    face_tasks: bool = True  # the device has a camera, so it gives and judges face tasks
+    random_ms: Callable[[float, float], float] = lambda lo, hi: _RANDOM.uniform(lo, hi)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
+    random_index: Callable[[int], int] = lambda n: secrets.randbelow(n)
 
     _t: list[float] = field(default_factory=list)
     _blink: list[float] = field(default_factory=list)
     _gaze: list[float] = field(default_factory=list)
+    _yaw: list[float] = field(default_factory=list)
+    _pitch: list[float] = field(default_factory=list)
+    _roll: list[float] = field(default_factory=list)
     _rgb: tuple[list[float], list[float], list[float]] = field(default_factory=lambda: ([], [], []))
     _sensor_t: list[float] = field(default_factory=list)
     _sensor_v: list[float] = field(default_factory=list)
 
     async def run(self, nonce: str, stimuli: int) -> dict:
         start = self.now_ms()
-        # The moments and the sides are chosen here, on the device, and nowhere else.
-        at = start + BASELINE_MS
+        # The tasks, the moments and the sides are chosen here, on the device, and nowhere else.
+        kinds = sm.pick_tasks(TASK_COUNT, self.random_index) if self.face_tasks else []
+        task_at = [start + TASK_FIRST_MS + i * (sm.TASK_WINDOW_MS + TASK_GAP_MS) for i in range(len(kinds))]
+        if task_at:
+            at = task_at[-1] + sm.TASK_WINDOW_MS + self.random_ms(FLASH_AFTER_TASKS_MIN_MS, FLASH_AFTER_TASKS_MAX_MS)
+        else:
+            at = start + self.random_ms(FIRST_STIMULUS_MIN_MS, FIRST_STIMULUS_MAX_MS)
         plan: list[tuple[float, str]] = []
         for _ in range(stimuli):
             plan.append((at, self.random_side()))
             at += self.random_ms(GAP_MIN_MS, GAP_MAX_MS)
-        end = plan[-1][0] + sm.REACTION_MAX_MS + TAIL_MS if plan else start + BASELINE_MS
+        end = plan[-1][0] + sm.REACTION_MAX_MS + TAIL_MS if plan else at
+        if task_at:
+            end = max(end, task_at[-1] + sm.TASK_WINDOW_MS + TASK_SETTLE_MS)
 
+        shown: list[float] = []  # when each instruction actually appeared
+        results: list[sm.TaskResult] = []
         fired: list[tuple[float, str]] = []
         reported = 0
         while self.now_ms() < end:
             await self._collect()
             now = self.now_ms()
+            # Judge each instruction once its window has closed, then give the next one when it is due.
+            while len(results) < len(shown) and now >= shown[len(results)] + sm.TASK_WINDOW_MS + TASK_SETTLE_MS:
+                results.append(await self._judge(len(results), kinds[len(results)], shown[len(results)]))
+            if len(shown) < len(kinds) and now >= task_at[len(shown)]:
+                index = len(shown)
+                self.body.instruction(index, kinds[index])
+                shown.append(now)
+                await self.send({"type": "task", "i": index, "kind": kinds[index], "t": round(now), "ms": sm.TASK_WINDOW_MS})
             if len(fired) < len(plan) and now >= plan[len(fired)][0]:
                 index, side = len(fired), plan[len(fired)][1]
                 self.body.stimulus(index, side)
@@ -101,15 +153,27 @@ class Check:
                 if ms is not None:
                     await self.send({"type": "react", "i": reported, "ms": round(ms)})
                 reported += 1
-            await self.sleep(TICK_MS / 1000)
+            # Wake up exactly when the next thing is due, so the moments are as random as they were drawn.
+            due = [end]
+            if len(results) < len(shown):
+                due.append(shown[len(results)] + sm.TASK_WINDOW_MS + TASK_SETTLE_MS)
+            if len(shown) < len(kinds):
+                due.append(task_at[len(shown)])
+            if len(fired) < len(plan):
+                due.append(plan[len(fired)][0])
+            await self.sleep(min(TICK_MS, max(MIN_PAUSE_MS, min(due) - now)) / 1000)
         await self._collect()
+        while len(results) < len(shown):  # every instruction given is judged
+            results.append(await self._judge(len(results), kinds[len(results)], shown[len(results)]))
 
         first_stimulus = fired[0][0] if fired else self.now_ms()
-        pulse = self._pulse(start, first_stimulus)
+        pulse, beats = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
-        passed = (pulse.present or not self.require_pulse) and reactions >= needed
-        score = round((50 if pulse.present else 0) + (40 * reactions / len(fired) if fired else 0))
+        tasks_done = sum(1 for r in results if r.done)
+        passed = (pulse.present or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds)
+        jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms))
+        score = score_of(pulse.present, reactions, len(fired), tasks_done, len(kinds), jumps)
         return {
             "type": "verdict",
             "nonce": nonce,
@@ -117,6 +181,7 @@ class Check:
             "score": score,
             "bpm": round(pulse.bpm) if pulse.present else 0,
             "reactions": reactions,
+            "tasks": [{"kind": r.kind, "done": r.done, "ms": _ms(r.latency_ms)} for r in results],
             "sig": sign(self.key, nonce, passed, score),
         }
 
@@ -127,6 +192,9 @@ class Check:
             self._t.append(f.t)
             self._blink.append(f.blink)
             self._gaze.append(f.gaze_x)
+            self._yaw.append(f.yaw)
+            self._pitch.append(f.pitch)
+            self._roll.append(f.roll)
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
@@ -134,6 +202,12 @@ class Check:
         for t, v in self.body.pulse_samples():
             self._sensor_t.append(t)
             self._sensor_v.append(v)
+
+    async def _judge(self, index: int, kind: str, at_ms: float) -> sm.TaskResult:
+        """Judges one instruction and tells the screen (display only: the verdict counts it again)."""
+        r = sm.judge_task(kind, sm.PoseFrames(self._t, self._blink, self._yaw, self._pitch, self._roll), at_ms)
+        await self.send({"type": "task_done", "i": index, "done": r.done, "ms": _ms(r.latency_ms), "detail": r.detail})
+        return r
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
         """Delay of a blink, or of an eye movement toward the stimulus side; None when neither came."""
@@ -143,19 +217,33 @@ class Check:
         delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side)
         return delay if toward else None
 
-    def _pulse(self, start_ms: float, first_stimulus_ms: float) -> sm.PulseReading:
+    def _pulse(self, start_ms: float, first_stimulus_ms: float) -> tuple[sm.PulseReading, list[float]]:
+        """The pulse the verdict rests on, and the beats used for heart-rate changes (none from the face)."""
         if self._sensor_t:
             # A contact sensor is not disturbed by the flash, so the latest 12 s are used.
             keep = [i for i, t in enumerate(self._sensor_t) if t >= self._sensor_t[-1] - 12_000]
-            return sm.analyse_pulse([self._sensor_t[i] for i in keep], [self._sensor_v[i] for i in keep])
+            reading = sm.analyse_pulse([self._sensor_t[i] for i in keep], [self._sensor_v[i] for i in keep])
+            # Without a real pulse the "beats" are noise, so no heart-rate change is read.
+            beats = sm.analyse_pulse(self._sensor_t, self._sensor_v).beat_times_ms if reading.present else []
+            return reading, beats
         # The face's colour is disturbed by the flash, so only the calm stretch before it counts.
         calm = [i for i, t in enumerate(self._t) if start_ms <= t <= first_stimulus_ms]
         if len(calm) < 2:
-            return sm.PulseReading(False, "No face seen")
+            return sm.PulseReading(False, "No face seen"), []
         t, v = sm.skin_pulse(
             [self._t[i] for i in calm],
             [self._rgb[0][i] for i in calm],
             [self._rgb[1][i] for i in calm],
             [self._rgb[2][i] for i in calm],
         )
-        return sm.analyse_pulse(t, v)
+        return sm.analyse_pulse(t, v), []
+
+    @staticmethod
+    def _heart_rate_rose(beats: list[float], at_ms: float) -> bool:
+        before = sm.heart_rate_between(beats, at_ms - sm.HEART_RATE_WINDOW_MS, at_ms)
+        after = sm.heart_rate_between(beats, at_ms + 500, at_ms + 500 + sm.HEART_RATE_WINDOW_MS)
+        return before is not None and after is not None and after - before >= sm.HEART_RATE_JUMP_BPM
+
+
+def _ms(latency: float | None) -> int | None:
+    return round(latency) if latency is not None else None
