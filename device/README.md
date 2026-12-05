@@ -22,6 +22,7 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
 | TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
 | Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
+| Passive buzzer (the hand unit's own beep) | through a transistor | ESP32 GPIO 25 |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
 | Active buzzer | through a transistor if it is a bare two-pin part | Pi GPIO 22 |
 
@@ -49,6 +50,12 @@ verdict; the screen shows them. By default this is **reported only**. Once the s
 on several people, make it count: `REQUIRE_IR_AGREEMENT = true` in `esp32/src/main.cpp`, or
 `--require-ir-agreement` on the Pi.
 
+**The two buzzers.** The active one goes on the Pi (it sounds when switched on). The passive one
+goes on the ESP32, which drives it with a tone: `BUZZER_PASSIVE = true` in `esp32/src/main.cpp`.
+If you swap them, set that to `false`, and note that the Pi's pin can only switch a buzzer on
+and off, so a passive one stays silent there. ESP32 buzzer circuit: GPIO 25 -> 1 kΩ -> base,
+emitter -> GND, collector -> buzzer -, buzzer + -> 3V3.
+
 The MPU6050 is optional: the firmware looks for it at start-up and says `"gyro":true` in its
 hello when it is there. It must sit under the resting hand, fixed so it moves with the hand.
 
@@ -57,6 +64,24 @@ hello when it is there. It must sit under the resting hand, fixed so it moves wi
   pulse, and signs.
 - **ESP32 (`esp32/`)**: reads the analog pulse sensor and streams it to the Pi over USB. On its
   own (no Pi) it can also run a simpler signed check: pulse plus a button press after its lamp flashes.
+
+## Parts planned in docs/HAPTIC_AND_HAND_DEVICE.md (checked against this repository, 2026-12-05 20:50)
+
+That document plans more for the hand unit. None of the rows below has firmware yet; the pins
+are reserved here so nobody wires two things to one pin.
+
+| Planned part | Pin | State |
+|---|---|---|
+| Coin vibration motor (3 V) | ESP32 GPIO 26 -> 1 kΩ -> transistor base; motor between 3V3 and collector; diode across the motor, stripe toward 3V3 | Not bought, no firmware |
+| Magnetometer GY-271 (QMC5883L / HMC5883L) | Same two wires as the MPU6050: SDA GPIO 21, SCL GPIO 22, plus 3V3 and GND | Not bought, no firmware |
+| Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware; the TCRT5000 already detects the finger |
+| Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is now the infrared pulse reading | Dropped by the team |
+| ESP32's internal Hall sensor | No wiring; keep GPIO 36 and 39 unconnected | `hallRead()` is missing from the ESP32 framework version this firmware builds with, so it would not compile as described |
+
+Three more points where that document and the code differ today:
+- It says the phone check is "implemented in `web/src/sensors/haptic.ts`". That file is not in the repository.
+- It describes a signed message `<nonce>|<ctx>|<deviceId>|<1|0>|<score>` with a key derived per device. The code signs `<nonce>|<1 or 0>|<score>` with one shared key (`PROTOCOL.md`, rule 3).
+- It does not mention the TCRT5000 finger detector or the second, infrared pulse reading, which are built.
 
 ## Raspberry Pi
 

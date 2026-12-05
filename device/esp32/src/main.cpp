@@ -11,6 +11,7 @@
 // GPIO 35 is a second pulse reading in infrared, streamed as "p2". Its heart rate goes into the
 // verdict as "bpm2" with "agree" (within 8 beats a minute of the first sensor). It only decides
 // the verdict when REQUIRE_IR_AGREEMENT is true; leave that false until the signal is proven.
+//         Buzzer -> GPIO 25 through a transistor (see device/README.md).
 // The TCRT5000 sits beside the pulse sensor and tells the device a finger is really there.
 // If it is NOT fitted, set PIN_FINGER to -1, or every check fails on "the finger left".
 // The reaction input is the BOOT button already on the board (GPIO 0): press it when the lamp
@@ -27,7 +28,9 @@ static const char *DEVICE_ID = "pulse-esp-01";
 static const int PIN_PULSE = 34;
 static const int PIN_BUTTON = 0; // BOOT button, pressed = LOW
 static const int PIN_LAMP = 2;   // on-board lamp on most dev boards
-static const int PIN_BUZZER = -1; // set to a pin when a buzzer is wired
+static const int PIN_BUZZER = 25; // through a transistor; harmless when no buzzer is there (-1 = off)
+// true: a passive buzzer, which needs a tone. false: an active one, which sounds when switched on.
+static const bool BUZZER_PASSIVE = true;
 static const int PIN_SDA = 21;
 static const int PIN_SCL = 22;
 static const uint8_t MPU_ADDR = 0x68;
@@ -61,6 +64,15 @@ static int readAveraged(int pin, int times) {
   long sum = 0;
   for (int i = 0; i < times; i++) sum += analogRead(pin);
   return (int)(sum / times);
+}
+
+static void buzzer(bool on) {
+  if (PIN_BUZZER < 0) return;
+  if (BUZZER_PASSIVE) {
+    if (on) tone(PIN_BUZZER, 1400, 150); // stops by itself
+  } else {
+    digitalWrite(PIN_BUZZER, on ? HIGH : LOW);
+  }
 }
 
 // ---- Beat detection -------------------------------------------------------------------------
@@ -239,7 +251,7 @@ static void fire(uint32_t now) {
   firedAt[fired] = now;
   restAtStimulus = motionRest;
   digitalWrite(PIN_LAMP, HIGH);
-  if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, HIGH);
+  buzzer(true);
   lampOffAt = now + FLASH_MS;
   Serial.printf("{\"type\":\"stim\",\"i\":%d,\"side\":\"%c\",\"t\":%lu}\n", fired, side, (unsigned long)now);
   fired++;
@@ -385,7 +397,7 @@ void loop() {
 
   if (lampOffAt && (int32_t)(now - lampOffAt) >= 0) {
     digitalWrite(PIN_LAMP, LOW);
-    if (PIN_BUZZER >= 0) digitalWrite(PIN_BUZZER, LOW);
+    buzzer(false);
     lampOffAt = 0;
   }
 
