@@ -57,6 +57,7 @@ device/PROTOCOL.md   the messages between the browser and the Pulse device
 device/pi/           the Raspberry Pi device service: camera, face tracker, check, signing
 device/esp32/        firmware for the ESP32 with the analog pulse sensor
 device/README.md     how to set both up
+docs/HAPTIC_AND_HAND_DEVICE.md  2-second phone haptic/magnetic lab & ESP32 handheld enclave approach
 ```
 
 ## State on 2026-12-05, 14:30
