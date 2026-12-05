@@ -36,9 +36,8 @@ no camera over plain http, except on localhost.
 | `/#/verify?level=quick` | Quick check: camera only, verdict decided in the browser |
 | `/#/verify?level=strong` | Strong check: the device measures, decides and signs |
 | `/#/phone` | Opened on a phone from the QR code: fingertip pulse sensor |
-| `/#/bank` | Demo bank that asks for a living signature before a large payment |
 
-In `npm run dev` the strong check offers two stand-in devices ("Simulated device" and "Simulated,
+In `npm run dev` the strong check's **Demo controls** drawer offers two stand-in devices ("Simulated device" and "Simulated,
 sensor empty") so the screen can be worked on without the hardware. They do not exist in the
 deployed site.
 
@@ -62,7 +61,7 @@ device/README.md     how to set both up
 ## State on 2026-12-05, 14:30
 
 Checked in a browser on one laptop:
-- Strong check with the stand-in device: signed verdict accepted, bank approves the payment.
+- Strong check with the stand-in device: signed verdict accepted by the server.
 - Forged verdict (the "change the device's verdict" switch): the server rejects it.
 - Quick check on a real webcam: runs to a verdict; blinks and eye movements were detected.
 
