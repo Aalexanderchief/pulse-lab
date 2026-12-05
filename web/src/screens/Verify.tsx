@@ -1,10 +1,22 @@
 import QRCode from 'qrcode'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
+import type { TokenPayload } from '../../server/protocol'
+import { AxesPanel } from '../components/AxesPanel'
 import { DataPanel } from '../components/DataPanel'
+import { PipelineView } from '../components/PipelineView'
 import { Wave } from '../components/Wave'
-import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
-import { DEFAULT_SIM_CAPS } from '../sensors/device-types'
+import {
+  COFFEE_RAW,
+  COFFEE_SUMMARY,
+  MERIDIAN_SITE_KEY,
+  MERIDIAN_WIRE_RAW,
+  MERIDIAN_WIRE_SUMMARY,
+  sha256Hex,
+  shortHash,
+} from '../lib/ctx'
+import { connectDevice, connectDeviceOverNetwork, serialSupported, type DeviceHandlers, type PulseDevice } from '../sensors/device'
+import { DEFAULT_SIM_CAPS, type DeviceHello, type SimCaps, type SimProfile } from '../sensors/device-types'
 import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
@@ -18,11 +30,65 @@ import {
   type ReplayData,
   type Snapshot,
 } from '../session/session'
-import { reacted } from '../signal/verdict'
 
 const FAKE_VIDEO = '/attackers/fake.mp4'
 const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
+const NO_MEDIA = 'This browser gives pages no camera here (the page must be on https or localhost).'
+
+/** The pairing token is only meaningful to a Pi on the network. */
+const connectOverNetwork = connectDeviceOverNetwork as (url: string, pairingToken?: string) => Promise<PulseDevice>
+
+type Attack = 'none' | 'deepfake' | 'replay' | 'forge' | 'wrong-context'
+
+const SPEEDS: { level: Level; name: string; time: string }[] = [
+  { level: 'fast', name: 'Fast', time: '(2-3s)' },
+  { level: 'quick', name: 'Quick', time: '(~12s)' },
+  { level: 'strong', name: 'Strong Enclave', time: '(~12s)' },
+]
+
+const PROFILES: { id: SimProfile; name: string; note: string }[] = [
+  { id: 'living', name: 'Living human', note: 'Pulse, startle and reflexes on time. All attached axes should pass.' },
+  {
+    id: 'augmented',
+    name: 'Augmented human (pacemaker)',
+    note: '2080: a flat heart rhythm marks cardio WARN. Reflex and physicality have to carry the quorum.',
+  },
+  { id: 'deepfake', name: 'Simulated AI deepfake', note: 'A screen showing a generated face: no pulse, no reflex, no body.' },
+  { id: 'replay', name: 'Simulated replay', note: 'A recording of a real person: a pulse, but reactions at the wrong moments.' },
+  {
+    id: 'revoked',
+    name: 'Revoked device',
+    note: 'A good local check from a withdrawn device. The server should refuse it (REVOKED_DEVICES).',
+  },
+]
+
+const CAPS: { key: keyof SimCaps; name: string }[] = [
+  { key: 'camera', name: 'USB Cam' },
+  { key: 'ir', name: 'IR Cam' },
+  { key: 'pulse', name: 'Analog Pulse' },
+  { key: 'gyro', name: 'Gyro' },
+  { key: 'leds', name: 'GPIO LEDs' },
+]
+
+const ATTACKS: { id: Exclude<Attack, 'none'>; name: string; short: string; expect: string }[] = [
+  { id: 'deepfake', name: 'AI deepfake', short: 'Generated face', expect: 'Expected: no live body is found.' },
+  { id: 'replay', name: 'Human replay', short: 'Recorded person', expect: 'Expected: the recording cannot answer on time.' },
+  { id: 'forge', name: 'Browser-forged verdict', short: 'Rewrite to "pass 99"', expect: 'Expected: the server rejects it, bad-signature.' },
+  {
+    id: 'wrong-context',
+    name: 'Wrong-context swap',
+    short: 'EUR 5 coffee → EUR 250k wire',
+    expect: 'The screen shows the wire, the signature covers a coffee. Expected: the bank rejects it, context-mismatch.',
+  },
+]
+
+const SERVER_ERRORS: Record<string, string> = {
+  'device-revoked': "This device is on the server's revocation list.",
+  'bad-signature': "The signature does not match this device's key.",
+  'too-fast': 'The answer came back faster than any real check can.',
+  'challenge-expired': 'The challenge expired before the verdict arrived.',
+}
 
 const PHONE_TEXT: Record<PhoneStatus, string> = {
   waiting: 'Scan the code with the phone',
@@ -50,26 +116,89 @@ function download(name: string, blob: Blob) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000)
 }
 
+/** Reads the token's claims for display. Only the server can tell whether the token is genuine. */
+function readClaims(token: string | undefined): TokenPayload | null {
+  if (!token) return null
+  try {
+    return JSON.parse(atob(token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'))) as TokenPayload
+  } catch {
+    return null
+  }
+}
+
+/** Records the picture of a run where the browser can; null where it cannot. */
+function startRecorder(stream: MediaStream, done: (video: Blob) => void): MediaRecorder | null {
+  if (typeof MediaRecorder === 'undefined') return null
+  const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t))
+  if (!mimeType) return null
+  try {
+    const chunks: Blob[] = []
+    const rec = new MediaRecorder(stream, { mimeType })
+    rec.ondataavailable = (e) => chunks.push(e.data)
+    rec.onstop = () => done(new Blob(chunks, { type: 'video/webm' }))
+    rec.start()
+    return rec
+  } catch {
+    return null
+  }
+}
+
+/** Calls `lost` when the device drops, whether or not a check has its own handlers attached. */
+function watchForLoss(device: PulseDevice, lost: () => void): void {
+  const wrap = (h: DeviceHandlers): DeviceHandlers => ({
+    ...h,
+    onLost: () => {
+      lost()
+      h.onLost?.()
+    },
+  })
+  let current = wrap(device.handlers)
+  Object.defineProperty(device, 'handlers', {
+    configurable: true,
+    get: () => current,
+    set: (h: DeviceHandlers) => {
+      current = wrap(h)
+    },
+  })
+}
+
+function sensorNames(h: DeviceHello): string {
+  return [h.camera && 'camera', h.ir && 'IR', h.pulse && 'pulse', h.gyro && 'motion', h.touch && 'button', h.leds && 'LEDs']
+    .filter(Boolean)
+    .join(', ')
+}
+
 export function Verify() {
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
   const returnTo = params.get('return')
-  const [level, setLevel] = useState<Level>(params.get('level') === 'strong' ? 'strong' : 'quick')
-  const [contestant, setContestant] = useState<Contestant>('human')
+  const siteKey = params.get('siteKey') ?? 'pulse-demo'
+  const ctxParam = params.get('ctx') ?? ''
+  const summaryParam = params.get('summary') ?? ''
+
+  const [level, setLevel] = useState<Level>(() => {
+    const wanted = params.get('level')
+    return wanted === 'fast' || wanted === 'strong' ? wanted : 'quick'
+  })
+  const [attack, setAttack] = useState<Attack>(() => (params.get('attack') === 'wrong-context' ? 'wrong-context' : 'none'))
+  const [profile, setProfile] = useState<SimProfile>('living')
+  const [caps, setCaps] = useState<SimCaps>(DEFAULT_SIM_CAPS)
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
-  const [forge, setForge] = useState(false)
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([])
   const [cameraId, setCameraId] = useState('')
-  const [cameraError, setCameraError] = useState('')
+  const [cameraFailure, setCameraFailure] = useState<{ key: string; message: string } | null>(null)
   const [phoneStatus, setPhoneStatus] = useState<PhoneStatus | null>(null)
   const [phoneQr, setPhoneQr] = useState('')
   const [phoneUrl, setPhoneUrl] = useState('')
-  const [device, setDevice] = useState<PulseDevice | null>(null)
+  const [realDevice, setRealDevice] = useState<PulseDevice | null>(null)
+  const [connecting, setConnecting] = useState(false)
   const [deviceError, setDeviceError] = useState('')
   const [deviceUrl, setDeviceUrl] = useState(() => localStorage.getItem('pulse-device-url') ?? 'ws://raspberrypi.local:8765')
+  const [pairingToken, setPairingToken] = useState('')
   const [preview, setPreview] = useState('')
   const [replay, setReplay] = useState<ReplayData | null>(null)
   const [hasFake, setHasFake] = useState(false)
   const [hasReplayVideo, setHasReplayVideo] = useState(false)
+  const [hashes, setHashes] = useState<{ wire: string; coffee: string } | null>(null)
   const [s, setS] = useState<Snapshot>(IDLE)
   const [recording, setRecording] = useState<Blob | null>(null)
 
@@ -80,8 +209,25 @@ export function Verify() {
   const phoneSeries = useRef(new Series())
   const phoneHost = useRef<PhoneHost | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
+  const simRun = useRef<PulseDevice | null>(null)
+  const attached = useRef<PulseDevice | null>(null)
+  const mounted = useRef(true)
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
+  const strong = level === 'strong'
+
+  // Without real hardware, a Strong check runs on the virtual enclave; an attack picks its body.
+  const simProfile: SimProfile = attack === 'deepfake' || attack === 'forge' ? 'deepfake' : attack === 'replay' ? 'replay' : profile
+  const virtualHello = useMemo(() => simulatedDevice({ profile: simProfile, caps }).hello, [simProfile, caps])
+  const hello = realDevice?.hello ?? virtualHello
+  const usingVirtual = strong && !realDevice
+  const deviceJudgesEyes = strong && !!hello.camera
+  // Browser-only attackers are videos on this page. In Strong the device is the judge instead.
+  const contestant: Contestant = strong ? 'human' : attack === 'deepfake' ? 'fake' : attack === 'replay' ? 'replay' : 'human'
+
+  const cameraKey = `${contestant}|${cameraId}`
+  const cameraError =
+    contestant !== 'human' ? '' : !navigator.mediaDevices ? NO_MEDIA : cameraFailure?.key === cameraKey ? cameraFailure.message : ''
 
   // Which attacker recordings has the team put in public/attackers?
   useEffect(() => {
@@ -91,6 +237,9 @@ export function Verify() {
       .then((r) => r.json())
       .then((d: ReplayData) => setReplay(d?.frames?.t?.length ? d : null))
       .catch(() => setReplay(null))
+    Promise.all([sha256Hex(MERIDIAN_WIRE_RAW), sha256Hex(COFFEE_RAW)])
+      .then(([wire, coffee]) => setHashes({ wire, coffee }))
+      .catch(() => setHashes(null)) // No WebCrypto outside https and localhost.
   }, [])
 
   // The picture in the panel follows the contestant.
@@ -98,12 +247,12 @@ export function Verify() {
     const el = video.current
     if (!el) return
     let cancelled = false
+    const key = `${contestant}|${cameraId}`
     const stopCamera = () => {
       for (const t of stream.current?.getTracks() ?? []) t.stop()
       stream.current = null
     }
     if (contestant === 'human') {
-      setCameraError('')
       navigator.mediaDevices
         ?.getUserMedia({
           audio: false,
@@ -111,6 +260,7 @@ export function Verify() {
         })
         .then(async (media) => {
           if (cancelled) return media.getTracks().forEach((t) => t.stop())
+          setCameraFailure(null)
           stream.current = media
           el.removeAttribute('src')
           el.srcObject = media
@@ -118,8 +268,9 @@ export function Verify() {
           const all = await navigator.mediaDevices.enumerateDevices()
           setCameras(all.filter((d) => d.kind === 'videoinput'))
         })
-        .catch((e: Error) => setCameraError(`No camera: ${e.message}`))
-      if (!navigator.mediaDevices) setCameraError('This browser gives pages no camera here (the page must be on https or localhost).')
+        .catch((e: Error) => {
+          if (!cancelled) setCameraFailure({ key, message: `No camera: ${e.message}` })
+        })
     } else {
       stopCamera()
       el.srcObject = null
@@ -154,65 +305,160 @@ export function Verify() {
     return () => {
       host.close()
       setPhoneQr('')
+      setPhoneUrl('')
       setPhoneStatus(null)
     }
   }, [pulseSource])
 
-  useEffect(() => () => session.current?.stop(), [])
+  // Leaving the screen ends the run and releases every device.
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      session.current?.stop()
+      session.current = null
+      if (recorder.current?.state === 'recording') recorder.current.stop()
+      void simRun.current?.close()
+      void attached.current?.close()
+      attached.current = null
+    }
+  }, [])
 
-  const start = useCallback(async () => {
-    if (!video.current) return
+  const dropRecorder = () => {
+    const rec = recorder.current
+    recorder.current = null
+    if (!rec) return
+    rec.onstop = null
+    if (rec.state === 'recording') rec.stop()
+  }
+
+  /** Clears the last result, so a banner never describes settings it did not come from. */
+  const resetRun = () => {
     session.current?.stop()
-    tracker.current ??= new FaceTracker()
+    session.current = null
+    dropRecorder()
+    void simRun.current?.close()
+    simRun.current = null
     setRecording(null)
+    setS(IDLE)
+  }
+
+  const start = async () => {
+    if (!video.current) return
+    resetRun()
+    tracker.current ??= new FaceTracker()
+    sessionStorage.removeItem('pulse-token')
 
     // Keep the picture of a human run, so it can become the replay attacker.
-    recorder.current = null
-    if (contestant === 'human' && stream.current && typeof MediaRecorder !== 'undefined') {
-      const chunks: Blob[] = []
-      const rec = new MediaRecorder(stream.current, { mimeType: 'video/webm' })
-      rec.ondataavailable = (e) => chunks.push(e.data)
-      rec.onstop = () => setRecording(new Blob(chunks, { type: 'video/webm' }))
-      rec.start()
-      recorder.current = rec
-    }
+    if (contestant === 'human' && stream.current) recorder.current = startRecorder(stream.current, setRecording)
 
-    const source: PulseSourceKind = contestant !== 'human' ? (contestant === 'replay' && replay ? replay.source : 'face') : pulseSource
-    const run = new CheckSession({
+    let device: PulseDevice | null = null
+    if (strong) {
+      device = realDevice
+      if (!device) device = simRun.current = simulatedDevice({ profile: simProfile, caps })
+    }
+    const source: PulseSourceKind = contestant === 'replay' && replay ? replay.source : contestant === 'fake' ? 'face' : pulseSource
+    const run: CheckSession = new CheckSession({
       level,
       contestant,
-      pulseSource: level === 'strong' && device?.hello.pulse ? 'device' : source,
+      pulseSource: device?.hello.pulse ? 'device' : source,
       video: video.current,
       tracker: tracker.current,
       phoneSeries: phoneSeries.current,
       device,
-      siteKey: params.get('siteKey') ?? 'pulse-demo',
-      ctx: params.get('ctx') ?? '',
-      forge,
-      wrongContext: false,
+      siteKey,
+      ctx: ctxParam,
+      forge: strong && attack === 'forge',
+      wrongContext: attack === 'wrong-context',
       replay: contestant === 'replay' ? replay : null,
       onChange: (snapshot) => {
+        if (session.current !== run) return
         setS(snapshot)
-        if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
-          recorder.current.stop()
-        }
+        if (snapshot.phase !== 'done' && snapshot.phase !== 'error') return
+        if (recorder.current?.state === 'recording') recorder.current.stop()
+        void simRun.current?.close()
         if (snapshot.phase === 'done' && snapshot.server?.token) sessionStorage.setItem('pulse-token', snapshot.server.token)
       },
     })
     session.current = run
-    sessionStorage.removeItem('pulse-token')
     await run.start()
-  }, [contestant, device, forge, level, params, pulseSource, replay])
+  }
+
+  const chooseLevel = (next: Level) => {
+    resetRun()
+    setLevel(next)
+    setAttack('none')
+  }
+
+  const chooseProfile = (next: SimProfile) => {
+    resetRun()
+    setProfile(next)
+    setAttack((a) => (a === 'wrong-context' ? a : 'none'))
+  }
+
+  const toggleCap = (key: keyof SimCaps) => {
+    resetRun()
+    setCaps((c) => ({ ...c, [key]: !c[key] }))
+  }
+
+  const hasRecording = (id: Attack) => (id === 'deepfake' ? hasFake : id === 'replay' ? !!replay : false)
+
+  const attackBlocked = (id: Attack): string => {
+    if ((id === 'deepfake' || id === 'replay') && realDevice && (strong || !hasRecording(id))) {
+      return 'Disconnect the real device to run a simulated body'
+    }
+    if (id === 'wrong-context' && !hashes) return 'Needs https or localhost'
+    return ''
+  }
+
+  const toggleAttack = (id: Exclude<Attack, 'none'>) => {
+    resetRun()
+    if (attack === id) return setAttack('none')
+    if (id === 'forge') setLevel('strong')
+    // With no recording on this laptop, the virtual enclave plays the attacker.
+    if ((id === 'deepfake' || id === 'replay') && !hasRecording(id)) setLevel('strong')
+    if (id === 'wrong-context' && hashes) {
+      setLevel('strong')
+      if (!ctxParam) {
+        setParams(
+          { level: 'strong', return: 'bank', siteKey: MERIDIAN_SITE_KEY, ctx: hashes.wire, summary: MERIDIAN_WIRE_SUMMARY },
+          { replace: true },
+        )
+      }
+    }
+    setAttack(id)
+  }
+
+  const dropDevice = (device: PulseDevice, message: string) => {
+    if (attached.current !== device) return
+    attached.current = null
+    // A finished result belongs to the device that left. A run still going reports the loss itself.
+    const phase = session.current?.snapshot.phase
+    if (!phase || phase === 'done' || phase === 'error') resetRun()
+    setRealDevice(null)
+    setPreview('')
+    setDeviceError(message)
+    void device.close()
+  }
 
   const plugIn = async (overNetwork = false) => {
     setDeviceError('')
+    setConnecting(true)
     try {
-      const found = overNetwork ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
-      if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl)
+      const found = overNetwork ? await connectOverNetwork(deviceUrl.trim(), pairingToken.trim() || undefined) : await connectDevice()
+      if (!mounted.current) return void found.close()
+      if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl.trim())
+      watchForLoss(found, () => dropDevice(found, 'The Pulse device disconnected. Back on the virtual enclave.'))
       found.onPreview = setPreview
-      setDevice(found)
+      resetRun()
+      attached.current = found
+      setRealDevice(found)
+      setLevel('strong')
+      setAttack((a) => (a === 'deepfake' || a === 'replay' ? 'none' : a))
     } catch (e) {
       setDeviceError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setConnecting(false)
     }
   }
 
@@ -222,27 +468,40 @@ export function Verify() {
     if (recording) download('replay.webm', recording)
   }
 
-  const blocked =
-    level === 'strong' && !device
-      ? 'Connect the Pulse device first'
-      : contestant === 'replay' && !replay
-        ? 'No replay recorded yet'
-        : contestant === 'human' && cameraError && !device?.hello.camera
-          ? cameraError
-          : ''
+  const blocked = strong ? '' : contestant === 'replay' && !replay ? 'No replay recorded yet' : cameraError
 
   // Once the device has decided, its own reading is the one that counts.
-  const shownBpm = s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
+  const shownBpm = s.deviceVerdict
+    ? s.deviceVerdict.bpm
+    : s.pulse && (s.pulse.present || s.pulse.rhythm === 'regular')
+      ? s.pulse.bpm
+      : 0
 
-  const rejected = s.phase === 'done' && s.server !== null && !s.server.ok
-  const banner =
-    s.phase !== 'done' || !s.verdict
-      ? null
-      : rejected
-        ? { tone: 'bad', title: 'REJECTED BY THE SERVER', sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `Server said: ${s.server?.error}` }
-        : s.verdict.pass
-          ? { tone: 'good', title: level === 'strong' ? 'HUMAN · SIGNED' : 'HUMAN', sub: 'A living body answered in real time.' }
-          : { tone: 'bad', title: 'NO BODY DETECTED', sub: 'Nothing here reacted the way a body does.' }
+  // The server's token is the authority; the browser's own verdict is only a fallback.
+  const claims = readClaims(s.server?.token)
+  const banner = (() => {
+    if (s.phase !== 'done' || !s.verdict) return null
+    if (s.server && !s.server.ok) {
+      const error = s.server.error ?? 'unknown'
+      return {
+        tone: 'bad',
+        title: 'REJECTED BY THE SERVER',
+        sub:
+          error === 'bad-signature' && attack === 'forge'
+            ? 'The verdict was changed after the device signed it.'
+            : (SERVER_ERRORS[error] ?? 'The server refused this answer.'),
+        code: error,
+      }
+    }
+    return (claims?.pass ?? s.verdict.pass)
+      ? { tone: 'good', title: strong ? 'HUMAN · SIGNED' : 'HUMAN', sub: 'A living body answered in real time.', code: '' }
+      : { tone: 'bad', title: 'NO LIVE BODY DETECTED', sub: 'Nothing here answered the way a living body does.', code: '' }
+  })()
+
+  const knownSummary = !hashes ? '' : ctxParam === hashes.wire ? MERIDIAN_WIRE_SUMMARY : ctxParam === hashes.coffee ? COFFEE_SUMMARY : ''
+  const runCtx = s.challenge?.ctx ?? claims?.ctx
+  const nextCtx = attack === 'wrong-context' ? (hashes?.coffee ?? '') : ctxParam
+  const armed = ATTACKS.find((a) => a.id === attack)
 
   return (
     <div className="verify">
@@ -252,84 +511,107 @@ export function Verify() {
         <Link to="/" className="logo">
           PULSE
         </Link>
-        <div className="seg" role="group" aria-label="Check level">
-          <button className={level === 'quick' ? 'on' : ''} disabled={running} onClick={() => setLevel('quick')}>
-            Quick check
-          </button>
-          <button className={level === 'strong' ? 'on' : ''} disabled={running} onClick={() => setLevel('strong')}>
-            Strong check
-          </button>
+        <div className="seg" role="group" aria-label="Check speed">
+          {SPEEDS.map((v) => (
+            <button key={v.level} className={level === v.level ? 'on' : ''} aria-pressed={level === v.level} disabled={running} onClick={() => chooseLevel(v.level)}>
+              <span>{v.name}</span> <small>{v.time}</small>
+            </button>
+          ))}
         </div>
-        <label className="field">
-          Contestant
-          <select value={contestant} disabled={running} onChange={(e) => setContestant(e.target.value as Contestant)}>
-            <option value="human">Human (live camera)</option>
-            <option value="fake" disabled={!hasFake}>
-              Simulated attacker: generated face{hasFake ? '' : ' (no video yet)'}
-            </option>
-            <option value="replay" disabled={!replay}>
-              Simulated attacker: replay of a real person{replay ? '' : ' (not recorded yet)'}
-            </option>
-          </select>
-        </label>
+        <Link to="/bank" className="button">
+          Meridian Bank demo
+        </Link>
       </header>
+
+      {(ctxParam || summaryParam) && (
+        <section className={`txn ${attack === 'wrong-context' ? 'txn-attack' : ''}`} aria-label="Transaction being approved">
+          <div>
+            <span className="txn-who">{siteKey === MERIDIAN_SITE_KEY ? 'Meridian Bank' : siteKey} · you are approving</span>
+            <strong>{knownSummary || summaryParam || 'An unnamed transaction'}</strong>
+          </div>
+          <div className="txn-ctx">
+            <code title={ctxParam || undefined}>ctx {shortHash(ctxParam)}</code>
+            <span className={knownSummary ? 'ok' : 'notice'}>{knownSummary ? 'text matches ctx hash' : 'text not verified against ctx'}</span>
+          </div>
+          {attack === 'wrong-context' && (
+            <p className="notice">
+              Simulated attack: this screen still shows the line above, but the challenge asks for “{COFFEE_SUMMARY}”.
+            </p>
+          )}
+        </section>
+      )}
+
+      <PipelineView
+        steps={s.pipeline}
+        ctx={runCtx ?? nextCtx}
+        ctxRequested={runCtx === undefined}
+        siteKey={claims?.siteKey ?? s.challenge?.siteKey ?? siteKey}
+        deviceId={strong ? (s.deviceVerdict?.deviceId ?? hello.id) : ''}
+        rawBytesSent={s.rawBytesSent}
+      />
 
       <main className="stage">
         <section className="panel picture">
           <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
-          {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
+          {strong && realDevice?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
           <div className="picture-tags">
-            <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
-            {contestant !== 'human' && <span className="tag tag-warn">Simulated attacker</span>}
-            {device?.simulated && <span className="tag tag-warn">Simulated device</span>}
-            {level === 'strong' && device?.hello.camera && <span className="tag tag-ok">Device camera</span>}
+            {deviceJudgesEyes ? (
+              <span className="tag tag-ok">{usingVirtual ? 'Virtual device camera' : 'Device camera'}</span>
+            ) : (
+              s.phase !== 'idle' && <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
+            )}
+            {attack !== 'none' && <span className="tag tag-warn">Simulated attack</span>}
+            {usingVirtual && <span className="tag tag-warn">Simulated hardware enclave</span>}
+            {strong && realDevice?.simulated && <span className="tag tag-warn">Simulated device</span>}
           </div>
-          {contestant === 'human' && cameraError && <p className="notice">{cameraError}</p>}
-          {contestant === 'replay' && !hasReplayVideo && <p className="notice">Replaying recorded sensor data (no video saved).</p>}
+          <div className="picture-notes">
+            {usingVirtual && <p className="muted">Preview only. The simulated enclave never reads this video.</p>}
+            {cameraError && <p className="notice">{cameraError}</p>}
+            {contestant === 'replay' && !hasReplayVideo && <p className="notice">Replaying recorded sensor data (no video saved).</p>}
+          </div>
         </section>
 
         <section className="panel readout">
+          <div className="actions">
+            <button className="primary start" disabled={running || !!blocked} onClick={() => void start()}>
+              {running ? s.message || 'Running' : s.phase === 'done' || s.phase === 'error' ? 'Run again' : attack !== 'none' ? 'Run the simulated attack' : 'Start the check'}
+            </button>
+            {running && <progress value={s.progress} max={1} aria-label="Check progress" />}
+            {s.phase === 'done' && returnTo === 'bank' && s.server?.ok && (
+              <Link className="button" to="/bank">
+                Return to the bank
+              </Link>
+            )}
+          </div>
+          {blocked && !running && <p className="notice small">{blocked}</p>}
+
           <div className="heart">
             <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>{shownBpm ? Math.round(shownBpm) : '--'}</span>
             <span className="unit">beats per minute</span>
           </div>
           <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
           <p className="muted small">
-            {s.deviceVerdict ? (s.deviceVerdict.bpm ? 'Pulse read and signed by the device' : 'The device found no pulse') : s.pulse?.present ? 'Pulse found' : (s.pulse?.reason ?? 'Waiting to start')}
+            {s.deviceVerdict
+              ? s.deviceVerdict.bpm
+                ? 'Pulse read and signed by the device'
+                : 'The device found no pulse'
+              : s.pulse?.present
+                ? 'Pulse found'
+                : (s.pulse?.reason ?? 'Waiting to start')}
           </p>
-
-          <ol className="evidence">
-            {s.stimuli.length === 0 && <li className="muted">Three stimuli will come at moments nobody can predict.</li>}
-            {s.stimuli.map((e, i) => (
-              <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                <span className="ev-name">
-                  Stimulus {i + 1} · {e.side === 'L' ? 'left' : 'right'}
-                </span>
-                <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
-                <span>
-                  {e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward it' : 'the wrong way'}` : 'eyes still'}
-                </span>
-                {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
-                {e.heartRateDelta !== null && (
-                  <span>
-                    heart {e.heartRateDelta >= 0 ? '+' : ''}
-                    {e.heartRateDelta.toFixed(1)}
-                  </span>
-                )}
-              </li>
-            ))}
-          </ol>
 
           {banner && (
             <div className={`verdict verdict-${banner.tone}`} role="status">
               <strong>{banner.title}</strong>
               <span>{banner.sub}</span>
+              {strong && (usingVirtual || realDevice?.simulated) && <span className="small">Signed by a simulated device.</span>}
+              {banner.code && <code>{banner.code}</code>}
               <ul>
                 {s.verdict!.reasons.map((r) => (
                   <li key={r}>{r}</li>
                 ))}
               </ul>
-              {forge && level === 'strong' && s.deviceVerdict && (
+              {attack === 'forge' && s.deviceVerdict && (
                 <p className="small">
                   The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99"
                   with that signature.
@@ -337,26 +619,141 @@ export function Verify() {
               )}
             </div>
           )}
-          {s.phase === 'error' && <p className="notice">{s.message}</p>}
-
-          <div className="actions">
-            <button className="primary" disabled={running || !!blocked} onClick={() => void start()}>
-              {s.phase === 'done' || s.phase === 'error' ? 'Run again' : running ? s.message || 'Running' : 'Start the check'}
-            </button>
-            {blocked && !running && <span className="muted small">{blocked}</span>}
-            {running && <progress value={s.progress} max={1} />}
-            {s.phase === 'done' && returnTo === 'bank' && s.server?.ok && (
-              <Link className="button" to="/bank">
-                Return to the bank
-              </Link>
-            )}
-          </div>
+          {claims && ctxParam && claims.ctx !== ctxParam && (
+            <p className="callout callout-warn">
+              The token is genuine but bound to ctx <code>{shortHash(claims.ctx)}</code>, not the transaction on screen (
+              <code>{shortHash(ctxParam)}</code>). A relying party that checks ctx must refuse it.
+            </p>
+          )}
+          {usingVirtual && simProfile === 'revoked' && s.phase === 'done' && s.server?.ok && (
+            <p className="callout callout-warn">
+              The server accepted a device meant to be revoked. Add <code>{hello.id}</code> to REVOKED_DEVICES on the server.
+            </p>
+          )}
+          {s.phase === 'error' && (
+            <p className="notice" role="alert">
+              {s.message}
+            </p>
+          )}
         </section>
+
+        <div className="controls">
+          {strong && (
+            <section className="panel enclave" aria-label="Virtual Hardware Enclave">
+              <div className="panel-head">
+                <h2>{realDevice ? 'Hardware enclave' : 'Virtual Hardware Enclave'}</h2>
+                {(!realDevice || realDevice.simulated) && <span className="badge badge-warn">Simulated hardware enclave</span>}
+              </div>
+              {realDevice ? (
+                <p>
+                  <strong>{realDevice.hello.id}</strong> is attached ({sensorNames(realDevice.hello)}). The virtual enclave is idle; disconnect in
+                  the setup drawer below to use it.
+                </p>
+              ) : (
+                <>
+                  <div className="choice choice-profiles" role="group" aria-label="Simulated body">
+                    {PROFILES.map((p) => (
+                      <button key={p.id} aria-pressed={simProfile === p.id} disabled={running} onClick={() => chooseProfile(p.id)}>
+                        {p.name}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="muted small">{PROFILES.find((p) => p.id === simProfile)?.note}</p>
+                  <div className="choice" role="group" aria-label="Attached sensors">
+                    {CAPS.map((c) => (
+                      <button key={c.key} className="cap" aria-pressed={caps[c.key]} disabled={running} onClick={() => toggleCap(c.key)}>
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="board">
+                    <span className={`led ${caps.leds && s.flash === 'L' ? 'led-on' : ''}`} aria-hidden="true" />
+                    <code>
+                      {virtualHello.id} · fw {virtualHello.fw}
+                    </code>
+                    <span className={`led ${caps.leds && s.flash === 'R' ? 'led-on' : ''}`} aria-hidden="true" />
+                  </div>
+                  {!import.meta.env.DEV && (
+                    <p className="muted small">Outside local development the virtual enclave has no signing key, so expect bad-signature.</p>
+                  )}
+                </>
+              )}
+              {deviceError && (
+                <p className="notice small" role="alert">
+                  {deviceError}
+                </p>
+              )}
+            </section>
+          )}
+
+          <section className="panel attacks" aria-label="Simulated attacks">
+            <div className="panel-head">
+              <h2>Simulated attacks</h2>
+            </div>
+            <div className="attack-grid">
+              {ATTACKS.map((a) => (
+                <button
+                  key={a.id}
+                  aria-pressed={attack === a.id}
+                  disabled={running || !!attackBlocked(a.id)}
+                  title={attackBlocked(a.id) || a.expect}
+                  onClick={() => toggleAttack(a.id)}
+                >
+                  <strong>{a.name}</strong>
+                  <small>{a.short}</small>
+                </button>
+              ))}
+            </div>
+            <p className="muted small">{armed ? armed.expect : 'Honest run. Pick an attack to see how it is caught.'}</p>
+          </section>
+        </div>
       </main>
 
-      <section className="panel setup">
-        <h2>Sensors</h2>
+      <AxesPanel
+        level={level}
+        axes={s.axes}
+        pulse={s.pulse}
+        stimuli={s.stimuli}
+        deviceVerdict={s.deviceVerdict}
+        physicalSensors={strong ? [hello.ir && 'IR camera', hello.gyro && 'gyroscope'].filter((x): x is string => !!x) : []}
+      />
+
+      <details className="panel drawer">
+        <summary>Hardware, Camera &amp; Debug Setup</summary>
         <div className="setup-grid">
+          <div className="field">
+            Real Pulse device (Strong Enclave)
+            {realDevice ? (
+              <>
+                <span>
+                  {realDevice.hello.id} connected ({sensorNames(realDevice.hello)})
+                </span>
+                <button disabled={running} onClick={() => dropDevice(realDevice, '')}>
+                  Disconnect
+                </button>
+              </>
+            ) : (
+              <>
+                <button disabled={!serialSupported || running || connecting} onClick={() => void plugIn()}>
+                  Connect over USB
+                </button>
+                <input value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={pairingToken}
+                  onChange={(e) => setPairingToken(e.target.value)}
+                  placeholder="Pi pairing token (optional)"
+                  aria-label="Pi pairing token (optional)"
+                />
+                <button disabled={running || connecting} onClick={() => void plugIn(true)}>
+                  Connect over the network
+                </button>
+              </>
+            )}
+            {!serialSupported && <span className="small">USB devices need Chrome or Edge on a computer.</span>}
+            {deviceError && <span className="notice">{deviceError}</span>}
+          </div>
           <label className="field">
             Camera
             <select value={cameraId} disabled={running || contestant !== 'human'} onChange={(e) => setCameraId(e.target.value)}>
@@ -374,67 +771,28 @@ export function Verify() {
               <option value="face">The face, through this camera</option>
               <option value="phone">A fingertip on a phone camera</option>
             </select>
+            {strong && hello.pulse && <span className="small">Strong check: the device's own pulse sensor is used instead.</span>}
           </label>
-          {level === 'strong' && (
-            <div className="field">
-              Pulse device
-              {device ? (
-                <span>
-                  {device.hello.id} connected ({[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button'].filter(Boolean).join(', ')})
-                </span>
-              ) : (
-                <span className="row">
-                  <button disabled={!serialSupported} onClick={() => void plugIn()}>
-                    Connect over USB
-                  </button>
-                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
-                  <button onClick={() => void plugIn(true)}>Connect over the network</button>
-                  {import.meta.env.DEV && (
-                    <>
-                      <button onClick={() => setDevice(simulatedDevice({ profile: 'living', caps: DEFAULT_SIM_CAPS }))}>Simulated device</button>
-                      <button onClick={() => setDevice(simulatedDevice({ profile: 'deepfake', caps: DEFAULT_SIM_CAPS }))}>Simulated, sensor empty</button>
-                    </>
-                  )}
-                </span>
-              )}
-              {!serialSupported && <span className="muted small">USB devices need Chrome or Edge on a computer.</span>}
-              {deviceError && <span className="notice">{deviceError}</span>}
-              {device && (
-                <button disabled={running} onClick={() => void device.close().then(() => {
-                  setDevice(null)
-                  setPreview('')
-                })}>
-                  Disconnect
-                </button>
-              )}
-            </div>
-          )}
-          {level === 'strong' && (
-            <label className="check">
-              <input type="checkbox" checked={forge} disabled={running} onChange={(e) => setForge(e.target.checked)} />
-              Simulated attacker: change the device's verdict in the browser
-            </label>
-          )}
         </div>
         {pulseSource === 'phone' && contestant === 'human' && (
           <div className="phone-pair">
             {phoneQr ? <img src={phoneQr} alt="QR code that opens the phone sensor page" width={220} height={220} /> : <div className="qr-wait">Getting a pairing code</div>}
             <div>
               <p>{phoneStatus ? PHONE_TEXT[phoneStatus] : ''}</p>
-              <p className="muted small">{phoneUrl}</p>
+              <p className="muted small url">{phoneUrl}</p>
               <p className="muted small">Samples go straight from the phone to this page, not through the server.</p>
             </div>
           </div>
         )}
-        {s.phase === 'done' && contestant === 'human' && (
-          <p>
-            <button onClick={saveReplay}>Save this run as the replay attacker</button>{' '}
-            <span className="muted small">Put the two downloaded files in web/public/attackers/.</span>
-          </p>
-        )}
-      </section>
+        <div className="replay-export">
+          <button disabled={s.phase !== 'done' || contestant !== 'human' || attack !== 'none'} onClick={saveReplay}>
+            Save this run as the replay attacker
+          </button>
+          <span className="muted small">After an honest run. Put the downloaded files in web/public/attackers/.</span>
+        </div>
+      </details>
 
-      <DataPanel s={s} />
+      <DataPanel s={s} claims={claims} />
     </div>
   )
 }
