@@ -8,7 +8,7 @@ import { analysePulse, heartRateBetween, type PulseReading } from '../signal/pea
 import { blinkOnsets, gazeShift, latencyAfter, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
 import { decide, type AxesSummary, type StimulusEvidence } from '../signal/verdict'
-import type { DeviceVerdict } from '../sensors/device-types'
+import type { DeviceHello, DeviceVerdict } from '../sensors/device-types'
 import type { FaceFrame } from '../sensors/face'
 import { ClockMap, Series } from '../sensors/series'
 import {
@@ -55,6 +55,11 @@ export function recorderMimeType(): string | undefined {
   return ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'].find((t) =>
     MediaRecorder.isTypeSupported(t),
   )
+}
+
+/** The Native Android OS-Enclave: a phone held in the hand, with no heart-rate sensor. */
+export function isAndroidEnclave(hello: DeviceHello): boolean {
+  return hello.fw?.startsWith('android-') === true
 }
 
 function randomBetween(min: number, max: number): number {
@@ -138,6 +143,11 @@ export class CheckSession {
     return !(this.o.level === 'strong' && this.o.device?.hello.camera)
   }
 
+  /** True when the check happens on a phone in the hand, so the prompts speak about the phone. */
+  private get onPhoneEnclave(): boolean {
+    return this.o.level === 'strong' && !!this.o.device && isAndroidEnclave(this.o.device.hello)
+  }
+
   /**
    * Optional, before start(): watches the camera so a pulse is already buffered when the check
    * begins. start() and stop() end it.
@@ -217,7 +227,8 @@ export class CheckSession {
       }
       this.set({
         phase: 'baseline',
-        message: this.o.level === 'fast' ? 'Watch the screen' : 'Hold still. Reading your pulse.',
+        message:
+          this.o.level === 'fast' ? 'Watch the screen' : this.onPhoneEnclave ? 'Hold the phone still in your hand.' : 'Hold still. Reading your pulse.',
       })
       // Only now: the warm-up keeps filling the buffer while the challenge and tracker load.
       cancelAnimationFrame(this.warmRaf)
@@ -356,7 +367,7 @@ export class CheckSession {
     this.set({
       phase: 'stimuli',
       flash: side,
-      message: 'Keep looking at the screen',
+      message: this.onPhoneEnclave ? 'Keep holding the phone' : 'Keep looking at the screen',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
     })
   }
@@ -544,8 +555,16 @@ export class CheckSession {
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
       const deviceId = v.deviceId || this.o.device?.hello.id || 'unknown'
+      // "na" is not "no pulse": the enclave never claimed to look for a heartbeat.
+      const passedWithoutCardio = v.pass && v.axes?.reflex === 'pass' && v.axes.physical === 'pass'
+      const cardioReason =
+        v.axes?.cardio === 'na'
+          ? `Cardiovascular: not measured by this enclave${passedWithoutCardio ? ' (passed via Reflex + Physicality quorum)' : ''}`
+          : v.bpm > 0
+            ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute`
+            : 'Device found no pulse'
       const reasons = [
-        v.bpm > 0 ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute` : 'Device found no pulse',
+        cardioReason,
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
         `Signed by ${deviceId}`,
       ]

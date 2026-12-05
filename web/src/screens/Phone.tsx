@@ -158,6 +158,10 @@ export function Phone() {
                 </button>
               )}
             </div>
+            <p className="muted small">
+              Standard mobile browsers block the raw µT magnetometer by default: Android's fused compass filters out mild steel, so only strong
+              magnets pull it in-browser. Use the <strong>Native Android OS-Enclave APK</strong> for raw µT metal/servo detection.
+            </p>
             {mag?.active ? (
               <>
                 <div className="phone-mag-row">
@@ -173,7 +177,7 @@ export function Phone() {
                 <p className={mag.anomaly ? 'notice' : 'ok'} role="status">
                   {mag.anomaly
                     ? 'WARN: Ferromagnetic / actuator anomaly detected! (Magnetic field shifted without physical rotation)'
-                    : 'Clean field (human hand / Earth field). Tap "Zero in hand", hold still, then bring metal/laptop/magnet near the back.'}
+                    : `Clean field (human hand / Earth field). Tap "Zero in hand", hold still, then bring ${mag.mode === 'raw' ? 'metal/laptop/magnet' : 'a strong magnet'} near the back.`}
                 </p>
                 <p className="muted small mono">
                   {mag.mode === 'raw'

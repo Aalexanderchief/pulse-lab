@@ -618,6 +618,29 @@ details[open] > summary::before {
   border-color: rgb(242 184 75 / 55%);
 }
 
+/* A real Android enclave: green, never the amber of the simulated one. */
+.enclave.enclave-live {
+  border-color: rgb(53 212 138 / 55%);
+}
+
+.enclave-live .badge-good {
+  background: rgb(53 212 138 / 10%);
+}
+
+.device-caps {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 0.6em;
+  padding: 0;
+}
+
+.android-connect {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
 .choice {
   display: flex;
   flex-wrap: wrap;
