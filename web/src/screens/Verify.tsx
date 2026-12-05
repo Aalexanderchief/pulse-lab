@@ -24,6 +24,7 @@ import { Series } from '../sensors/series'
 import {
   CheckSession,
   IDLE,
+  isAndroidEnclave,
   type Contestant,
   type Level,
   type PulseSourceKind,
@@ -35,6 +36,10 @@ const FAKE_VIDEO = '/attackers/fake.mp4'
 const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
 const NO_MEDIA = 'This browser gives pages no camera here (the page must be on https or localhost).'
+/** The Android app listens on the phone's loopback; adb forwards this laptop's port to it. */
+const ANDROID_URL = 'ws://localhost:8765'
+const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
+const ANDROID_BADGE = 'Android OS-Enclave (live raw sensors)'
 
 type Attack = 'none' | 'deepfake' | 'replay' | 'forge' | 'wrong-context'
 
@@ -159,7 +164,13 @@ function watchForLoss(device: PulseDevice, lost: () => void): void {
   })
 }
 
+/** The hello message has no field for the magnetometer or vibrator; every Android enclave uses both. */
+function androidSensors(h: DeviceHello): string[] {
+  return [h.gyro && 'gyro', h.touch && 'touch', 'raw µT magnetometer', 'haptic motor'].filter((x): x is string => !!x)
+}
+
 function sensorNames(h: DeviceHello): string {
+  if (isAndroidEnclave(h) && !h.sim) return androidSensors(h).join(', ')
   return [h.camera && 'camera', h.ir && 'IR', h.pulse && 'pulse', h.gyro && 'motion', h.touch && 'button', h.leds && 'LEDs']
     .filter(Boolean)
     .join(', ')
@@ -219,6 +230,8 @@ export function Verify() {
   const hello = realDevice?.hello ?? virtualHello
   const usingVirtual = strong && !realDevice
   const deviceJudgesEyes = strong && !!hello.camera
+  const androidLive = !!realDevice && !realDevice.simulated && isAndroidEnclave(realDevice.hello)
+  const androidOwnsCheck = strong && androidLive
   // Browser-only attackers are videos on this page. In Strong the device is the judge instead.
   const contestant: Contestant = strong ? 'human' : attack === 'deepfake' ? 'fake' : attack === 'replay' ? 'replay' : 'human'
 
@@ -438,13 +451,19 @@ export function Verify() {
     void device.close()
   }
 
-  const plugIn = async (overNetwork = false) => {
+  const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
     setDeviceError('')
     setConnecting(true)
     try {
-      const found = overNetwork ? await connectDeviceOverNetwork(deviceUrl.trim(), pairingToken.trim() || undefined) : await connectDevice()
+      // The Android link gets no Pi token, and leaves the saved Pi address alone.
+      const found =
+        link === 'android'
+          ? await connectDeviceOverNetwork(ANDROID_URL)
+          : link === 'network'
+            ? await connectDeviceOverNetwork(deviceUrl.trim(), pairingToken.trim() || undefined)
+            : await connectDevice()
       if (!mounted.current) return void found.close()
-      if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl.trim())
+      if (link === 'network') localStorage.setItem('pulse-device-url', deviceUrl.trim())
       watchForLoss(found, () => dropDevice(found, 'The Pulse device disconnected. Back on the virtual enclave.'))
       found.onPreview = setPreview
       resetRun()
@@ -453,7 +472,8 @@ export function Verify() {
       setLevel('strong')
       setAttack((a) => (a === 'deepfake' || a === 'replay' ? 'none' : a))
     } catch (e) {
-      setDeviceError(e instanceof Error ? e.message : String(e))
+      const message = e instanceof Error ? e.message : String(e)
+      setDeviceError(link === 'android' ? `${message} Open the Pulse OS-Enclave app on the phone, then run: ${ANDROID_FORWARD}` : message)
     } finally {
       setConnecting(false)
     }
@@ -467,12 +487,17 @@ export function Verify() {
 
   const blocked = strong ? '' : contestant === 'replay' && !replay ? 'No replay recorded yet' : cameraError
 
+  // An enclave that does not measure a pulse must not borrow the webcam's reading.
+  const pulseUnmeasured = s.deviceVerdict ? s.deviceVerdict.axes?.cardio === 'na' : androidOwnsCheck && !hello.pulse
+
   // Once the device has decided, its own reading is the one that counts.
-  const shownBpm = s.deviceVerdict
-    ? s.deviceVerdict.bpm
-    : s.pulse && (s.pulse.present || s.pulse.rhythm === 'regular')
-      ? s.pulse.bpm
-      : 0
+  const shownBpm = pulseUnmeasured
+    ? 0
+    : s.deviceVerdict
+      ? s.deviceVerdict.bpm
+      : s.pulse && (s.pulse.present || s.pulse.rhythm === 'regular')
+        ? s.pulse.bpm
+        : 0
 
   // The server's token is the authority; the browser's own verdict is only a fallback.
   const claims = readClaims(s.server?.token)
@@ -567,9 +592,10 @@ export function Verify() {
           <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
           {strong && realDevice?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
           <div className="picture-tags">
+            {androidOwnsCheck && <span className="tag tag-ok">{ANDROID_BADGE}</span>}
             {deviceJudgesEyes ? (
               <span className="tag tag-ok">{usingVirtual ? 'Virtual device camera' : 'Device camera'}</span>
-            ) : (
+            ) : androidOwnsCheck ? null : (
               s.phase !== 'idle' && <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
             )}
             {strong && s.fingerOn !== null && (
@@ -581,6 +607,7 @@ export function Verify() {
           </div>
           <div className="picture-notes">
             {usingVirtual && <p className="muted">Preview only. The simulated enclave never reads this video.</p>}
+            {androidOwnsCheck && !hello.camera && <p className="muted">Preview only. The phone decides without this video.</p>}
             {cameraError && <p className="notice">{cameraError}</p>}
             {contestant === 'replay' && !hasReplayVideo && <p className="notice">Replaying recorded sensor data (no video saved).</p>}
           </div>
@@ -604,15 +631,17 @@ export function Verify() {
             <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>{shownBpm ? Math.round(shownBpm) : '--'}</span>
             <span className="unit">beats per minute</span>
           </div>
-          <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
+          <Wave values={pulseUnmeasured ? [] : (s.pulse?.wave ?? [])} alive={!pulseUnmeasured && !!s.pulse?.present} />
           <p className="muted small">
-            {s.deviceVerdict
-              ? s.deviceVerdict.bpm
-                ? 'Pulse read and signed by the device'
-                : 'The device found no pulse'
-              : s.pulse?.present
-                ? 'Pulse found'
-                : (s.pulse?.reason ?? 'Waiting to start')}
+            {pulseUnmeasured
+              ? 'Pulse not measured by this enclave'
+              : s.deviceVerdict
+                ? s.deviceVerdict.bpm
+                  ? 'Pulse read and signed by the device'
+                  : 'The device found no pulse'
+                : s.pulse?.present
+                  ? 'Pulse found'
+                  : (s.pulse?.reason ?? 'Waiting to start')}
           </p>
 
           {banner && (
@@ -654,18 +683,44 @@ export function Verify() {
 
         <div className="controls">
           {strong && (
-            <section className="panel enclave" aria-label="Virtual Hardware Enclave">
+            <section
+              className={`panel enclave ${androidLive ? 'enclave-live' : ''}`}
+              aria-label={realDevice ? 'Hardware enclave' : 'Virtual Hardware Enclave'}
+            >
               <div className="panel-head">
                 <h2>{realDevice ? 'Hardware enclave' : 'Virtual Hardware Enclave'}</h2>
                 {(!realDevice || realDevice.simulated) && <span className="badge badge-warn">Simulated hardware enclave</span>}
+                {androidLive && <span className="badge badge-good">{ANDROID_BADGE}</span>}
               </div>
               {realDevice ? (
-                <p>
-                  <strong>{realDevice.hello.id}</strong> is attached ({sensorNames(realDevice.hello)}). The virtual enclave is idle; disconnect in
-                  the setup drawer below to use it.
-                </p>
+                <>
+                  <p>
+                    <strong>{realDevice.hello.id}</strong> is attached{androidLive ? '' : ` (${sensorNames(realDevice.hello)})`}. The virtual
+                    enclave is idle; disconnect in the setup drawer below to use it.
+                  </p>
+                  {androidLive && (
+                    <>
+                      <ul className="device-caps" aria-label="Hardware capabilities">
+                        {androidSensors(realDevice.hello).map((name) => (
+                          <li key={name} className="tag tag-ok">
+                            {name}
+                          </li>
+                        ))}
+                      </ul>
+                      {!realDevice.hello.pulse && (
+                        <p className="muted small">No heart-rate sensor: a pass has to come from Reflex + Physicality.</p>
+                      )}
+                    </>
+                  )}
+                </>
               ) : (
                 <>
+                  <button className="android-connect" title={ANDROID_FORWARD} disabled={running || connecting} onClick={() => void plugIn('android')}>
+                    Connect Android OS-Enclave
+                  </button>
+                  <p className="muted small">
+                    Phone on USB, then: <code>{ANDROID_FORWARD}</code>
+                  </p>
                   <div className="choice choice-profiles" role="group" aria-label="Simulated body">
                     {PROFILES.map((p) => (
                       <button key={p.id} aria-pressed={simProfile === p.id} disabled={running} onClick={() => chooseProfile(p.id)}>
@@ -730,7 +785,11 @@ export function Verify() {
         pulse={s.pulse}
         stimuli={s.stimuli}
         deviceVerdict={s.deviceVerdict}
-        physicalSensors={strong ? [hello.ir && 'IR camera', hello.gyro && 'gyroscope'].filter((x): x is string => !!x) : []}
+        physicalSensors={
+          strong
+            ? [hello.ir && 'IR camera', hello.gyro && 'gyroscope', androidLive && 'raw µT magnetometer'].filter((x): x is string => !!x)
+            : []
+        }
       />
 
       <details className="panel drawer">
@@ -749,6 +808,16 @@ export function Verify() {
               </>
             ) : (
               <>
+                {strong && (
+                  <>
+                    <button title={ANDROID_FORWARD} disabled={running || connecting} onClick={() => void plugIn('android')}>
+                      Connect Android OS-Enclave
+                    </button>
+                    <span className="small">
+                      Phone on USB, then: <code>{ANDROID_FORWARD}</code>
+                    </span>
+                  </>
+                )}
                 <button disabled={!serialSupported || running || connecting} onClick={() => void plugIn()}>
                   Connect over USB
                 </button>
@@ -761,7 +830,7 @@ export function Verify() {
                   placeholder="Pi pairing token (optional)"
                   aria-label="Pi pairing token (optional)"
                 />
-                <button disabled={running || connecting} onClick={() => void plugIn(true)}>
+                <button disabled={running || connecting} onClick={() => void plugIn('network')}>
                   Connect over the network
                 </button>
               </>
@@ -787,6 +856,7 @@ export function Verify() {
               <option value="phone">A fingertip on a phone camera</option>
             </select>
             {strong && hello.pulse && <span className="small">Strong check: the device's own pulse sensor is used instead.</span>}
+            {androidOwnsCheck && !hello.pulse && <span className="small">Strong check: this enclave does not measure a pulse.</span>}
           </label>
         </div>
         {pulseSource === 'phone' && contestant === 'human' && (

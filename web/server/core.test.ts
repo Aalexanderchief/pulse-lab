@@ -143,6 +143,28 @@ describe('challenge & verify', () => {
     ).toEqual({ ok: false, error: 'bad-signature' })
   })
 
+  it('accepts the Android OS-Enclave (pulse-phone-01) on a 2-axis quorum with its own derived key', () => {
+    const dev = 'pulse-phone-01'
+    const key = deriveDeviceKey(dev)
+    expect(key).toBe(createHmac('sha256', 'test-master-key').update(dev).digest('hex'))
+    expect(key).not.toBe(deriveDeviceKey('pulse-pi-01'))
+
+    const axes: AxesSummary = { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true }
+    const c = newChallenge({ siteKey: 'meridian-bank', ctx: BANK_CTX }, 1000)
+    const request = { challenge: c, level: 'strong' as const, deviceId: dev, pass: true, score: 88, axes }
+
+    // Another device's key cannot sign for the phone.
+    const crossSig = signStrong(c.nonce, c.ctx, dev, true, 88, deriveDeviceKey('pulse-pi-01'))
+    expect(verify({ ...request, sig: crossSig }, 1012)).toEqual({ ok: false, error: 'bad-signature' })
+
+    const v = verify({ ...request, sig: signStrong(c.nonce, c.ctx, dev, true, 88, key) }, 1012)
+    expect(v.ok).toBe(true)
+    if (!v.ok) return
+    expect(
+      siteVerify({ token: v.token, expectedSiteKey: 'meridian-bank', expectedCtx: BANK_CTX, siteSecret: 'test-bank-secret' }, 1013),
+    ).toMatchObject({ success: true, human: true, level: 'strong', score: 88, deviceId: dev, axes })
+  })
+
   it('rejects a revoked deviceId even with a valid signature', () => {
     const c = newChallenge({ siteKey: 'meridian-bank', ctx: BANK_CTX }, 1000)
     const sig = signStrong(c.nonce, c.ctx, 'pulse-revoked-01', true, 90)

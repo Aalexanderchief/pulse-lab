@@ -204,6 +204,10 @@ export function Phone() {
                 </div>
               )}
             </div>
+            <p className="muted small">
+              Standard mobile browsers block the raw µT magnetometer by default: Android's fused compass filters out mild steel, so only strong
+              magnets pull it in-browser. Use the <strong>Native Android OS-Enclave APK</strong> for raw µT metal/servo detection.
+            </p>
             {mag?.active ? (
               <>
                 {mag.mode === 'compass-gyro' && mag.headingDeg !== null && mag.gyroHeadingDeg !== null ? (
