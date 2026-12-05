@@ -10,8 +10,8 @@
 
 #include <Arduino.h>
 #include <esp_random.h>
-#include <mbedtls/md.h>
 
+#include "hmac_sha256.h"
 #include "secrets.h" // DEVICE_KEY; copy include/secrets.example.h to include/secrets.h
 
 static const char *DEVICE_ID = "pulse-esp-01";
@@ -99,14 +99,8 @@ static bool readPulse(uint32_t now, int &bpm) {
 
 // HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
 static String sign(const String &nonce, bool pass, int score) {
-  const String message = nonce + "|" + (pass ? "1" : "0") + "|" + String(score);
-  unsigned char mac[32];
-  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
-                  (const unsigned char *)DEVICE_KEY, strlen(DEVICE_KEY),
-                  (const unsigned char *)message.c_str(), message.length(), mac);
   char hex[65];
-  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", mac[i]);
-  hex[64] = 0;
+  pulse::signVerdict(DEVICE_KEY, nonce.c_str(), pass, score, hex);
   return String(hex);
 }
 

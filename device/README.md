@@ -78,4 +78,6 @@ a hand is at the device, and the pulse proves the hand is alive. Say it that way
   full run through the browser, accepted by the server).
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.
-- The ESP32 firmware has never run on a board.
+- The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
+  against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
+  the beat detection and the button timing are untested against a real sensor.
