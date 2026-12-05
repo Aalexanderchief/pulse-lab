@@ -1,11 +1,12 @@
 """The device's own copy of the maths in web/src/signal/.
 
 The thresholds must stay in step with web/src/signal/config.ts: the browser and the device
-have to agree on what a pulse and a reaction are.
+have to agree on what a pulse, a reaction and a followed instruction are.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -30,6 +31,23 @@ GAZE_SIGN = 1
 GAZE_SHIFT_THRESHOLD = 0.12
 GAZE_BASELINE_MS = 400
 GAZE_MIN_MS = 120
+HEART_RATE_WINDOW_MS = 6_000
+HEART_RATE_JUMP_BPM = 2  # a rise this big after a stimulus earns a small bonus, never required
+
+# Face tasks (web/src/signal/tasks.ts): an instruction appears and the face must follow it in time.
+TASK_KINDS = ("blink", "left", "right", "nod", "tilt")
+TASK_WINDOW_MS = 3_800  # time allowed to follow one instruction
+TASK_MIN_MS = 250  # nobody reads and obeys faster than this: earlier movement was already under way
+TASK_BASELINE_MS = 200  # rest pose = the last moment before the instruction
+TASK_BLINKS = 2  # "Blink twice"
+HEAD_YAW_SIGN = 1  # positive yaw = the subject turns to their own left. Confirm on a face.
+HEAD_TURN_THRESHOLD = 0.25  # change in yaw (face widths, about -1 to 1)
+NOD_THRESHOLD = 0.07  # change in pitch (share of the eyes-to-chin distance)
+TILT_THRESHOLD_DEG = 10
+
+# Landmark numbers in the 478-point face mesh used for the head pose (web/src/sensors/face.ts).
+FACE_EDGE_A, FACE_EDGE_B, NOSE_TIP, CHIN = 234, 454, 1, 152
+EYE_OUTER_A, EYE_OUTER_B = 33, 263  # the subject's right eye (left of the picture), then the left eye
 
 # Hand flinch on the gyroscope, in degrees a second (the same numbers as the ESP32 firmware).
 FLINCH_MIN_DPS = 6.0
@@ -176,6 +194,139 @@ def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str) -> tuple[float | Non
         if abs(moved) >= GAZE_SHIFT_THRESHOLD:
             return d, (moved > 0 if side == "R" else moved < 0)
     return None, False
+
+
+def heart_rate_between(beat_times_ms, from_ms: float, to_ms: float) -> float | None:
+    """Beats a minute between two moments; None with fewer than 3 beats inside."""
+    inside = [b for b in beat_times_ms if from_ms <= b <= to_ms]
+    if len(inside) < 3:
+        return None
+    return 60_000.0 * (len(inside) - 1) / (inside[-1] - inside[0])
+
+
+# ---- Head pose and face tasks ----------------------------------------------------------------
+
+
+def head_pose(points, width: float, height: float) -> tuple[float, float, float]:
+    """(yaw, pitch, roll) from face-mesh landmarks (objects with .x and .y from 0 to 1), as the browser does.
+
+    yaw: positive when the subject turns toward their own left, about -1 to 1.
+    pitch: grows when the subject looks down (nose toward chin), about 0.3 to 0.8.
+    roll: degrees, the angle of the line between the outer eye corners.
+    """
+    edge_a, edge_b, nose = points[FACE_EDGE_A], points[FACE_EDGE_B], points[NOSE_TIP]
+    eye_a, eye_b = points[EYE_OUTER_A], points[EYE_OUTER_B]
+    eye_y = (eye_a.y + eye_b.y) / 2
+    # A subject turning to their own left moves the nose toward the picture's right edge.
+    yaw = ((nose.x - edge_a.x) / ((edge_b.x - edge_a.x) or 1e-6) - 0.5) * 2
+    pitch = (nose.y - eye_y) / ((points[CHIN].y - eye_y) or 1e-6)
+    roll = math.degrees(math.atan2((eye_b.y - eye_a.y) * height, (eye_b.x - eye_a.x) * width))
+    return yaw, pitch, roll
+
+
+def pick_tasks(count: int, random_below) -> list[str]:
+    """`count` different tasks, never both left and right; random_below(n) gives 0 to n-1."""
+    pool = list(TASK_KINDS)
+    picked: list[str] = []
+    while len(picked) < count and pool:
+        kind = pool.pop(random_below(len(pool)))
+        picked.append(kind)
+        # Left and right in one run would make the second one easy to guess.
+        if kind in ("left", "right"):
+            other = "right" if kind == "left" else "left"
+            if other in pool:
+                pool.remove(other)
+    return picked
+
+
+@dataclass
+class PoseFrames:
+    """The face as seen, one entry per frame (times in ms)."""
+
+    t: list[float]
+    blink: list[float]
+    yaw: list[float]
+    pitch: list[float]
+    roll: list[float]
+
+
+@dataclass
+class TaskResult:
+    kind: str
+    at_ms: float  # when the instruction appeared
+    done: bool
+    latency_ms: float | None  # from the instruction to the first sign of following it
+    detail: str  # one line for the evidence list
+
+
+def _rest_before(t, v, at_ms: float) -> float | None:
+    """The subject's rest value just before the instruction; None when the face was not seen then."""
+    before = [x for tt, x in zip(t, v) if at_ms - TASK_BASELINE_MS <= tt < at_ms]
+    return float(np.median(before)) if before else None
+
+
+def _window_frames(t, at_ms: float) -> list[int]:
+    """Indexes of the frames inside the window in which the instruction may be followed."""
+    return [i for i, tt in enumerate(t) if TASK_MIN_MS <= tt - at_ms <= TASK_WINDOW_MS]
+
+
+def judge_task(kind: str, f: PoseFrames, at_ms: float) -> TaskResult:
+    """Did the face follow the instruction `kind` shown at `at_ms`? Same rules as judgeTask in the browser."""
+
+    def fail(detail: str) -> TaskResult:
+        return TaskResult(kind, at_ms, False, None, detail)
+
+    def done(i: int, verb: str) -> TaskResult:
+        d = f.t[i] - at_ms
+        return TaskResult(kind, at_ms, True, d, f"{verb} after {round(d)} ms")
+
+    frames = _window_frames(f.t, at_ms)
+    if not frames:
+        return fail("no face seen")
+
+    if kind == "blink":
+        blinks = [b for b in blink_onsets(f.t, f.blink) if TASK_MIN_MS <= b - at_ms <= TASK_WINDOW_MS]
+        if len(blinks) >= TASK_BLINKS:
+            d = blinks[0] - at_ms
+            return TaskResult(kind, at_ms, True, d, f"{len(blinks)} blinks, first after {round(d)} ms")
+        return fail("only one blink" if len(blinks) == 1 else "no blink")
+
+    if kind in ("left", "right"):
+        rest = _rest_before(f.t, f.yaw, at_ms)
+        if rest is None:
+            return fail("no face before the instruction")
+        # The first clear turn decides: a recording that happens to turn the wrong way fails.
+        for i in frames:
+            moved = (f.yaw[i] - rest) * HEAD_YAW_SIGN
+            if abs(moved) < HEAD_TURN_THRESHOLD:
+                continue
+            went_left = moved > 0
+            return done(i, "turned") if went_left == (kind == "left") else fail("turned the wrong way")
+        return fail("head did not turn")
+
+    if kind == "nod":
+        rest = _rest_before(f.t, f.pitch, at_ms)
+        if rest is None:
+            return fail("no face before the instruction")
+        # Down past the threshold, then back up most of the way.
+        down = None
+        for i in frames:
+            moved = f.pitch[i] - rest
+            if down is None:
+                if moved >= NOD_THRESHOLD:
+                    down = i
+            elif moved <= NOD_THRESHOLD / 2:
+                return done(down, "nodded")
+        return fail("head did not nod" if down is None else "head went down but did not come back")
+
+    # tilt: either side
+    rest = _rest_before(f.t, f.roll, at_ms)
+    if rest is None:
+        return fail("no face before the instruction")
+    for i in frames:
+        if abs(f.roll[i] - rest) >= TILT_THRESHOLD_DEG:
+            return done(i, "tilted")
+    return fail("head did not tilt")
 
 
 def flinch_latency(t_ms, motion, stimulus_ms: float) -> float | None:

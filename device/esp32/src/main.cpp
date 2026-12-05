@@ -44,7 +44,9 @@ static const uint32_t FINGER_GAP_MS = 500;    // a finger gone for longer than t
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
-static const uint32_t BASELINE_MS = 12000;
+// The first stimulus lands at a random moment in this range after start (no camera, so no face tasks).
+static const uint32_t FIRST_MIN_MS = 9000;
+static const uint32_t FIRST_MAX_MS = 12000;
 static const uint32_t GAP_MIN_MS = 3500;
 static const uint32_t GAP_MAX_MS = 7000;
 static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
@@ -231,7 +233,7 @@ static void readFinger(uint32_t now) {
 static void startCheck(const String &newNonce, int n) {
   nonce = newNonce;
   stimuli = constrain(n, 1, MAX_STIMULI);
-  uint32_t at = millis() + BASELINE_MS;
+  uint32_t at = millis() + FIRST_MIN_MS + esp_random() % (FIRST_MAX_MS - FIRST_MIN_MS + 1); // the device picks this moment too
   for (int i = 0; i < stimuli; i++) {
     planAt[i] = at;
     reactionMs[i] = -1;

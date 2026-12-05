@@ -2,6 +2,7 @@
 // One JSON object per line (or per WebSocket message) in both directions.
 // The protocol is written down in device/PROTOCOL.md; change both together.
 import type { Side } from '../signal/reactions'
+import { TASK_KINDS, type TaskKind } from '../signal/tasks'
 
 export interface DeviceHello {
   id: string
@@ -15,6 +16,15 @@ export interface DeviceHello {
   finger?: boolean
   /** True when the device says it is a stand-in with a scripted body (device/pi/fake_device.py). */
   sim?: boolean
+  /** True when the device gives and judges the face tasks itself (Raspberry Pi). */
+  tasks?: boolean
+}
+
+/** One face task as the device judged it, in its verdict. */
+export interface DeviceTask {
+  kind: TaskKind
+  done: boolean
+  ms: number | null
 }
 
 export interface DeviceVerdict {
@@ -23,6 +33,8 @@ export interface DeviceVerdict {
   score: number
   bpm: number
   reactions: number
+  /** Every face task the device gave, in order. Display only: pass and score already include them. */
+  tasks?: DeviceTask[]
   /** Heart rate from the second, infrared pulse sensor (0 = none found); absent when there is no such sensor. */
   bpm2?: number
   /** True when both pulse readings show the same heart rate. */
@@ -37,6 +49,10 @@ export interface DeviceHandlers {
   onSample?(deviceMs: number, pulse: number, motion: number, finger?: boolean): void
   onStimulus?(index: number, side: Side, deviceMs: number): void
   onReaction?(index: number, ms: number): void
+  /** The device has just given face task `index`; the subject has `windowMs` to follow it. */
+  onTask?(index: number, kind: TaskKind, windowMs: number): void
+  /** The device judged face task `index`. Display only. */
+  onTaskDone?(index: number, done: boolean, ms: number | null, detail: string): void
   onVerdict?(v: DeviceVerdict): void
   onLost?(): void
 }
@@ -70,6 +86,9 @@ function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) =>
   else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0, m.f === undefined ? undefined : !!m.f)
   else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
   else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
+  // A kind this browser does not know cannot be shown, so it is left out.
+  else if (m.type === 'task' && TASK_KINDS.includes(m.kind)) device.handlers.onTask?.(m.i, m.kind, m.ms)
+  else if (m.type === 'task_done') device.handlers.onTaskDone?.(m.i, !!m.done, m.ms ?? null, String(m.detail ?? ''))
   else if (m.type === 'verdict') device.handlers.onVerdict?.(m)
   else if (m.type === 'frame') device.onPreview?.(`data:image/jpeg;base64,${m.jpg}`)
 }

@@ -1,8 +1,9 @@
 import QRCode from 'qrcode'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { DataPanel } from '../components/DataPanel'
 import { Wave } from '../components/Wave'
+import { Wordmark } from '../components/Wordmark'
 import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
@@ -17,6 +18,8 @@ import {
   type ReplayData,
   type Snapshot,
 } from '../session/session'
+import { CONFIG } from '../signal/config'
+import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { reacted } from '../signal/verdict'
 
 const FAKE_VIDEO = '/attackers/fake.mp4'
@@ -25,8 +28,8 @@ const REPLAY_DATA = '/attackers/replay.json'
 
 const PHONE_TEXT: Record<PhoneStatus, string> = {
   waiting: 'Scan the code with the phone',
-  connected: 'Phone connected, finger on the camera',
-  'finger-off': 'Phone connected: cover the rear camera and flash with a fingertip',
+  connected: 'Phone sensor: finger on',
+  'finger-off': 'Phone sensor: cover the rear camera with a fingertip',
   lost: 'The phone disconnected',
   error: 'Could not reach the pairing service',
 }
@@ -51,7 +54,6 @@ function download(name: string, blob: Blob) {
 
 export function Verify() {
   const [params] = useSearchParams()
-  const returnTo = params.get('return')
   const [level, setLevel] = useState<Level>(params.get('level') === 'strong' ? 'strong' : 'quick')
   const [contestant, setContestant] = useState<Contestant>('human')
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
@@ -192,11 +194,9 @@ export function Verify() {
         if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
           recorder.current.stop()
         }
-        if (snapshot.phase === 'done' && snapshot.server?.token) sessionStorage.setItem('pulse-token', snapshot.server.token)
       },
     })
     session.current = run
-    sessionStorage.removeItem('pulse-token')
     await run.start()
   }, [contestant, device, forge, level, pulseSource, replay])
 
@@ -235,31 +235,265 @@ export function Verify() {
     s.phase !== 'done' || !s.verdict
       ? null
       : rejected
-        ? { tone: 'bad', title: 'REJECTED BY THE SERVER', sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `Server said: ${s.server?.error}` }
+        ? {
+            tone: 'bad',
+            title: 'Rejected by the server',
+            sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `The server said: ${s.server?.error}`,
+          }
         : s.verdict.pass
-          ? { tone: 'good', title: level === 'strong' ? 'HUMAN · SIGNED' : 'HUMAN', sub: 'A living body answered in real time.' }
-          : { tone: 'bad', title: 'NO BODY DETECTED', sub: 'Nothing here reacted the way a body does.' }
+          ? { tone: 'good', title: level === 'strong' ? "You're human. Signed." : "You're human.", sub: 'A living body answered in real time.' }
+          : { tone: 'bad', title: 'No body detected', sub: 'Nothing here reacted the way a body does.' }
+
+  const [drawer, setDrawer] = useState(false)
+  useEffect(() => {
+    if (!drawer) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setDrawer(false)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drawer])
+
+  // The room goes dark while the check runs, so the white flash lands hard.
+  const lightsDown = s.phase === 'starting' || s.phase === 'running' || s.phase === 'deciding'
+  const step = STEP_OF[s.phase]
+  const head = HEAD[s.phase]
+  // Read the clock while drawing: a surprise is "watching" until its reaction window closes. The
+  // session redraws several times a second while a check runs, so this stays current.
+  // oxlint-disable-next-line react/purity
+  const now = performance.now()
+  const pulseLabel =
+    level === 'strong' && device?.hello.pulse
+      ? 'Pulse sensor'
+      : pulseSource === 'phone' && contestant === 'human'
+        ? 'Pulse · phone fingertip'
+        : 'Pulse · from the camera'
 
   return (
-    <div className="verify">
-      {s.flash && <div className={`flash flash-${s.flash}`} />}
+    <div className={`verify ${lightsDown ? 'lights-down' : ''}`}>
+      {s.flash && <div className="flash" />}
 
-      <header className="bar">
-        <Link to="/" className="logo">
-          PULSE
+      <header className="topbar">
+        <Link to="/" className="brand" aria-label="Pulse home">
+          <Wordmark />
         </Link>
         <div className="seg" role="group" aria-label="Check level">
           <button className={level === 'quick' ? 'on' : ''} disabled={running} onClick={() => setLevel('quick')}>
-            Quick check
+            Quick
           </button>
           <button className={level === 'strong' ? 'on' : ''} disabled={running} onClick={() => setLevel('strong')}>
-            Strong check
+            Strong
           </button>
         </div>
+        <button className="ghost demo-toggle" onClick={() => setDrawer(true)} aria-expanded={drawer} aria-controls="demo-drawer" aria-label="Demo controls">
+          <SlidersIcon />
+          <span>Demo controls</span>
+        </button>
+      </header>
+
+      <main className="stage">
+        <section className="cam" aria-label="Camera">
+          <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
+          {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
+          <div className="cam-oval" aria-hidden="true">
+            <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
+          </div>
+          <div className="cam-tags">
+            <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
+              <span className="chip-dot" aria-hidden="true" />
+              {s.faceFound ? 'Face found' : 'Looking for a face'}
+            </span>
+            {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
+            {device?.simulated && <span className="chip chip-warn">Simulated device</span>}
+            {level === 'strong' && s.fingerOn !== null && (
+              <span className={`chip ${s.fingerOn ? 'chip-ok' : 'chip-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
+            )}
+            {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
+            {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
+          </div>
+          {s.task && (
+            <div className="cam-prompt" key={s.task.index} role="status">
+              <span className="cam-prompt-icon" aria-hidden="true">
+                <TaskIcon kind={s.task.kind} />
+              </span>
+              <span>{TASK_TEXT[s.task.kind]}</span>
+              <span className="cam-prompt-time" style={{ animationDuration: `${CONFIG.taskWindowMs}ms` }} aria-hidden="true" />
+            </div>
+          )}
+          {contestant === 'human' && cameraError && <p className="cam-note">{cameraError}</p>}
+          {contestant === 'replay' && !hasReplayVideo && <p className="cam-note">Replaying recorded sensor data (no video saved).</p>}
+        </section>
+
+        <section className="panel" aria-live="polite">
+          <ol className="steps" aria-label="Progress">
+            {STEPS.map((name, i) => (
+              <li key={name} className={i < step ? 'done' : i === step ? 'on' : ''} aria-current={i === step ? 'step' : undefined}>
+                {name}
+              </li>
+            ))}
+          </ol>
+
+          {banner ? (
+            <div className={`verdict verdict-${banner.tone}`} role="status">
+              <span className="verdict-icon" aria-hidden="true">
+                {banner.tone === 'good' ? <CheckIcon /> : <CrossIcon />}
+              </span>
+              <div>
+                <h1>{banner.title}</h1>
+                <p>{banner.sub}</p>
+                <p className="verdict-score">Score {s.verdict!.score} of 100</p>
+              </div>
+              <ul>
+                {s.verdict!.reasons.map((r) => (
+                  <li key={r}>{r}</li>
+                ))}
+              </ul>
+              {forge && level === 'strong' && s.deviceVerdict && (
+                <p className="forge-note">
+                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99"
+                  with that signature.
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="headline">
+              <h1>{s.task ? TASK_TEXT[s.task.kind] : s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}</h1>
+              <p>
+                {s.task
+                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. Keep your finger on the sensor.`
+                  : s.phase === 'error'
+                    ? s.message
+                    : s.phase === 'idle'
+                      ? level === 'strong'
+                        ? STRONG_INTRO
+                        : QUICK_INTRO
+                      : head.sub}
+              </p>
+            </div>
+          )}
+
+          <div className="pulse">
+            <div className="pulse-head">
+              <span className="label">{pulseLabel}</span>
+              <span className={`pulse-state ${s.pulse?.present || shownBpm ? 'on' : ''}`}>
+                <span className="chip-dot" aria-hidden="true" />
+                {s.pulse?.present || shownBpm ? 'Reading' : running ? 'Waiting for a beat' : 'Ready'}
+              </span>
+            </div>
+            <div className="bpm-row">
+              <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>
+                {shownBpm ? Math.round(shownBpm) : '--'}
+                {shownBpm > 0 && <span className="bpm-heart" style={{ animationDuration: `${60 / shownBpm}s` }} aria-hidden="true" />}
+              </span>
+              <span className="bpm-unit">
+                beats per
+                <br />
+                minute
+              </span>
+            </div>
+            <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
+            <p className="caption">
+              {s.deviceVerdict
+                ? s.deviceVerdict.bpm
+                  ? 'Pulse read and signed by the device'
+                  : 'The device found no pulse'
+                : s.pulse?.present
+                  ? 'Pulse found'
+                  : s.phase === 'idle'
+                    ? 'Your pulse will appear here'
+                    : (s.pulse?.reason ?? 'Reading')}
+            </p>
+          </div>
+
+          <ol className="checks" aria-label="Checks">
+            {Array.from({ length: s.taskTotal || CONFIG.taskCount }, (_, i) => {
+              const done = s.tasks[i]
+              const live = s.task?.index === i
+              const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
+              const name = done ? TASK_NAME[done.kind] : live && s.task ? TASK_NAME[s.task.kind] : `Instruction ${i + 1}`
+              return (
+                <li key={`t${i}`} className={`check-item check-${state}`} aria-label={`${name}: ${MARKER_LABEL[state]}`}>
+                  <span className="marker-dot" aria-hidden="true">
+                    {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : i + 1}
+                  </span>
+                  {name}
+                </li>
+              )
+            })}
+            {Array.from({ length: CONFIG.stimulusCount }, (_, i) => {
+              const e = s.stimuli[i]
+              const state = !e ? 'wait' : reacted(e) ? 'hit' : now - e.atMs < CONFIG.reactionMaxMs + 150 && s.phase === 'running' ? 'live' : 'miss'
+              return (
+                <li key={`s${i}`} className={`check-item check-${state}`} aria-label={`Surprise: ${MARKER_LABEL[state]}`}>
+                  <span className="marker-dot" aria-hidden="true">
+                    {state === 'hit' ? <CheckIcon /> : state === 'miss' ? <CrossIcon /> : <BoltIcon />}
+                  </span>
+                  Surprise
+                </li>
+              )
+            })}
+          </ol>
+
+          {s.phase === 'done' && (s.stimuli.length > 0 || s.tasks.length > 0) && (
+            <ol className="evidence">
+              {s.tasks.map((t, i) => (
+                <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
+                  <strong>{TASK_NAME[t.kind]}</strong>
+                  <span>{t.detail}</span>
+                  {level === 'strong' && <span>{device?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                </li>
+              ))}
+              {s.stimuli.map((e, i) => (
+                <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
+                  <strong>Surprise flash</strong>
+                  <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                  {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
+                  {e.heartRateDelta !== null && (
+                    <span>
+                      heart {e.heartRateDelta >= 0 ? '+' : ''}
+                      {e.heartRateDelta.toFixed(1)}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+
+          <div className="actions">
+            {running ? (
+              <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(s.progress * 100)}>
+                <span style={{ width: `${s.progress * 100}%` }} />
+              </div>
+            ) : (
+              <button className="primary big" disabled={!!blocked} onClick={() => void start()}>
+                {s.phase === 'done' || s.phase === 'error' ? 'Run again' : 'Start the check'}
+              </button>
+            )}
+            {blocked && !running && (
+              <p className="blocked">
+                {blocked}.{' '}
+                <button className="link" onClick={() => setDrawer(true)}>
+                  Open demo controls
+                </button>
+              </p>
+            )}
+          </div>
+        </section>
+      </main>
+
+      <DataPanel s={s} />
+
+      <div className={`scrim ${drawer ? 'open' : ''}`} onClick={() => setDrawer(false)} aria-hidden="true" />
+      <aside id="demo-drawer" className={`drawer ${drawer ? 'open' : ''}`} aria-label="Demo controls" inert={!drawer}>
+        <div className="drawer-head">
+          <h2>Demo controls</h2>
+          <button className="ghost icon" onClick={() => setDrawer(false)} aria-label="Close demo controls">
+            <CrossIcon />
+          </button>
+        </div>
+
         <label className="field">
-          Contestant
+          Who is in front of the camera
           <select value={contestant} disabled={running} onChange={(e) => setContestant(e.target.value as Contestant)}>
-            <option value="human">Human (live camera)</option>
+            <option value="human">A person (live camera)</option>
             <option value="fake" disabled={!hasFake}>
               Simulated attacker: generated face{hasFake ? '' : ' (no video yet)'}
             </option>
@@ -268,172 +502,171 @@ export function Verify() {
             </option>
           </select>
         </label>
-      </header>
 
-      <main className="stage">
-        <section className="panel picture">
-          <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
-          {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
-          <div className="picture-tags">
-            <span className={`tag ${s.faceFound ? 'tag-ok' : ''}`}>{s.faceFound ? 'Face found' : 'No face'}</span>
-            {contestant !== 'human' && <span className="tag tag-warn">Simulated attacker</span>}
-            {device?.simulated && <span className="tag tag-warn">Simulated device</span>}
-            {level === 'strong' && s.fingerOn !== null && (
-              <span className={`tag ${s.fingerOn ? 'tag-ok' : 'tag-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
-            )}
-            {level === 'strong' && device?.hello.camera && <span className="tag tag-ok">Device camera</span>}
-          </div>
-          {contestant === 'human' && cameraError && <p className="notice">{cameraError}</p>}
-          {contestant === 'replay' && !hasReplayVideo && <p className="notice">Replaying recorded sensor data (no video saved).</p>}
-        </section>
-
-        <section className="panel readout">
-          <div className="heart">
-            <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>{shownBpm ? Math.round(shownBpm) : '--'}</span>
-            <span className="unit">beats per minute</span>
-          </div>
-          <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />
-          <p className="muted small">
-            {s.deviceVerdict ? (s.deviceVerdict.bpm ? 'Pulse read and signed by the device' : 'The device found no pulse') : s.pulse?.present ? 'Pulse found' : (s.pulse?.reason ?? 'Waiting to start')}
-          </p>
-
-          <ol className="evidence">
-            {s.stimuli.length === 0 && <li className="muted">Three stimuli will come at moments nobody can predict.</li>}
-            {s.stimuli.map((e, i) => (
-              <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                <span className="ev-name">
-                  Stimulus {i + 1} · {e.side === 'L' ? 'left' : 'right'}
-                </span>
-                <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
-                <span>
-                  {e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward it' : 'the wrong way'}` : 'eyes still'}
-                </span>
-                {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
-                {e.heartRateDelta !== null && (
-                  <span>
-                    heart {e.heartRateDelta >= 0 ? '+' : ''}
-                    {e.heartRateDelta.toFixed(1)}
-                  </span>
-                )}
-              </li>
+        <label className="field">
+          Camera
+          <select value={cameraId} disabled={running || contestant !== 'human'} onChange={(e) => setCameraId(e.target.value)}>
+            <option value="">Default camera</option>
+            {cameras.map((c) => (
+              <option key={c.deviceId} value={c.deviceId}>
+                {c.label || 'Camera'}
+              </option>
             ))}
-          </ol>
+          </select>
+        </label>
 
-          {banner && (
-            <div className={`verdict verdict-${banner.tone}`} role="status">
-              <strong>{banner.title}</strong>
-              <span>{banner.sub}</span>
-              <ul>
-                {s.verdict!.reasons.map((r) => (
-                  <li key={r}>{r}</li>
-                ))}
-              </ul>
-              {forge && level === 'strong' && s.deviceVerdict && (
-                <p className="small">
-                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99"
-                  with that signature.
-                </p>
-              )}
-            </div>
-          )}
-          {s.phase === 'error' && <p className="notice">{s.message}</p>}
+        <label className="field">
+          Pulse from
+          <select value={pulseSource} disabled={running || contestant !== 'human'} onChange={(e) => setPulseSource(e.target.value as PulseSourceKind)}>
+            <option value="face">The face, through this camera</option>
+            <option value="phone">A fingertip on a phone camera</option>
+          </select>
+        </label>
 
-          <div className="actions">
-            <button className="primary" disabled={running || !!blocked} onClick={() => void start()}>
-              {s.phase === 'done' || s.phase === 'error' ? 'Run again' : running ? s.message || 'Running' : 'Start the check'}
-            </button>
-            {blocked && !running && <span className="muted small">{blocked}</span>}
-            {running && <progress value={s.progress} max={1} />}
-            {s.phase === 'done' && returnTo === 'bank' && s.server?.ok && (
-              <Link className="button" to="/bank">
-                Return to the bank
-              </Link>
-            )}
-          </div>
-        </section>
-      </main>
-
-      <section className="panel setup">
-        <h2>Sensors</h2>
-        <div className="setup-grid">
-          <label className="field">
-            Camera
-            <select value={cameraId} disabled={running || contestant !== 'human'} onChange={(e) => setCameraId(e.target.value)}>
-              <option value="">Default camera</option>
-              {cameras.map((c) => (
-                <option key={c.deviceId} value={c.deviceId}>
-                  {c.label || 'Camera'}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            Pulse from
-            <select value={pulseSource} disabled={running || contestant !== 'human'} onChange={(e) => setPulseSource(e.target.value as PulseSourceKind)}>
-              <option value="face">The face, through this camera</option>
-              <option value="phone">A fingertip on a phone camera</option>
-            </select>
-          </label>
-          {level === 'strong' && (
-            <div className="field">
-              Pulse device
-              {device ? (
-                <span>
-                  {device.hello.id} connected ({[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button'].filter(Boolean).join(', ')})
-                </span>
-              ) : (
-                <span className="row">
-                  <button disabled={!serialSupported} onClick={() => void plugIn()}>
-                    Connect over USB
-                  </button>
-                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
-                  <button onClick={() => void plugIn(true)}>Connect over the network</button>
-                  {import.meta.env.DEV && (
-                    <>
-                      <button onClick={() => setDevice(simulatedDevice(true))}>Simulated device</button>
-                      <button onClick={() => setDevice(simulatedDevice(false))}>Simulated, sensor empty</button>
-                    </>
-                  )}
-                </span>
-              )}
-              {!serialSupported && <span className="muted small">USB devices need Chrome or Edge on a computer.</span>}
-              {deviceError && <span className="notice">{deviceError}</span>}
-              {device && (
-                <button disabled={running} onClick={() => void device.close().then(() => {
-                  setDevice(null)
-                  setPreview('')
-                })}>
-                  Disconnect
-                </button>
-              )}
-            </div>
-          )}
-          {level === 'strong' && (
-            <label className="check">
-              <input type="checkbox" checked={forge} disabled={running} onChange={(e) => setForge(e.target.checked)} />
-              Simulated attacker: change the device's verdict in the browser
-            </label>
-          )}
-        </div>
         {pulseSource === 'phone' && contestant === 'human' && (
           <div className="phone-pair">
-            {phoneQr ? <img src={phoneQr} alt="QR code that opens the phone sensor page" width={220} height={220} /> : <div className="qr-wait">Getting a pairing code</div>}
+            {phoneQr ? <img src={phoneQr} alt="QR code that opens the phone sensor page" width={180} height={180} /> : <div className="qr-wait">Getting a pairing code</div>}
             <div>
               <p>{phoneStatus ? PHONE_TEXT[phoneStatus] : ''}</p>
-              <p className="muted small">{phoneUrl}</p>
-              <p className="muted small">Samples go straight from the phone to this page, not through the server.</p>
+              <p className="small muted">{phoneUrl}</p>
+              <p className="small muted">Samples go straight from the phone to this page, not through the server.</p>
             </div>
           </div>
         )}
-        {s.phase === 'done' && contestant === 'human' && (
-          <p>
-            <button onClick={saveReplay}>Save this run as the replay attacker</button>{' '}
-            <span className="muted small">Put the two downloaded files in web/public/attackers/.</span>
-          </p>
-        )}
-      </section>
 
-      <DataPanel s={s} />
+        {level === 'strong' && (
+          <div className="field">
+            Pulse device
+            {device ? (
+              <div className="device-on">
+                <span>
+                  <strong>{device.hello.id}</strong> connected
+                  <span className="muted">
+                    {' '}
+                    ({[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button'].filter(Boolean).join(', ')})
+                  </span>
+                </span>
+                <button
+                  disabled={running}
+                  onClick={() =>
+                    void device.close().then(() => {
+                      setDevice(null)
+                      setPreview('')
+                    })
+                  }
+                >
+                  Disconnect
+                </button>
+              </div>
+            ) : (
+              <div className="device-connect">
+                <button disabled={!serialSupported} onClick={() => void plugIn()}>
+                  Connect over USB
+                </button>
+                <div className="row">
+                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
+                  <button onClick={() => void plugIn(true)}>Connect</button>
+                </div>
+                {import.meta.env.DEV && (
+                  <div className="row">
+                    <button onClick={() => setDevice(simulatedDevice(true))}>Simulated device</button>
+                    <button onClick={() => setDevice(simulatedDevice(false))}>Simulated, sensor empty</button>
+                  </div>
+                )}
+              </div>
+            )}
+            {!serialSupported && <span className="small muted">USB devices need Chrome or Edge on a computer.</span>}
+            {deviceError && <span className="small warn">{deviceError}</span>}
+          </div>
+        )}
+
+        {level === 'strong' && (
+          <label className="check">
+            <input type="checkbox" checked={forge} disabled={running} onChange={(e) => setForge(e.target.checked)} />
+            Simulated attacker: change the device's verdict in the browser
+          </label>
+        )}
+
+        {s.phase === 'done' && contestant === 'human' && (
+          <div className="field">
+            Replay attacker
+            <button onClick={saveReplay}>Save this run as the replay attacker</button>
+            <span className="small muted">Put the two downloaded files in web/public/attackers/.</span>
+          </div>
+        )}
+        <div className="field">
+          Experiments
+          <Link to="/pupil" className="button lab-link">
+            Pupil reflex experiment
+          </Link>
+        </div>
+      </aside>
     </div>
+  )
+}
+
+const STEPS = ['Ready', 'Follow the prompts', 'Verdict']
+const STEP_OF: Record<Snapshot['phase'], number> = { idle: 0, starting: 0, running: 1, deciding: 2, done: 2, error: 0 }
+const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
+  idle: { title: "Let's check you're alive", sub: '' },
+  starting: { title: 'Getting ready', sub: 'Lights down. Finger on the sensor, eyes on the screen.' },
+  running: { title: 'Keep looking at the screen', sub: 'Keep your finger on the sensor. Instructions appear over the camera.' },
+  deciding: { title: 'Deciding', sub: 'Weighing your pulse, your moves and your reflexes.' },
+  done: { title: '', sub: '' },
+  error: { title: 'Something went wrong', sub: '' },
+}
+const QUICK_INTRO =
+  'Face the camera in even light and turn the sound on. Two quick instructions, then a surprise. About 15 seconds. Nothing you show the camera leaves this device.'
+const STRONG_INTRO =
+  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 15 seconds. The device reads your pulse and signs its verdict.'
+const MARKER_LABEL = { wait: 'not yet', live: 'watching', hit: 'your body reacted', miss: 'no reaction' }
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5 12.5l4.5 4.5L19 7.5" />
+    </svg>
+  )
+}
+
+function CrossIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round">
+      <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
+    </svg>
+  )
+}
+
+/** One simple line icon per instruction. Left and right are the subject's own, as on a mirror. */
+function TaskIcon({ kind }: { kind: TaskKind }) {
+  const paths: Record<TaskKind, string> = {
+    blink: 'M3 12c2.5-4 5.5-6 9-6s6.5 2 9 6M3 12c2.5 4 5.5 6 9 6s6.5-2 9-6M12 10v4',
+    left: 'M19 12H5M11 6l-6 6 6 6',
+    right: 'M5 12h14M13 6l6 6-6 6',
+    nod: 'M12 4v16M7 15l5 5 5-5M7 9l5-5 5 5',
+    tilt: 'M7 5a8 8 0 0 0 0 14M17 5a8 8 0 0 1 0 14M9 16l8-8',
+  }
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d={paths[kind]} />
+    </svg>
+  )
+}
+
+function BoltIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round">
+      <path d="M13 3L5 14h6l-1 7 8-11h-6l1-7z" />
+    </svg>
+  )
+}
+
+function SlidersIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
+      <circle cx="16" cy="7" r="2" />
+      <circle cx="10" cy="17" r="2" />
+    </svg>
   )
 }
