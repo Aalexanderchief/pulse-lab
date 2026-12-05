@@ -207,6 +207,8 @@ static void readMotion() {
 struct Knock {
   int peakMg;  // how hard the plate shook at the tap, in thousandths of g; 0 = no knock measured
   int ringPct; // how much shaking was left 15 to 80 ms later, as a percentage of the peak
+  int rawMg;   // the largest shake seen, even when it is too small to count as a knock
+  int samples; // how many accelerometer readings the listening time gave
 };
 
 // Acceleration in thousandths of g (4096 counts per g at the +-8 g range).
@@ -227,7 +229,7 @@ static bool readAccel(float a[3]) {
 // A soft hand on the plate should leave less ringing than a table does; that is the hypothesis
 // these two numbers let the team test.
 static Knock knock() {
-  Knock k = {0, 0};
+  Knock k = {0, 0, 0, 0};
   if (PIN_RELAY < 0 || !hasGyro) return k;
   static float deviation[512];
   static uint32_t at[512];
@@ -261,6 +263,8 @@ static Knock knock() {
     count++;
   }
   digitalWrite(PIN_RELAY, LOW);
+  k.rawMg = (int)lroundf(peak);
+  k.samples = count;
   if (peak < KNOCK_MIN_MG) return k;
 
   float sumSq = 0;
@@ -458,7 +462,7 @@ static void handleLine(const String &line) {
   } else if (cmd == "knock" && !running) {
     // For trying the knock by hand: type {"cmd":"knock"} in the serial monitor.
     const Knock k = knock();
-    Serial.printf("{\"type\":\"knock\",\"peak\":%d,\"ring\":%d}\n", k.peakMg, k.ringPct);
+    Serial.printf("{\"type\":\"knock\",\"peak\":%d,\"ring\":%d,\"raw\":%d,\"n\":%d}\n", k.peakMg, k.ringPct, k.rawMg, k.samples);
   }
 }
 
