@@ -1,58 +1,68 @@
 import { Link } from 'react-router-dom'
+import { Heartline } from '../components/Heartline'
+import { Wordmark } from '../components/Wordmark'
+
+const STEPS = [
+  { title: 'It reads your pulse', text: 'Each heartbeat changes the colour of your skin slightly. A camera sees it.' },
+  { title: 'It surprises you', text: 'A flash and a sound arrive at a moment and on a side nobody can predict.' },
+  { title: 'Your body answers', text: 'Your eyes dart and blink before you decide to. A recording cannot know when.' },
+]
 
 export function Landing() {
   return (
     <div className="landing">
-      <header className="hero">
-        <p className="logo">PULSE</p>
-        <h1>In 2080 a machine can do anything you do on purpose.</h1>
-        <p className="lede">So Pulse tests what you cannot help doing: the blink, the glance and the heartbeat that answer before you decide to.</p>
+      <header className="topbar">
+        <Link to="/" className="brand" aria-label="Pulse home">
+          <Wordmark />
+        </Link>
+        <span className="topbar-note">Proof of body · no data kept</span>
       </header>
 
-      <section className="tiers">
-        <Link to="/verify?level=quick" className="tier">
-          <h2>Quick check</h2>
-          <p>A camera and about thirty seconds. For logins, comments and small payments.</p>
-          <span className="go">Start</span>
-        </Link>
-        <Link to="/verify?level=strong" className="tier">
-          <h2>Strong check</h2>
-          <p>The Pulse device measures you itself and signs its verdict. For what matters.</p>
-          <span className="go">Start</span>
-        </Link>
-        <Link to="/bank" className="tier">
-          <h2>See it at a bank</h2>
-          <p>An AI agent asks to move EUR 250,000. The bank asks for a living signature.</p>
-          <span className="go">Open the demo</span>
-        </Link>
-      </section>
-
-      <section className="how">
-        <h2>How it works</h2>
-        <ol>
-          <li>
-            <strong>It reads your pulse.</strong> Each heartbeat changes the colour of your skin slightly. A camera sees it.
-          </li>
-          <li>
-            <strong>It surprises you.</strong> A flash and a sound arrive at a moment and on a side nobody can predict.
-          </li>
-          <li>
-            <strong>Your body answers.</strong> Eyes dart toward it and blink within a fraction of a second. A recording cannot know when.
-          </li>
-        </ol>
-        <p className="muted">
-          Pulse does not claim a machine can never fake this. It claims that faking it needs a body, and bodies do not scale
-          the way software does.
+      <main className="hero">
+        <p className="eyebrow">
+          <span className="dot" aria-hidden="true" /> The CAPTCHA you can't fake
         </p>
+        <h1>
+          Prove there's a body <br className="wide-only" />
+          behind the screen.
+        </h1>
+        <p className="lede">
+          In 2080 a machine can do anything you do on purpose. Pulse checks what you can't help doing: the heartbeat, the blink
+          and the glance that answer before you decide to.
+        </p>
+
+        <Heartline className="hero-line" />
+
+        <div className="cta">
+          <Link to="/verify?level=quick" className="button primary big">
+            Start quick check
+            <span className="button-sub">Camera · about 30 seconds</span>
+          </Link>
+          <Link to="/verify?level=strong" className="button big">
+            Strong check
+            <span className="button-sub">Signed by the Pulse device</span>
+          </Link>
+        </div>
+      </main>
+
+      <section className="steps-row" aria-label="How it works">
+        {STEPS.map((s, i) => (
+          <div key={s.title} className="step-card">
+            <span className="step-num">{i + 1}</span>
+            <div>
+              <h2>{s.title}</h2>
+              <p>{s.text}</p>
+            </div>
+          </div>
+        ))}
       </section>
 
-      <section className="how">
-        <h2>Your data</h2>
+      <footer className="landing-foot">
         <p>
-          Camera frames and pulse samples are analysed on your own device and dropped. Only a yes or no with a score is sent.
-          The server has no database. Pulse tells a site that someone is alive, never who.
+          Camera frames and pulse samples stay on your device. Only a yes or no with a score is sent, and the server has no
+          database. Pulse tells a site that someone is alive, never who.
         </p>
-      </section>
+      </footer>
     </div>
   )
 }

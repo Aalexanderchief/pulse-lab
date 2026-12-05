@@ -1,5 +1,6 @@
-import { HashRouter, Route, Routes } from 'react-router-dom'
-import { Bank } from './screens/Bank'
+import { useEffect } from 'react'
+import { HashRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { Intro } from './components/Intro'
 import { Landing } from './screens/Landing'
 import { Phone } from './screens/Phone'
 import { Verify } from './screens/Verify'
@@ -8,12 +9,24 @@ import { Verify } from './screens/Verify'
 export default function App() {
   return (
     <HashRouter>
+      <Intro />
+      <TopOnNavigate />
       <Routes>
         <Route path="/" element={<Landing />} />
         <Route path="/verify" element={<Verify />} />
         <Route path="/phone" element={<Phone />} />
-        <Route path="/bank" element={<Bank />} />
       </Routes>
     </HashRouter>
   )
+}
+
+/** Each screen opens at its top, not where the last one was scrolled to. */
+function TopOnNavigate() {
+  const { pathname } = useLocation()
+  useEffect(() => {
+    // A block, not an arrow expression: newer browsers return a Promise from scrollTo,
+    // and React would take it for a clean-up function.
+    window.scrollTo(0, 0)
+  }, [pathname])
+  return null
 }

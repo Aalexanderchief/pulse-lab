@@ -17,7 +17,8 @@ export function Wave({ values, alive }: { values: readonly number[]; alive: bool
     const ctx = canvas.getContext('2d')!
     ctx.clearRect(0, 0, w, h)
     ctx.strokeStyle = getComputedStyle(canvas).getPropertyValue(alive ? '--pulse' : '--muted')
-    ctx.lineWidth = 2 * ratio
+    ctx.lineWidth = 2.5 * ratio
+    ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
     ctx.beginPath()
     if (values.length < 2) {
