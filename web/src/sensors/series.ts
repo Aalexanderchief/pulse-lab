@@ -26,6 +26,15 @@ export class Series {
     return this.between(end - ms, end)
   }
 
+  /** Drops samples older than `fromMs`, so a sensor left running does not grow without end. */
+  trim(fromMs: number): void {
+    let a = 0
+    while (a < this.t.length && this.t[a] < fromMs) a++
+    if (a === 0) return
+    this.t = this.t.slice(a)
+    this.v = this.v.slice(a)
+  }
+
   clear(): void {
     this.t = []
     this.v = []

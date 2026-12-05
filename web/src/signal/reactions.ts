@@ -33,29 +33,48 @@ export interface GazeShift {
   toward: boolean
 }
 
+/** A glance must hold this many camera frames in a row: one frame alone is tracker noise. */
+const GAZE_FRAMES = 2
+
 /**
  * Looks for the eyes darting away from where they rested just before the stimulus.
  * gazeX is positive when the subject looks to the right side of the screen.
+ * With `blink` given, frames with closing eyes are ignored: the tracker's gaze is unreliable then.
  */
 export function gazeShift(
   t: readonly number[],
   gazeX: readonly number[],
   stimulusMs: number,
   side: Side,
+  blink?: readonly number[],
 ): GazeShift {
+  const blinking = (i: number) => blink !== undefined && blink[i] >= CONFIG.blinkLow
   const before: number[] = []
   for (let i = 0; i < t.length; i++) {
-    if (t[i] >= stimulusMs - CONFIG.gazeBaselineMs && t[i] < stimulusMs) before.push(gazeX[i])
+    if (t[i] >= stimulusMs - CONFIG.gazeBaselineMs && t[i] < stimulusMs && !blinking(i)) before.push(gazeX[i])
   }
   if (before.length === 0) return { latencyMs: null, toward: false }
   const rest = median(before)
+  let run = 0
+  let direction = 0
+  let startedMs = 0
   for (let i = 0; i < t.length; i++) {
     const d = t[i] - stimulusMs
     if (d < CONFIG.gazeMinMs) continue
-    if (d > CONFIG.reactionMaxMs) break
+    // A glance that began inside the window may be confirmed by the frame just after it.
+    if (d > CONFIG.reactionMaxMs && (run === 0 || startedMs > CONFIG.reactionMaxMs)) break
     const moved = (gazeX[i] - rest) * CONFIG.gazeSign
-    if (Math.abs(moved) >= CONFIG.gazeShiftThreshold) {
-      return { latencyMs: d, toward: side === 'R' ? moved > 0 : moved < 0 }
+    if (blinking(i) || Math.abs(moved) < CONFIG.gazeShiftThreshold) {
+      run = 0
+      continue
+    }
+    if (run === 0 || Math.sign(moved) !== direction) {
+      run = 0
+      direction = Math.sign(moved)
+      startedMs = d
+    }
+    if (++run >= GAZE_FRAMES && startedMs <= CONFIG.reactionMaxMs) {
+      return { latencyMs: startedMs, toward: side === 'R' ? direction > 0 : direction < 0 }
     }
   }
   return { latencyMs: null, toward: false }
