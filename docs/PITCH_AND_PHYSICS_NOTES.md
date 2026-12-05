@@ -73,3 +73,21 @@ Measured live on a real Huawei STK-LX1 (`1.4 s` buzz, magnetometer zeroed in air
   - `HAND_TILT_DRIFT_MIN_DEG = 0.16°` (inanimate max `0.06°`, living min `0.55°`)
   - `HAND_BUZZ_GYRO_MIN_DPS = 1.75 °/s` (inanimate max `1.13`, living min `3.54`)
 - **Soft fabric vs. rigid surfaces** cleanly split by rotational buzz coupling (`SOFT_FABRIC_BUZZ_GYRO_MAX_DPS = 0.55 °/s`): cloth absorbs buzz rotation (`0.30 °/s`), while wood/plastic/steel skitter (`0.73–1.13 °/s`).
+- **Stress tests verified on tuned APK:**
+  - Braced-elbows 2-hand grip (quietest human posture): `restGyro 2.02 °/s`, `tremor 1.36 °/s`, `tiltDrift 0.18°`, `buzzGyro 2.30 °/s` → **`LIVE HUMAN HAND`** ✅
+  - Harder textile (denim jacket): → **`SOFT FABRIC / FAKE SURFACE · REJECTED`** ✅
+
+---
+
+## 5. Known Hardware Caveat & Future Fix: AKM09918 Post-Saturation Offset Shift
+
+- **Observed behavior**: Bringing the phone directly against a strong laptop lid/speaker neodymium magnet spikes `TYPE_MAGNETIC_FIELD` to **~4,000 µT** (near the AKM09918's `±4,912 µT` saturation ceiling). After pulling away, the ambient reading can stay elevated at `60–80 µT` instead of `30–40 µT`.
+- **Root cause** (confirmed via `dumpsys sensorservice`):
+  1. Android's AKM background calibration daemon (`AKMD`) updates its hard-iron offset `(bias_x, bias_y, bias_z)` during the 4,000 µT spike, shifting the calibrated baseline by `20–50 µT` until a 3D figure-8 re-converges it.
+  2. Minor ferromagnetic remanence (hysteresis) in tiny steel EMI shields/screws near the AKM09918 chip can add a `5–15 µT` residual DC offset.
+- **Demo workaround (keep current stable build)**:
+  - Avoid slamming the phone directly onto 4,000 µT laptop lid magnets during the demo (demonstrate metal/motor detection at a few centimeters, where readings stay in `80–500 µT`).
+  - If it ever saturates, wave the phone in a quick **3D figure-8** away from metal and tap **Zero in Hand**.
+- **Planned post-hackathon hardening (documented, not shipped yet to keep demo APK frozen)**:
+  - Switch `SensorEngine.java` to `Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED` (`values[0..2]` raw + `values[3..5]` AKM bias), **freezing** `(lockedBiasX, lockedBiasY, lockedBiasZ)` on startup / **Zero in Hand** in clean air and computing `raw - lockedBias` so `AKMD` spikes can never shift the baseline, while preserving automatic fallback to `TYPE_MAGNETIC_FIELD` on devices without uncalibrated mag.
+  - Pair with high-pass **AC magnetic wave RMS** (> 1 Hz) so active motors/servos stand out cleanly even in the presence of residual DC remanence.
