@@ -20,7 +20,16 @@ const CHEEK_B = 280
 const FACE_EDGE_A = 234
 const FACE_EDGE_B = 454
 
-const WORK_WIDTH = 320
+const WORK_WIDTH = 480
+/** Weight of the newest landmarks in a patch's position: damps the jitter that swaps pixels in and out. */
+const SMOOTHING = 0.35
+
+interface Box {
+  cx: number
+  cy: number
+  w: number
+  h: number
+}
 
 export class FaceTracker {
   private landmarker: FaceLandmarker | null = null
@@ -29,15 +38,35 @@ export class FaceTracker {
   private lastVideoTime = -1
   private lastStamp = 0
 
-  async init(): Promise<void> {
-    if (this.landmarker) return
+  private loading: Promise<void> | null = null
+  private delegate: 'GPU' | 'CPU' = 'GPU'
+  private boxes: Box[] | null = null
+
+  /** Safe to call more than once, also while a first call is still loading. */
+  init(): Promise<void> {
+    if (this.landmarker) return Promise.resolve()
+    this.loading ??= this.load().finally(() => (this.loading = null))
+    return this.loading
+  }
+
+  private async load(): Promise<void> {
     const files = await FilesetResolver.forVisionTasks('/mediapipe/wasm')
-    this.landmarker = await FaceLandmarker.createFromOptions(files, {
-      baseOptions: { modelAssetPath: '/models/face_landmarker.task', delegate: 'GPU' },
-      runningMode: 'VIDEO',
-      numFaces: 1,
-      outputFaceBlendshapes: true,
-    })
+    const create = (delegate: 'GPU' | 'CPU') =>
+      FaceLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: '/models/face_landmarker.task', delegate },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+      })
+    if (this.delegate === 'GPU') {
+      try {
+        this.landmarker = await create('GPU')
+        return
+      } catch {
+        this.delegate = 'CPU' // no usable WebGL
+      }
+    }
+    this.landmarker = await create('CPU')
   }
 
   /** Reads the newest video frame; null when the video has no new frame since the last call. */
@@ -49,10 +78,24 @@ export class FaceTracker {
     const stamp = Math.max(nowMs, this.lastStamp + 1)
     this.lastStamp = stamp
 
-    const result = this.landmarker.detectForVideo(video, stamp)
+    let result
+    try {
+      result = this.landmarker.detectForVideo(video, stamp)
+    } catch (e) {
+      if (this.delegate === 'CPU') throw e
+      // WebGL can also fail only once frames arrive: start again on the processor.
+      this.delegate = 'CPU'
+      this.landmarker.close()
+      this.landmarker = null
+      void this.init().catch(() => {})
+      return null
+    }
     const points = result.faceLandmarks[0]
     const shapes = result.faceBlendshapes?.[0]?.categories
-    if (!points || !shapes) return { t: nowMs, found: false, blink: 0, gazeX: 0, red: 0, green: 0, blue: 0 }
+    if (!points || !shapes) {
+      this.boxes = null
+      return { t: nowMs, found: false, blink: 0, gazeX: 0, red: 0, green: 0, blue: 0 }
+    }
 
     const score: Record<string, number> = {}
     for (const c of shapes) score[c.categoryName] = c.score
@@ -71,22 +114,40 @@ export class FaceTracker {
     }
     this.ctx.drawImage(video, 0, 0, w, h)
     const faceWidth = Math.abs(points[FACE_EDGE_B].x - points[FACE_EDGE_A].x) * w
-    const patches = [
-      this.patch(points[FOREHEAD].x * w, points[FOREHEAD].y * h, faceWidth * 0.3, faceWidth * 0.12),
-      this.patch(points[CHEEK_A].x * w, points[CHEEK_A].y * h, faceWidth * 0.15, faceWidth * 0.15),
-      this.patch(points[CHEEK_B].x * w, points[CHEEK_B].y * h, faceWidth * 0.15, faceWidth * 0.15),
-    ].filter((p) => p !== null)
-    if (patches.length === 0) return { t: nowMs, found: false, blink, gazeX, red: 0, green: 0, blue: 0 }
-    const avg = (k: 0 | 1 | 2) => patches.reduce((sum, p) => sum + p[k], 0) / patches.length
-    return { t: nowMs, found: true, blink, gazeX, red: avg(0), green: avg(1), blue: avg(2) }
+    const raw: Box[] = [
+      { cx: points[FOREHEAD].x * w, cy: points[FOREHEAD].y * h, w: faceWidth * 0.3, h: faceWidth * 0.12 },
+      { cx: points[CHEEK_A].x * w, cy: points[CHEEK_A].y * h, w: faceWidth * 0.15, h: faceWidth * 0.15 },
+      { cx: points[CHEEK_B].x * w, cy: points[CHEEK_B].y * h, w: faceWidth * 0.15, h: faceWidth * 0.15 },
+    ]
+    const previous = this.boxes
+    const mix = (now: number, before: number) => before + SMOOTHING * (now - before)
+    this.boxes = previous
+      ? raw.map((b, i) => ({
+          cx: mix(b.cx, previous[i].cx),
+          cy: mix(b.cy, previous[i].cy),
+          w: mix(b.w, previous[i].w),
+          h: mix(b.h, previous[i].h),
+        }))
+      : raw
+    // Every pixel counts once, so the large forehead patch weighs more than a small cheek.
+    let area = 0
+    const sum = [0, 0, 0]
+    for (const box of this.boxes) {
+      const p = this.patch(box)
+      if (!p) continue
+      area += p.pixels
+      for (let k = 0; k < 3; k++) sum[k] += p.sum[k]
+    }
+    if (area === 0) return { t: nowMs, found: false, blink, gazeX, red: 0, green: 0, blue: 0 }
+    return { t: nowMs, found: true, blink, gazeX, red: sum[0] / area, green: sum[1] / area, blue: sum[2] / area }
   }
 
-  /** Mean red, green and blue of a rectangle centred on (cx, cy); null when it falls outside the frame. */
-  private patch(cx: number, cy: number, width: number, height: number): [number, number, number] | null {
-    const x = Math.round(cx - width / 2)
-    const y = Math.round(cy - height / 2)
-    const w = Math.max(2, Math.round(width))
-    const h = Math.max(2, Math.round(height))
+  /** Summed red, green and blue of a rectangle; null when it falls outside the frame. */
+  private patch(box: Box): { sum: [number, number, number]; pixels: number } | null {
+    const x = Math.round(box.cx - box.w / 2)
+    const y = Math.round(box.cy - box.h / 2)
+    const w = Math.max(2, Math.round(box.w))
+    const h = Math.max(2, Math.round(box.h))
     if (x < 0 || y < 0 || x + w > this.canvas.width || y + h > this.canvas.height) return null
     const data = this.ctx.getImageData(x, y, w, h).data
     let r = 0
@@ -97,7 +158,6 @@ export class FaceTracker {
       g += data[i + 1]
       b += data[i + 2]
     }
-    const n = data.length / 4
-    return [r / n, g / n, b / n]
+    return { sum: [r, g, b], pixels: data.length / 4 }
   }
 }

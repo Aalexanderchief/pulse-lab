@@ -9,6 +9,9 @@ interface Batch {
   covered: boolean
 }
 
+/** Longer than any check, so the rolling buffer is warm before Start and never grows without end. */
+const KEEP_MS = 120_000
+
 export interface PhoneHost {
   /** The address the phone must open, once the pairing service has given this page an id. */
   url: Promise<string>
@@ -36,9 +39,12 @@ export function hostPhone(into: Series, onStatus: (s: PhoneStatus, detail?: stri
     conn.on('open', () => onStatus('connected'))
     conn.on('data', (data) => {
       const batch = data as Batch
+      // The other end is a different machine: ignore anything that is not a batch of samples.
+      if (!Array.isArray(batch?.t) || !Array.isArray(batch.v) || batch.t.length === 0 || batch.t.length !== batch.v.length) return
       const now = performance.now()
       const newest = batch.t[batch.t.length - 1]
       for (let i = 0; i < batch.t.length; i++) into.push(clock.toLocal(batch.t[i], now, newest), batch.v[i])
+      into.trim(now - KEEP_MS)
       onStatus(batch.covered ? 'connected' : 'finger-off')
     })
     conn.on('close', () => onStatus('lost'))

@@ -20,13 +20,23 @@ export function median(x: readonly number[]): number {
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2
 }
 
+/** True when the samples already sit on the fixed-rate grid, so resampling would only blur them. */
+export function isEvenlySampled(t: readonly number[], fs: number): boolean {
+  const stepMs = 1000 / fs
+  for (let i = 1; i < t.length; i++) if (Math.abs(t[i] - t[0] - i * stepMs) > 0.01) return false
+  return true
+}
+
 /** Linear interpolation of an unevenly sampled series (times in ms) onto a fixed rate. */
 export function resample(t: readonly number[], v: readonly number[], fs: number): number[] {
   if (t.length < 2) return []
   const stepMs = 1000 / fs
+  // Counted, not accumulated, so rounding never drops the last sample.
+  const n = Math.floor((t[t.length - 1] - t[0]) / stepMs + 1e-6) + 1
   const out: number[] = []
   let j = 0
-  for (let time = t[0]; time <= t[t.length - 1]; time += stepMs) {
+  for (let k = 0; k < n; k++) {
+    const time = t[0] + k * stepMs
     while (j < t.length - 2 && t[j + 1] < time) j++
     const span = t[j + 1] - t[j]
     const w = span > 0 ? (time - t[j]) / span : 0
