@@ -17,6 +17,41 @@ import { analysePulse, type PulseReading } from '../signal/peaks'
 
 type PhoneTab = 'haptic' | 'finger'
 
+/** SVG dual-needle dial contrasting True Physical Heading (Gyroscope) vs Magnetic Compass (Magnetometer). */
+function DualCompass({ gyroDeg, magDeg, signedDiv, anomaly }: { gyroDeg: number; magDeg: number; signedDiv: number; anomaly: boolean }) {
+  const cx = 76
+  const cy = 76
+  const r = 56
+  const pt = (deg: number, radius = r) => {
+    const rad = ((deg - 90) * Math.PI) / 180
+    return { x: cx + radius * Math.cos(rad), y: cy + radius * Math.sin(rad) }
+  }
+  const gEnd = pt(gyroDeg, r - 6)
+  const mEnd = pt(magDeg, r - 2)
+  const arcSpan = Math.min(179, Math.abs(signedDiv))
+  let wedgePath = ''
+  if (arcSpan >= 2) {
+    const startPt = pt(gyroDeg, r - 10)
+    const endPt = pt(gyroDeg + signedDiv, r - 10)
+    const sweep = signedDiv >= 0 ? 1 : 0
+    wedgePath = `M ${cx} ${cy} L ${startPt.x.toFixed(1)} ${startPt.y.toFixed(1)} A ${r - 10} ${r - 10} 0 0 ${sweep} ${endPt.x.toFixed(1)} ${endPt.y.toFixed(1)} Z`
+  }
+
+  return (
+    <svg className="dual-compass" viewBox="0 0 152 152" width="152" height="152" role="img" aria-label="True physics gyro needle versus magnetic compass needle">
+      <circle cx={cx} cy={cy} r={r} fill="#0b0d12" stroke="#2a3140" strokeWidth="2" />
+      <text x={cx} y="15" textAnchor="middle" fill="#8b94a6" fontSize="10" fontFamily="monospace">N</text>
+      <text x="140" y={cy + 3} textAnchor="middle" fill="#8b94a6" fontSize="10" fontFamily="monospace">E</text>
+      <text x={cx} y="146" textAnchor="middle" fill="#8b94a6" fontSize="10" fontFamily="monospace">S</text>
+      <text x="12" y={cy + 3} textAnchor="middle" fill="#8b94a6" fontSize="10" fontFamily="monospace">W</text>
+      {wedgePath && <path d={wedgePath} fill={anomaly ? 'rgba(255, 59, 78, 0.28)' : 'rgba(242, 184, 75, 0.2)'} />}
+      <line x1={cx} y1={cy} x2={gEnd.x} y2={gEnd.y} stroke="#35d48a" strokeWidth="3.5" strokeLinecap="round" />
+      <line x1={cx} y1={cy} x2={mEnd.x} y2={mEnd.y} stroke={anomaly ? '#ff3b4e' : '#f2b84b'} strokeWidth="2.5" strokeDasharray="4 3" strokeLinecap="round" />
+      <circle cx={cx} cy={cy} r="4.5" fill="#e6eaf2" />
+    </svg>
+  )
+}
+
 /** Phone page: 2-second Haptic Grip + Magnetometer live test AND rear-camera fingertip pulse sensor. */
 export function Phone() {
   const [params] = useSearchParams()
@@ -40,6 +75,8 @@ export function Phone() {
   const magCtrl = useRef<MagController | null>(null)
   const magDeltaRef = useRef<number | null>(null)
   const [mag, setMag] = useState<MagReading | null>(null)
+  const [preferPureGyro, setPreferPureGyro] = useState(true)
+  const [buzzMs, setBuzzMs] = useState<number>(1400)
   const [probing, setProbing] = useState(false)
   const [probePhase, setProbePhase] = useState('')
   const [probeError, setProbeError] = useState('')
@@ -63,16 +100,19 @@ export function Phone() {
       magCtrl.current = null
       return
     }
-    const ctrl = startMagnetometer((r) => {
-      magDeltaRef.current = r.active && r.baselineUt !== null ? r.deltaUt : null
-      setMag(r)
-    })
+    const ctrl = startMagnetometer(
+      (r) => {
+        magDeltaRef.current = r.active && r.baselineUt !== null ? r.deltaUt : null
+        setMag(r)
+      },
+      { preferPureGyro },
+    )
     magCtrl.current = ctrl
     return () => {
       ctrl.stop()
       magCtrl.current = null
     }
-  }, [tab])
+  }, [tab, preferPureGyro])
 
   const beginFinger = async () => {
     if (!video.current) return
@@ -117,6 +157,7 @@ export function Phone() {
     setProbePhase('Starting…')
     try {
       const r = await runHapticProbe({
+        buzzDurationMs: buzzMs,
         onPhase: setProbePhase,
         readMagDelta: () => magDeltaRef.current,
       })
@@ -151,34 +192,71 @@ export function Phone() {
         <>
           <section className="panel phone-card">
             <div className="phone-card-head">
-              <h2>1. Live Magnetometer</h2>
+              <h2>1. True Physics (Gyro) vs. Magnetic Field</h2>
               {mag?.active && (
-                <button className="small-btn" onClick={() => magCtrl.current?.recalibrate()}>
-                  Zero in hand
-                </button>
+                <div className="row">
+                  <button className="small-btn" onClick={() => setPreferPureGyro((v) => !v)}>
+                    {preferPureGyro ? 'Pure 3D Gyro' : 'Game Rot'}
+                  </button>
+                  <button className="small-btn" onClick={() => magCtrl.current?.recalibrate()}>
+                    Align needles
+                  </button>
+                </div>
               )}
             </div>
             {mag?.active ? (
               <>
-                <div className="phone-mag-row">
-                  <span className={`bpm ${mag.anomaly ? 'bpm-warn' : 'bpm-on'}`}>
-                    {mag.mode === 'raw' ? mag.magnitudeUt.toFixed(1) : `${mag.headingAnomalyDeg.toFixed(1)}°`}
-                  </span>
-                  <span className="unit">
-                    {mag.mode === 'raw'
-                      ? `µT total · Δ ${mag.deltaUt.toFixed(1)} µT ${mag.baselineUt !== null ? `(base ${mag.baselineUt.toFixed(1)})` : '(calibrating…)'}`
-                      : `compass-vs-gyro drift · heading ${(mag.headingDeg ?? 0).toFixed(0)}° (AKM09918 vs BMI160)`}
-                  </span>
-                </div>
+                {mag.mode === 'compass-gyro' && mag.headingDeg !== null && mag.gyroHeadingDeg !== null ? (
+                  <div className="compass-grid">
+                    <DualCompass
+                      gyroDeg={mag.gyroHeadingDeg}
+                      magDeg={mag.headingDeg}
+                      signedDiv={mag.signedDivergenceDeg}
+                      anomaly={mag.anomaly}
+                    />
+                    <div className="compass-readout mono small">
+                      <div className="compass-line">
+                        <span className="dot dot-gyro" />
+                        <span>True physics (Gyro):</span>
+                        <strong>{mag.gyroHeadingDeg.toFixed(0)}°</strong>
+                      </div>
+                      <div className="compass-line">
+                        <span className={`dot ${mag.anomaly ? 'dot-bad' : 'dot-mag'}`} />
+                        <span>Magnetic (Compass):</span>
+                        <strong>{mag.headingDeg.toFixed(0)}°</strong>
+                      </div>
+                      <div className="compass-line">
+                        <span>Altered by field:</span>
+                        <strong className={mag.anomaly ? 'txt-bad' : 'txt-ok'}>
+                          {mag.signedDivergenceDeg >= 0 ? '+' : ''}
+                          {mag.signedDivergenceDeg.toFixed(1)}°
+                        </strong>
+                      </div>
+                      <div className="compass-line">
+                        <span>Field change rate:</span>
+                        <strong>{mag.divergenceRateDps.toFixed(1)} °/s</strong>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="phone-mag-row">
+                    <span className={`bpm ${mag.anomaly ? 'bpm-warn' : 'bpm-on'}`}>{mag.magnitudeUt.toFixed(1)}</span>
+                    <span className="unit">
+                      µT total · Δ {mag.deltaUt.toFixed(1)} µT {mag.baselineUt !== null ? `(base ${mag.baselineUt.toFixed(1)})` : '(calibrating…)'}
+                    </span>
+                  </div>
+                )}
                 <p className={mag.anomaly ? 'notice' : 'ok'} role="status">
-                  {mag.anomaly
-                    ? 'WARN: Ferromagnetic / actuator anomaly detected! (Magnetic field shifted without physical rotation)'
-                    : 'Clean field (human hand / Earth field). Tap "Zero in hand", hold still, then bring metal/laptop/magnet near the back.'}
+                  {mag.classification === 'dynamic-metal'
+                    ? 'DYNAMIC MAGNETIC SHIFT: Field is moving while phone is still (moving magnet / active motor / servo signature).'
+                    : mag.classification === 'static-metal'
+                      ? 'STATIC METAL OFFSET: Steady magnetic pull (ring, watch, MagSafe, or passive steel — triggers step-up to Pulse + Reflex).'
+                      : 'ALIGNED · TRUE PHYSICS: Gyro and Magnetometer agree. Turn your hand: both needles move together. Bring metal near: dashed needle pulls away.'}
                 </p>
                 <p className="muted small mono">
                   {mag.mode === 'raw'
                     ? `X ${mag.x.toFixed(1)} · Y ${mag.y.toFixed(1)} · Z ${mag.z.toFixed(1)} µT`
-                    : `Mode: Compass-vs-Gyro (zero-flag Chrome fallback) · ${mag.samples} readings`}
+                    : `True Physics: ${mag.gyroSource === '3d-relative' ? '3D Game Rotation (gyro-only)' : '3D Gravity-Projected Gyro'} vs AKM09918 Compass · ${mag.samples} readings`}
                 </p>
               </>
             ) : (
@@ -194,12 +272,22 @@ export function Phone() {
           </section>
 
           <section className="panel phone-card">
-            <h2>2. 2-Second Haptic Grip Probe</h2>
+            <div className="phone-card-head">
+              <h2>2. Haptic Body-Resonance Probe</h2>
+              <div className="seg" role="group" aria-label="Buzz duration">
+                <button className={`small-btn ${buzzMs === 1400 ? 'on' : ''}`} disabled={probing} onClick={() => setBuzzMs(1400)}>
+                  1.4 s buzz
+                </button>
+                <button className={`small-btn ${buzzMs === 250 ? 'on' : ''}`} disabled={probing} onClick={() => setBuzzMs(250)}>
+                  0.25 s buzz
+                </button>
+              </div>
+            </div>
             <p className="muted small">
-              Fires a random 220 ms buzz and reads your Bosch IMU (accelerometer + gyro) to separate a living hand from a rigid table.
+              Fires a random {(buzzMs / 1000).toFixed(2)} s buzz and reads your Bosch IMU (accelerometer + gyro) to separate a living hand/body from a rigid table.
             </p>
             <button className="primary" disabled={probing} onClick={() => void runProbe()}>
-              {probing ? probePhase || 'Measuring…' : 'Run 2s Haptic Test'}
+              {probing ? probePhase || 'Measuring…' : `Run ${(buzzMs / 1000 + 1.4).toFixed(1)}s Haptic Test`}
             </button>
             {probeError && (
               <p className="notice" role="alert">

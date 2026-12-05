@@ -1090,6 +1090,65 @@ details[open] > summary::before {
   flex-wrap: wrap;
 }
 
+.compass-grid {
+  display: grid;
+  grid-template-columns: 152px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+
+@media (max-width: 390px) {
+  .compass-grid {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+  }
+}
+
+.dual-compass {
+  display: block;
+  flex-shrink: 0;
+}
+
+.compass-readout {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+}
+
+.compass-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dot-gyro {
+  background: var(--good);
+}
+
+.dot-mag {
+  background: var(--warn);
+}
+
+.dot-bad {
+  background: var(--accent);
+}
+
+.txt-ok {
+  color: var(--good);
+}
+
+.txt-bad {
+  color: var(--accent);
+}
+
 .bpm-warn {
   color: var(--warn);
 }

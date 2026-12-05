@@ -4,6 +4,8 @@
 // 2. 2-second Haptic Resonance & Micro-Tremor Probe (navigator.vibrate + DeviceMotionEvent IMU)
 //    to distinguish a viscoelastic living hand from a rigid table or static mount.
 
+export type MagClassification = 'clean' | 'static-metal' | 'dynamic-metal'
+
 export interface MagReading {
   /** 'raw' = direct W3C Magnetometer (µT); 'compass-gyro' = deviceorientationabsolute (AKM09918) vs gyro (BMI160) divergence (°). */
   mode: 'raw' | 'compass-gyro' | 'none'
@@ -16,10 +18,20 @@ export interface MagReading {
   magnitudeUt: number
   baselineUt: number | null
   deltaUt: number
-  /** Live compass heading in degrees (0-360) when in compass-gyro mode. */
+  /** Live magnetic compass heading in degrees (0-360) from AKM09918 (altered by metal/magnets). */
   headingDeg: number | null
-  /** Unexplained magnetic heading drift minus real gyro rotation (degrees). */
+  /** True physical heading in degrees (0-360) integrated strictly from BMI160 gyroscope (unaffected by metal). */
+  gyroHeadingDeg: number | null
+  /** Signed difference compass - gyro in [-180, +180] degrees (shows exact pull direction & size). */
+  signedDivergenceDeg: number
+  /** Unsigned magnetic alteration in degrees. */
   headingAnomalyDeg: number
+  /** How fast the magnetic divergence is changing (deg/s) while physically still: separates passive rings from active motors. */
+  divergenceRateDps: number
+  /** Which gyro source drives the True Physics needle: native 3D game-rotation-vector or 3D gravity-projected gyro. */
+  gyroSource?: '3d-relative' | '3d-gyro-proj' | 'none'
+  /** Distinguishes clean Earth field, static passive accessory/metal, and dynamic moving metal/motor. */
+  classification: MagClassification
   /** True when local magnetic flux deviates sharply from clean human hand / Earth field. */
   anomaly: boolean
   samples: number
@@ -42,9 +54,10 @@ interface GenericMagnetometer extends EventTarget {
 
 type MagnetometerCtor = new (opts?: { frequency?: number }) => GenericMagnetometer
 
-const MAG_DELTA_WARN_UT = 22
-const MAG_ABS_WARN_UT = 95
-const COMPASS_ANOMALY_WARN_DEG = 14
+const MAG_DELTA_WARN_UT = 16
+const MAG_ABS_WARN_UT = 85
+const COMPASS_ANOMALY_WARN_DEG = 6
+const DYNAMIC_RATE_DPS = 8
 
 function shortestAngleDelta(nextDeg: number, prevDeg: number): number {
   let d = ((nextDeg - prevDeg + 540) % 360) - 180
@@ -58,20 +71,47 @@ export function magnetometerSupported(): boolean {
 
 /**
  * Fallback magnetic anomaly detector that works in stock Chrome Android with zero flags:
- * compares absolute geomagnetic compass heading (powered by AKM09918 magnetometer) against
- * real physical rotation from the gyroscope (BMI160). If compass jumps while gyro is still,
- * a ferromagnetic object or magnet is distorting the local magnetic field.
+ * compares absolute geomagnetic compass heading (`deviceorientationabsolute`, powered by AKM09918)
+ * against a 3D tilt-compensated True Physics heading:
+ *  - Preferred: relative `deviceorientation` (`e.absolute === false`, Android's native 6-axis Game Rotation Vector —
+ *    3D tilt-compensated gyro+accel with ZERO magnetometer).
+ *  - Fallback: 3D gravity-projected gyro yaw rate `dot(omega_body, gravity_unit)` so tilting the phone
+ *    upright in your hand does NOT break yaw tracking.
  */
-function startCompassGyroFallback(onUpdate: (r: MagReading) => void): MagController {
-  let lastHeading: number | null = null
+export interface MagStartOptions {
+  /** When true (default), prefer raw 3D gravity-projected gyro over Android's relative orientation (which some ROMs fuse with magnetometer). */
+  preferPureGyro?: boolean
+}
+
+function startCompassGyroFallback(onUpdate: (r: MagReading) => void, opts?: MagStartOptions): MagController {
+  const preferPureGyro = opts?.preferPureGyro ?? true
+  let absHeading: number | null = null
+  let relHeading: number | null = null
+  let relOffsetDeg: number | null = null
+  let projGyroHeading: number | null = null
   let lastMotionT: number | null = null
-  let expectedHeading: number | null = null
-  let integratedGyroDeg = 0
+  let lastOrientT: number | null = null
+  let lastSignedDiv = 0
+  let smoothedRate = 0
+  let integratedEarthYawDeg = 0
   let count = 0
   let stopped = false
 
-  const emit = (headingDeg: number, anomalyDeg: number) => {
+  const emit = (
+    headingDeg: number,
+    trueGyroDeg: number,
+    signedDiv: number,
+    rateDps: number,
+    gyroSource: '3d-relative' | '3d-gyro-proj',
+  ) => {
     if (stopped) return
+    const absDiv = Math.abs(signedDiv)
+    const anomaly = absDiv >= COMPASS_ANOMALY_WARN_DEG
+    const classification: MagClassification = !anomaly
+      ? 'clean'
+      : rateDps >= DYNAMIC_RATE_DPS
+        ? 'dynamic-metal'
+        : 'static-metal'
     onUpdate({
       mode: 'compass-gyro',
       available: true,
@@ -81,60 +121,109 @@ function startCompassGyroFallback(onUpdate: (r: MagReading) => void): MagControl
       y: 0,
       z: 0,
       magnitudeUt: headingDeg,
-      baselineUt: expectedHeading,
-      deltaUt: anomalyDeg,
+      baselineUt: trueGyroDeg,
+      deltaUt: absDiv,
       headingDeg,
-      headingAnomalyDeg: anomalyDeg,
-      anomaly: anomalyDeg >= COMPASS_ANOMALY_WARN_DEG,
+      gyroHeadingDeg: trueGyroDeg,
+      signedDivergenceDeg: signedDiv,
+      headingAnomalyDeg: absDiv,
+      divergenceRateDps: rateDps,
+      gyroSource,
+      classification,
+      anomaly,
       samples: count,
     })
   }
 
+  // 3D tilt-compensated yaw from raw gyro projected onto unit gravity vector (used only if relative orientation is unavailable).
   const onMotion = (e: DeviceMotionEvent) => {
     const now = performance.now()
-    const dt = lastMotionT !== null ? Math.min(0.2, (now - lastMotionT) / 1000) : 0
+    const dt = lastMotionT !== null ? Math.min(0.1, (now - lastMotionT) / 1000) : 0
     lastMotionT = now
     const rot = e.rotationRate
-    if (!rot || dt <= 0) return
-    // Combine Z-axis (alpha) yaw rate; dampen slightly toward compass when phone is physically moving.
-    const yawRate = rot.alpha ?? 0
-    if (Math.abs(yawRate) > 1.2) {
-      integratedGyroDeg += yawRate * dt
+    const ag = e.accelerationIncludingGravity
+    if (!rot || !ag || dt <= 0) return
+    const gx = ag.x ?? 0
+    const gy = ag.y ?? 0
+    const gz = ag.z ?? 0
+    const gNorm = Math.hypot(gx, gy, gz)
+    if (gNorm < 2) return
+    // W3C DeviceMotion: beta = X rate, gamma = Y rate, alpha = Z rate (deg/s).
+    const wx = rot.beta ?? 0
+    const wy = rot.gamma ?? 0
+    const wz = rot.alpha ?? 0
+    // Earth-vertical angular velocity around +gravity (upward axis): dot(omega, g_hat).
+    const earthYawRate = (wx * gx + wy * gy + wz * gz) / gNorm
+    if (Math.abs(earthYawRate) > 1.5) {
+      integratedEarthYawDeg += earthYawRate * dt
     }
   }
 
-  const onOrient = (e: DeviceOrientationEvent) => {
+  // Native 3D gyro-only relative orientation (Android Game Rotation Vector: absolute === false, zero magnetometer).
+  const onRelOrient = (e: DeviceOrientationEvent) => {
+    if (e.absolute === true || e.alpha === null || typeof e.alpha !== 'number') return
+    relHeading = (360 - e.alpha) % 360
+    if (absHeading !== null && relOffsetDeg === null) {
+      relOffsetDeg = shortestAngleDelta(absHeading, relHeading)
+    }
+  }
+
+  // Absolute geomagnetic compass orientation (AKM09918 magnetometer-backed).
+  const onAbsOrient = (e: DeviceOrientationEvent) => {
     if (e.alpha === null || typeof e.alpha !== 'number') return
+    const now = performance.now()
     const heading = (360 - e.alpha) % 360
+    absHeading = heading
     count++
-    if (lastHeading === null || expectedHeading === null) {
-      lastHeading = heading
-      expectedHeading = heading
-      integratedGyroDeg = 0
-      emit(heading, 0)
-      return
+
+    let trueGyroDeg: number
+    let source: '3d-relative' | '3d-gyro-proj'
+
+    if (!preferPureGyro && relHeading !== null) {
+      if (relOffsetDeg === null) relOffsetDeg = shortestAngleDelta(heading, relHeading)
+      trueGyroDeg = (relHeading + relOffsetDeg + 3600) % 360
+      source = '3d-relative'
+      integratedEarthYawDeg = 0
+    } else {
+      if (projGyroHeading === null) {
+        projGyroHeading = heading
+        integratedEarthYawDeg = 0
+      } else if (Math.abs(integratedEarthYawDeg) > 0.25) {
+        projGyroHeading = (projGyroHeading - integratedEarthYawDeg + 3600) % 360
+        integratedEarthYawDeg = 0
+      }
+      trueGyroDeg = projGyroHeading
+      source = '3d-gyro-proj'
     }
-    // Advance expected heading by physical gyro yaw since last compass tick.
-    if (Math.abs(integratedGyroDeg) > 0.2) {
-      expectedHeading = (expectedHeading - integratedGyroDeg + 3600) % 360
-      integratedGyroDeg = 0
+
+    const signedDiv = shortestAngleDelta(heading, trueGyroDeg)
+    const dt = lastOrientT !== null ? Math.max(0.02, (now - lastOrientT) / 1000) : 0.05
+    const instantRate = Math.abs(signedDiv - lastSignedDiv) / dt
+    smoothedRate = 0.25 * instantRate + 0.75 * smoothedRate
+    lastSignedDiv = signedDiv
+    lastOrientT = now
+
+    // Slowly absorb tiny gyro bias (< 2.5 deg) so needles stay locked in clean air without hiding metal pulls.
+    if (Math.abs(signedDiv) < 2.5) {
+      if (source === '3d-relative' && relOffsetDeg !== null) {
+        relOffsetDeg += 0.05 * signedDiv
+      } else if (projGyroHeading !== null) {
+        projGyroHeading = (projGyroHeading + 0.05 * signedDiv + 360) % 360
+      }
     }
-    const divergence = Math.abs(shortestAngleDelta(heading, expectedHeading))
-    // Gently pull expected heading toward compass ONLY when deviation is tiny (natural gyro drift),
-    // never when a sudden magnetic disturbance is present.
-    if (divergence < 4) {
-      expectedHeading = (expectedHeading + 0.08 * shortestAngleDelta(heading, expectedHeading) + 360) % 360
-    }
-    lastHeading = heading
-    emit(heading, divergence)
+
+    emit(heading, trueGyroDeg, signedDiv, smoothedRate, source)
   }
 
   window.addEventListener('devicemotion', onMotion)
+  window.addEventListener('deviceorientation', onRelOrient)
   const useAbs = 'ondeviceorientationabsolute' in window
-  const eventName = useAbs ? 'deviceorientationabsolute' : 'deviceorientation'
-  window.addEventListener(eventName, onOrient as EventListener)
+  if (useAbs) {
+    window.addEventListener('deviceorientationabsolute', onAbsOrient as EventListener)
+  } else {
+    window.addEventListener('deviceorientation', onAbsOrient as EventListener)
+  }
 
-  // If no readings arrive within 2 s, report honestly.
   const noDataTimer = window.setTimeout(() => {
     if (stopped || count > 0) return
     onUpdate({
@@ -149,7 +238,12 @@ function startCompassGyroFallback(onUpdate: (r: MagReading) => void): MagControl
       baselineUt: null,
       deltaUt: 0,
       headingDeg: null,
+      gyroHeadingDeg: null,
+      signedDivergenceDeg: 0,
       headingAnomalyDeg: 0,
+      divergenceRateDps: 0,
+      gyroSource: 'none',
+      classification: 'clean',
       anomaly: false,
       samples: 0,
     })
@@ -157,29 +251,43 @@ function startCompassGyroFallback(onUpdate: (r: MagReading) => void): MagControl
 
   return {
     recalibrate() {
-      expectedHeading = lastHeading
-      integratedGyroDeg = 0
-      if (lastHeading !== null) emit(lastHeading, 0)
+      if (absHeading === null) return
+      if (relHeading !== null) {
+        relOffsetDeg = shortestAngleDelta(absHeading, relHeading)
+      }
+      projGyroHeading = absHeading
+      integratedEarthYawDeg = 0
+      lastSignedDiv = 0
+      smoothedRate = 0
+      emit(absHeading, absHeading, 0, 0, relHeading !== null ? '3d-relative' : '3d-gyro-proj')
     },
     stop() {
       stopped = true
       window.clearTimeout(noDataTimer)
       window.removeEventListener('devicemotion', onMotion)
-      window.removeEventListener(eventName, onOrient as EventListener)
+      window.removeEventListener('deviceorientation', onRelOrient)
+      if (useAbs) {
+        window.removeEventListener('deviceorientationabsolute', onAbsOrient as EventListener)
+      } else {
+        window.removeEventListener('deviceorientation', onAbsOrient as EventListener)
+      }
     },
   }
 }
 
-export function startMagnetometer(onUpdate: (r: MagReading) => void): MagController {
+export function startMagnetometer(onUpdate: (r: MagReading) => void, opts?: MagStartOptions): MagController {
   const Ctor = (window as unknown as { Magnetometer?: MagnetometerCtor }).Magnetometer
   if (!Ctor) {
-    return startCompassGyroFallback(onUpdate)
+    return startCompassGyroFallback(onUpdate, opts)
   }
 
   let sensor: GenericMagnetometer | null = null
   let fallback: MagController | null = null
   let baselineSamples: number[] = []
   let baselineUt: number | null = null
+  let lastMag = 0
+  let lastT = 0
+  let smoothedRate = 0
   let count = 0
   let stopped = false
 
@@ -191,13 +299,14 @@ export function startMagnetometer(onUpdate: (r: MagReading) => void): MagControl
       // Ignore.
     }
     sensor = null
-    fallback = startCompassGyroFallback(onUpdate)
+    fallback = startCompassGyroFallback(onUpdate, opts)
   }
 
   try {
     sensor = new Ctor({ frequency: 25 })
     sensor.onreading = () => {
       if (stopped || !sensor || sensor.x === null || sensor.y === null || sensor.z === null) return
+      const now = performance.now()
       const x = sensor.x
       const y = sensor.y
       const z = sensor.z
@@ -209,8 +318,19 @@ export function startMagnetometer(onUpdate: (r: MagReading) => void): MagControl
           baselineUt = baselineSamples.reduce((a, b) => a + b, 0) / baselineSamples.length
         }
       }
+      if (lastT > 0) {
+        const dt = Math.max(0.02, (now - lastT) / 1000)
+        smoothedRate = 0.25 * (Math.abs(mag - lastMag) / dt) + 0.75 * smoothedRate
+      }
+      lastMag = mag
+      lastT = now
       const deltaUt = baselineUt !== null ? Math.abs(mag - baselineUt) : 0
       const anomaly = deltaUt >= MAG_DELTA_WARN_UT || mag >= MAG_ABS_WARN_UT
+      const classification: MagClassification = !anomaly
+        ? 'clean'
+        : smoothedRate >= 15
+          ? 'dynamic-metal'
+          : 'static-metal'
       onUpdate({
         mode: 'raw',
         available: true,
@@ -223,14 +343,17 @@ export function startMagnetometer(onUpdate: (r: MagReading) => void): MagControl
         baselineUt,
         deltaUt,
         headingDeg: null,
+        gyroHeadingDeg: null,
+        signedDivergenceDeg: 0,
         headingAnomalyDeg: 0,
+        divergenceRateDps: smoothedRate,
+        classification,
         anomaly,
         samples: count,
       })
     }
     sensor.onerror = () => switchToFallback()
     sensor.start()
-    // If Chrome silently blocks raw Magnetometer readings, fall back to Compass-vs-Gyro after 1.2 s.
     window.setTimeout(() => {
       if (!stopped && count === 0) switchToFallback()
     }, 1200)
@@ -243,6 +366,7 @@ export function startMagnetometer(onUpdate: (r: MagReading) => void): MagControl
       if (fallback) return fallback.recalibrate()
       baselineSamples = []
       baselineUt = null
+      smoothedRate = 0
     },
     stop() {
       stopped = true
@@ -301,6 +425,8 @@ function randomBetween(min: number, max: number): number {
  * Must be called from a tap/click handler so mobile browsers grant vibration and motion access.
  */
 export async function runHapticProbe(options?: {
+  /** Vibration length in ms (e.g. 1400 ms sustained body resonance or 250 ms short startle). */
+  buzzDurationMs?: number
   onPhase?: (phase: string) => void
   readMagDelta?: () => number | null
 }): Promise<HapticResult> {
@@ -311,9 +437,9 @@ export async function runHapticProbe(options?: {
   }
 
   const vibrateSupported = typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function'
-  const buzzAtMs = randomBetween(480, 720)
-  const buzzDurationMs = 220
-  const totalMs = buzzAtMs + buzzDurationMs + 900
+  const buzzAtMs = randomBetween(500, 750)
+  const buzzDurationMs = options?.buzzDurationMs ?? 1400
+  const totalMs = buzzAtMs + buzzDurationMs + 800
 
   interface ImuSample {
     t: number
@@ -393,12 +519,13 @@ export async function runHapticProbe(options?: {
   const ringDownRms = rms(ringDown.map(accOf))
   const dampingRatio = buzzRms > 0.01 ? ringDownRms / buzzRms : 0
 
-  // Look for involuntary hand micro-flinch on the gyro 100-500 ms after buzz onset.
-  const flinchFloor = Math.max(4.5, restGyroRms * 3.2)
+  // Scan strictly AFTER the 220 ms vibration motor stops (260-700 ms after buzz onset)
+  // so motor vibration itself never triggers a false flinch on a table.
+  const flinchFloor = Math.max(5.5, restGyroRms * 3.0)
   let flinchMs: number | null = null
   for (const s of samples) {
     const dt = s.t - buzzAtMs
-    if (dt >= 100 && dt <= 500 && s.gyro >= flinchFloor) {
+    if (dt >= buzzDurationMs + 40 && dt <= buzzDurationMs + 480 && s.gyro >= flinchFloor) {
       flinchMs = Math.round(dt)
       break
     }
