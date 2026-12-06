@@ -220,7 +220,18 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     was seen ("nodded after 1944 ms"); of two blinks asked for, one was seen; one of three lamp
     flashes drew a reaction (135 ms); no eye turn toward or away from a lamp was seen. No pulse
     and "not held", because the hand unit lay on the table. Signed, signature valid, fail.
-  - Not yet run: a check through the browser against the Pi, and a pass.
+  - **The Pi reads the hand unit's pulse with the hand unit's own rule, made stricter.** A run of
+    evenly spaced beats, and the wave must look like itself one beat later (0.4 or more; 0.6 for
+    a run of only six beats). Without that second condition, noise that trips the beat detector
+    at its fastest pace read as "164 beats a minute". All fifteen recordings of the night come
+    out right in every window. The ESP32's own firmware does not have the second condition yet.
+  - **With a hand unit the screen is sent the sensor's wave**, during a check and between checks,
+    so the wave, the number and the "Pulse sensor ready" chip are the real sensor. Before, the
+    Pi sent the face's colour from a camera at 8 frames a second, and the screen showed "159".
+  - **Each flash is two short blinks of the lamp** (0.15 s on, 0.2 s off, 0.15 s on): one alone was
+    easy to miss. The reaction is still timed from the first.
+  - Not yet seen: a clean pulse through the Pi (every recording there was irregular or flat), a
+    check through the browser against the Pi, and a pass.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):

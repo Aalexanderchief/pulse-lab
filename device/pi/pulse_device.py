@@ -210,7 +210,9 @@ class Lights:
 
     def fire(self, side: str) -> None:
         lamp = self.left if side == "L" else self.right
-        lamp.blink(on_time=0.18, off_time=0, n=1)
+        # Two short blinks, half a second in all: one alone is easy to miss in a lit room. Two
+        # flashes and then nothing is far from a strobe; never make it more or faster.
+        lamp.blink(on_time=0.15, off_time=0.2, n=2)
         self.buzzer.blink(on_time=0.15, off_time=0, n=1)
 
 
@@ -279,7 +281,22 @@ async def main() -> None:
                     await send({"type": "frame", "jpg": base64.b64encode(jpg).decode()})
                 await asyncio.sleep(0.1)
 
+        async def idle_stream() -> None:
+            # Between checks the hand unit's wave still goes to the screen, as the hand unit does
+            # when it is used alone: the screen can then show that a pulse is there before a check
+            # is started. During a check the check itself sends the samples.
+            while True:
+                if hub and not busy.locked():
+                    turning = hub.take_motion()
+                    m_now = round(turning[-1][1], 2) if turning else 0
+                    for t, v in hub.take():
+                        if busy.locked():
+                            break
+                        await send({"type": "s", "t": round(t), "p": round(v, 1), "m": m_now})
+                await asyncio.sleep(0.1)
+
         preview_task = asyncio.create_task(previews()) if eyes.preview else None
+        idle_task = asyncio.create_task(idle_stream()) if hub else None
         try:
             async for raw in ws:
                 try:
@@ -324,6 +341,8 @@ async def main() -> None:
         finally:
             if preview_task:
                 preview_task.cancel()
+            if idle_task:
+                idle_task.cancel()
 
     print(f"Pulse device {args.id} listening on ws://0.0.0.0:{args.port}")
     async with serve(handler, "0.0.0.0", args.port):
