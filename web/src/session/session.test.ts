@@ -19,7 +19,7 @@ import type { PulseDevice } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
 import type { FaceFrame, FaceTracker } from '../sensors/face'
 import { Series } from '../sensors/series'
-import { CheckSession, type ActiveTask, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from './session'
+import { CheckSession, type ActiveTask, type Level, type PulseSourceKind, type ReplayData, type SignedVerdict, type Snapshot } from './session'
 
 const FRAME_MS = 16
 /** Captured before any test fakes the timers: used to let real asynchronous work (Web Crypto) finish. */
@@ -273,6 +273,7 @@ interface RunOptions {
   phoneSeries?: Series | null
   device?: PulseDevice | null
   forge?: boolean
+  oldVerdict?: SignedVerdict | null
   replay?: ReplayData | null
   /** Let real time pass between steps (needed when the device signs with Web Crypto). */
   realYield?: boolean
@@ -339,6 +340,7 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
     phoneSeries,
     device: o.device ?? null,
     forge: o.forge ?? false,
+    oldVerdict: o.oldVerdict ?? null,
     replay: o.replay ?? null,
     onChange: (s) => {
       const now = performance.now()
@@ -659,6 +661,27 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
     expect(r.final.verdict?.pass).toBe(true)
     expect(r.final.verdict?.reasons.join(' ')).toContain('Followed 0 of 2 instructions (checked on this laptop, not signed)')
     expect(r.posts[0].body.pass).toBe(true)
+    await device.close()
+  })
+
+  it("with an old verdict to send again, posts that one under this check's challenge (the server refuses it: core.test.ts)", async () => {
+    const device = simulatedDevice(true)
+    const old = { pass: true, score: 97, sig: 'ab'.repeat(32) } // signed for some earlier check's code
+    const r = await runCheck({
+      seed: 12,
+      level: 'strong',
+      device,
+      pulseSource: 'device',
+      oldVerdict: old,
+      realYield: true,
+      maxMs: 30_000,
+    })
+    const s = r.final
+    expect(s.phase, s.message).toBe('done')
+    const { body } = r.posts[0]
+    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', pass: true, score: 97, sig: old.sig })
+    expect(body.sig).not.toBe(s.deviceVerdict!.sig)
+    expect(Object.keys(body).sort()).toEqual(['challenge', 'level', 'pass', 'score', 'sig'])
     await device.close()
   })
 

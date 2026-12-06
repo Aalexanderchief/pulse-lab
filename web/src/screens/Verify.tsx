@@ -9,7 +9,16 @@ import { simulatedDevice } from '../sensors/device-sim'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
 import { Series } from '../sensors/series'
-import { CheckSession, IDLE, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
+import {
+  CheckSession,
+  IDLE,
+  type Contestant,
+  type Level,
+  type PulseSourceKind,
+  type ReplayData,
+  type SignedVerdict,
+  type Snapshot,
+} from '../session/session'
 import { CONFIG } from '../signal/config'
 import { analysePulse, type PulseReading } from '../signal/peaks'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
@@ -52,6 +61,9 @@ export function Verify() {
   const [contestant, setContestant] = useState<Contestant>('human')
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
   const [forge, setForge] = useState(false)
+  // Demo: the last verdict a device signed and the server accepted, and whether to send it again as an attacker would.
+  const [signed, setSigned] = useState<SignedVerdict | null>(null)
+  const [resend, setResend] = useState(false)
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([])
   const [cameraId, setCameraId] = useState('')
   const [cameraError, setCameraError] = useState('')
@@ -129,7 +141,36 @@ export function Verify() {
       for (const t of stream.current?.getTracks() ?? []) t.stop()
       stream.current = null
     }
-    if (contestant === 'human') {
+    // A still photo: one frame of the live camera, held. The face is there; nothing in it is alive.
+    let stopPhoto = () => {}
+    const freeze = async (media: MediaStream) => {
+      await new Promise((done) => setTimeout(done, 1_200)) // let the camera settle on the face
+      if (cancelled || !el.videoWidth) return
+      const canvas = document.createElement('canvas')
+      canvas.width = el.videoWidth
+      canvas.height = el.videoHeight
+      const still = document.createElement('canvas')
+      still.width = canvas.width
+      still.height = canvas.height
+      still.getContext('2d')?.drawImage(el, 0, 0)
+      const ctx = canvas.getContext('2d')
+      let raf = 0
+      const paint = () => {
+        ctx?.drawImage(still, 0, 0) // painted again every frame, so the stream keeps giving frames
+        raf = requestAnimationFrame(paint)
+      }
+      paint()
+      const held = canvas.captureStream(30)
+      media.getTracks().forEach((t) => t.stop())
+      stream.current = null
+      el.srcObject = held
+      await el.play().catch(() => {})
+      stopPhoto = () => {
+        cancelAnimationFrame(raf)
+        held.getTracks().forEach((t) => t.stop())
+      }
+    }
+    if (contestant === 'human' || contestant === 'photo') {
       setCameraError('')
       navigator.mediaDevices
         ?.getUserMedia({
@@ -149,6 +190,7 @@ export function Verify() {
           await el.play().catch(() => {})
           const all = await navigator.mediaDevices.enumerateDevices()
           setCameras(all.filter((d) => d.kind === 'videoinput'))
+          if (contestant === 'photo') await freeze(media)
         })
         .catch((e: Error) => setCameraError(`No camera: ${e.message}`))
       if (!navigator.mediaDevices) setCameraError('This browser gives pages no camera here (the page must be on https or localhost).')
@@ -167,6 +209,7 @@ export function Verify() {
     }
     return () => {
       cancelled = true
+      stopPhoto()
       stopCamera()
     }
   }, [contestant, cameraId, hasReplayVideo])
@@ -265,9 +308,14 @@ export function Verify() {
       phoneSeries: phoneSeries.current,
       device,
       forge,
+      oldVerdict: resend ? signed : null,
       replay: contestant === 'replay' ? replay : null,
       onChange: (snapshot) => {
         setS(snapshot)
+        // An honest verdict the server accepted: what an eavesdropper would have recorded.
+        if (snapshot.phase === 'done' && snapshot.server?.ok && snapshot.deviceVerdict && !forge && !resend) {
+          setSigned({ pass: snapshot.deviceVerdict.pass, score: snapshot.deviceVerdict.score, sig: snapshot.deviceVerdict.sig })
+        }
         if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
           recorder.current.stop()
         }
@@ -275,7 +323,7 @@ export function Verify() {
     })
     session.current = run
     await run.start()
-  }, [contestant, device, forge, level, pulseSource, replay])
+  }, [contestant, device, forge, level, pulseSource, replay, resend, signed])
 
   const plugIn = async (overNetwork = false) => {
     setDeviceError('')
@@ -323,7 +371,12 @@ export function Verify() {
         ? {
             tone: 'bad',
             title: 'Rejected by the server',
-            sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `The server said: ${s.server?.error}`,
+            sub:
+              s.server?.error !== 'bad-signature'
+                ? `The server said: ${s.server?.error}`
+                : resend
+                  ? 'That signature was made for an earlier check. Every check gets a new one-time code, so an old verdict is worth nothing.'
+                  : 'The verdict was changed after the device signed it.',
           }
         : s.verdict.pass
           ? {
@@ -639,6 +692,7 @@ export function Verify() {
           Who is in front of the camera
           <select value={contestant} disabled={running} onChange={(e) => setContestant(e.target.value as Contestant)}>
             <option value="human">A person (live camera)</option>
+            <option value="photo">Simulated attacker: a still photo of you</option>
             <option value="fake" disabled={!hasFake}>
               Simulated attacker: generated face
               {hasFake ? '' : ' (no video yet)'}
@@ -652,7 +706,7 @@ export function Verify() {
 
         <label className="field">
           Camera
-          <select value={cameraId} disabled={running || contestant !== 'human'} onChange={(e) => setCameraId(e.target.value)}>
+          <select value={cameraId} disabled={running || (contestant !== 'human' && contestant !== 'photo')} onChange={(e) => setCameraId(e.target.value)}>
             <option value="">Default camera</option>
             {cameras.map((c) => (
               <option key={c.deviceId} value={c.deviceId}>
@@ -737,8 +791,32 @@ export function Verify() {
 
         {level === 'strong' && (
           <label className="check">
-            <input type="checkbox" checked={forge} disabled={running} onChange={(e) => setForge(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={forge}
+              disabled={running}
+              onChange={(e) => {
+                setForge(e.target.checked)
+                if (e.target.checked) setResend(false)
+              }}
+            />
             Simulated attacker: change the device's verdict in the browser
+          </label>
+        )}
+
+        {level === 'strong' && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={resend}
+              disabled={running || !signed}
+              onChange={(e) => {
+                setResend(e.target.checked)
+                if (e.target.checked) setForge(false)
+              }}
+            />
+            Simulated attacker: send the last accepted verdict again
+            {signed ? '' : ' (pass one check first)'}
           </label>
         )}
 
