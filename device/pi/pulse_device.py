@@ -202,7 +202,11 @@ class Lights:
     def __init__(self, left: int, right: int, buzzer: int):
         from gpiozero import LED, Buzzer  # only on the Pi
 
-        self.left, self.right, self.buzzer = LED(left), LED(right), Buzzer(buzzer)
+        # One pin for both sides (--gpio 17,17,22) is the build with a single transistor: both
+        # lamps hang on it and flash together. A pin can only be claimed once, so it is shared.
+        self.left = LED(left)
+        self.right = self.left if right == left else LED(right)
+        self.buzzer = Buzzer(buzzer)
 
     def fire(self, side: str) -> None:
         lamp = self.left if side == "L" else self.right
@@ -240,7 +244,7 @@ async def main() -> None:
     parser.add_argument("--id", default="pulse-pi-01")
     parser.add_argument("--no-preview", action="store_true", help="do not send the picture to the screen")
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
-    parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22")
+    parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22; give the same pin twice when one transistor drives both lamps (17,17,22)")
     parser.add_argument(
         "--pulse-optional",
         action="store_true",

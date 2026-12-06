@@ -35,6 +35,13 @@ Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long l
 Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
 react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
 
+**With only one transistor to spare (the build of 2026-12-06):** both LEDs hang on one transistor,
+switched by GPIO 17 alone through one resistor of about 440 Ω (anything from 330 Ω to 2 kΩ; two
+220 Ω end to end make 440). Each LED keeps its own resistors to 5 V (four 220 Ω side by side per
+LED, about 30 mA). Start the service with `--gpio 17,17,22`: the same pin for both sides, so
+every flash lights both lamps. Do not feed one base from two pins through two resistors: the
+pin that stays low pulls the base down, and with unequal resistors the lamps stay dark.
+
 **The TCRT5000 was tried and removed (2026-12-06).** It had two jobs, a finger-in-place detector
 and a second pulse reading in infrared, and neither earned its place:
 - As a pulse sensor it found no heartbeat. Pressed flat it reads 0 to 5 (blinded by its own
