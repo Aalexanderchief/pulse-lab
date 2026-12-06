@@ -476,6 +476,31 @@ def judge_task(kind: str, f: PoseFrames, at_ms: float) -> TaskResult:
     return fail("head did not tilt")
 
 
+DESPIKE_WIDTH = 7  # samples: 140 ms at 50 a second
+
+
+class Despiker:
+    """The median of the latest DESPIKE_WIDTH readings of the contact pulse sensor.
+
+    On the Pi's USB power the sensor's value dips for one or two readings about eight times a
+    second (the Pi's own load, once per camera frame). Every third dip tripped the beat detector,
+    which read an even "168 beats a minute" with nobody's pulse in it: 7 of 28 windows in
+    fixtures/pi-power-spikes.csv. A median this wide ignores a dip of up to three readings and
+    leaves a pulse as it was (83 of 85 windows of real pulses, the same as without it).
+    """
+
+    def __init__(self, width: int = DESPIKE_WIDTH):
+        self.width = width
+        self.recent: list[float] = []
+
+    def add(self, value: float) -> float:
+        self.recent.append(value)
+        if len(self.recent) > self.width:
+            self.recent.pop(0)
+        ordered = sorted(self.recent)
+        return ordered[len(ordered) // 2]
+
+
 def stillest_second(t_ms, motion, start_ms: float) -> float | None:
     """The lowest one-second average of the hand unit's turning rate, in degrees a second.
 

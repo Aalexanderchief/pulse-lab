@@ -500,6 +500,24 @@ def test_noise_that_fires_the_detector_at_an_even_pace_is_not_a_pulse():
     assert sm.contact_pulse(*contact_wave()).snr > 0.6  # a real pulse repeats, and says how well
 
 
+def test_dips_from_the_pis_power_are_not_a_pulse_once_despiked():
+    rows = [line.split(",") for line in (Path(__file__).parent / "fixtures" / "pi-power-spikes.csv").read_text().split()[1:]]
+    t, raw = [float(r[0]) for r in rows], [float(r[1]) for r in rows]
+    despike = sm.Despiker()
+    clean = [despike.add(v) for v in raw]
+
+    def accepted(values):
+        return sum(sm.contact_pulse(t[:end], values[:end]).present for end in range(700, len(t), 50))
+
+    assert accepted(raw) >= 3  # the fault: the dips read as an even, fast pulse
+    assert accepted(clean) == 0
+    # A real pulse goes through unchanged in what matters.
+    pt, pv = contact_wave()
+    despike = sm.Despiker()
+    reading = sm.contact_pulse(pt, [despike.add(v) for v in pv])
+    assert reading.present and abs(reading.bpm - sm.contact_pulse(pt, pv).bpm) < 2
+
+
 def test_with_a_hand_unit_the_screen_is_sent_the_sensors_wave_not_the_faces_colour():
     _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensor=True))
     samples = [m["p"] for m in sent if m["type"] == "s"]

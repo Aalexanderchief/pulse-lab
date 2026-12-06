@@ -164,6 +164,7 @@ class SensorHub(threading.Thread):
         self.has_motion = False
         self.lock = threading.Lock()
         self.buzz_done = threading.Event()
+        self.despike = sm.Despiker()  # this Pi's power puts dips into the sensor's value
         self.buzz_rms: float | None = None
 
     def run(self) -> None:
@@ -179,7 +180,7 @@ class SensorHub(threading.Thread):
                 with self.lock:
                     # Stamped on arrival with this device's clock; USB adds a few ms at most.
                     t = now_ms()
-                    self.samples.append((t, float(m["p"])))
+                    self.samples.append((t, self.despike.add(float(m["p"]))))
                     turning = float(m.get("m", 0))
                     self.has_motion = self.has_motion or turning != 0
                     if self.has_motion:
