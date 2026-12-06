@@ -306,17 +306,16 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     1 of 1 reactions (474 ms), found the unit held (1.82 degrees a second in its stillest second)
     and gave the vibration points (367 mg); the laptop saw both face instructions followed. One
     person, one pass, after several failed attempts: the pass rate is not known.
-  - **The pulse sensor must run from 5 V, with its signal divided down (found 2026-12-06, 09:10).**
-    On the 3.3 V rail its green light is barely lit, and the pulse was 10 to 25 counts of 4095 at
-    best and often 1 count: that, more than anything, is why the pulse kept vanishing. Rewired to
-    the ESP32's 5 V (VIN) pin, with the signal through 5 kilo-ohm to GPIO 34 and 10 kilo-ohm from
-    GPIO 34 to ground (so the pin never sees more than 3.3 V), the same finger gave a swing of 100
-    to 220 counts a second and read 80 beats a minute. The resting level is now about 2600, not 1840.
-    **Never connect the sensor's signal straight to GPIO 34 while it runs from 5 V.** The wiring
-    table above and the hand-unit drawing still show the old 3.3 V wiring.
-  - Even at 5 V the wave's size dips for a few seconds now and then (220 down to 25 and back within
-    ten seconds, finger still). The beat detector loses two to four beats in such a dip; the rule
-    of six beats in a row usually finds a clean stretch on one side of it.
+  - **A strong reading at 09:00, cause not established.** On the unchanged 3.3 V wiring the same
+    finger once gave a swing of 100 to 220 counts a second around a level of 2600 (the usual
+    resting level is 1840) and read 80 beats a minute; minutes later the reading sat flat at
+    4070, the top of the scale. Both point to much more light reaching the sensor than its own
+    green light gives, most likely the bright lamp added for the Pi's camera shining through or
+    past the fingertip. An earlier version of this note said the sensor had been rewired to 5 V
+    with a divider: that was a wrong assumption, the wiring was never changed. Whether light
+    through the fingertip is a dependable way to a stronger pulse has not been tested.
+  - The size of the wave also dips for a few seconds now and then (220 down to 25 and back within
+    ten seconds, finger still). The beat detector used to lose two to four beats in such a dip.
   - **The pulse in a fingertip comes and goes by itself, and that is what fails most checks.**
     With the finger still, the wave's swing went from 5 counts to 126 over 20 s in one recording,
     and in another held 160 to 240 for 30 s and then fell to 23 within 3 s, with the level steady
