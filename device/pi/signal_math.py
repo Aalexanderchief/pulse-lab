@@ -186,13 +186,22 @@ def latency_after(events_ms, stimulus_ms: float) -> float | None:
     return None
 
 
-def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str) -> tuple[float | None, bool]:
-    """(delay, toward): the eyes darting away from where they rested just before the stimulus."""
-    before = [g for t, g in zip(t_ms, gaze_x) if stimulus_ms - GAZE_BASELINE_MS <= t < stimulus_ms]
+def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str, blink=None) -> tuple[float | None, bool]:
+    """(delay, toward): the eyes darting away from where they rested just before the stimulus.
+
+    With `blink` (the eyelid reading of each frame), frames with the eyes closing or closed are
+    left out: the tracker cannot see where a shut eye points, and its guess jumps about.
+    """
+    open_eyes = [True] * len(t_ms) if blink is None else [b < BLINK_LOW for b in blink]
+    before = [
+        g for t, g, seen in zip(t_ms, gaze_x, open_eyes) if seen and stimulus_ms - GAZE_BASELINE_MS <= t < stimulus_ms
+    ]
     if not before:
         return None, False
     rest = float(np.median(before))
-    for t, g in zip(t_ms, gaze_x):
+    for t, g, seen in zip(t_ms, gaze_x, open_eyes):
+        if not seen:
+            continue
         d = t - stimulus_ms
         if d < GAZE_MIN_MS:
             continue

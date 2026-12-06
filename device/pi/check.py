@@ -100,6 +100,12 @@ class Check:
     sleep: Callable[[float], Awaitable[None]]
     require_pulse: bool = True
     face_tasks: bool = True  # the device has a camera, so it gives and judges face tasks
+    # The device fires a lamp on one side (its own left or right lamp), and nothing else flashes.
+    # Then the side means something: nobody can know it in advance, and living eyes turn toward it.
+    side_lamps: bool = False
+    # With side lamps: no pass unless the eyes turned toward the lit lamp more often than away
+    # from it. Only once the eye direction (GAZE_SIGN) is confirmed on real faces.
+    require_gaze: bool = False
     random_ms: Callable[[float, float], float] = lambda lo, hi: _RANDOM.uniform(lo, hi)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
     random_index: Callable[[int], int] = lambda n: secrets.randbelow(n)
@@ -176,13 +182,18 @@ class Check:
         pulse, beats = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
+        looks = [self._look(at_ms, side) for at_ms, side in fired] if self.side_lamps else []
+        looked, looked_away = looks.count("toward"), looks.count("away")
+        gaze_ok = not (self.side_lamps and self.require_gaze) or looked > looked_away
         # With a gyroscope under the hand, a pulse only counts when a hand held the unit: no second
         # of the check was still. The same rule as the ESP32 firmware uses on its own.
         tremor = sm.stillest_second(self._motion_t, self._motion_v, start)
         held = tremor is None or tremor >= sm.HELD_MIN_DPS
         pulse_counts = pulse.present and held
         tasks_done = sum(1 for r in results if r.done)
-        passed = (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds)
+        passed = (
+            (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds) and gaze_ok
+        )
         jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms)) if pulse_counts else 0
         score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps)
         verdict = {
@@ -198,6 +209,10 @@ class Check:
         if tremor is not None:  # not signed: it explains the verdict, pass and score decide
             verdict["held"] = held
             verdict["tremor"] = round(tremor, 2)
+        if self.side_lamps:  # not signed either
+            verdict["looked"] = looked
+            verdict["lookedAway"] = looked_away
+            verdict["gazeRequired"] = self.require_gaze
         return verdict
 
     @staticmethod
@@ -234,13 +249,22 @@ class Check:
         return r
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
-        """Delay of a startled blink or a hand flinch; None when neither came. The screen flashes
-        whole, so `side` no longer says where to look, and an eye movement proves nothing
-        (web/src/signal/verdict.ts)."""
+        """Delay of a startled blink, a hand flinch or, with side lamps, the eyes turning toward the
+        lit lamp; None when none came. When the screen flashes whole there is no side to look
+        toward, and an eye movement proves nothing (web/src/signal/verdict.ts)."""
         blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
         if blink is not None:
             return blink
-        return sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
+        flinch = sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
+        if flinch is not None or not self.side_lamps:
+            return flinch
+        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side, self._blink)
+        return delay if toward else None
+
+    def _look(self, at_ms: float, side: str) -> str:
+        """Where the eyes went after a lamp lit: "toward" it, "away" from it, or "none"."""
+        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side, self._blink)
+        return "none" if delay is None else "toward" if toward else "away"
 
     def _pulse(self, start_ms: float, first_stimulus_ms: float) -> tuple[sm.PulseReading, list[float]]:
         """The pulse the verdict rests on, and the beats used for heart-rate changes (none from the face)."""

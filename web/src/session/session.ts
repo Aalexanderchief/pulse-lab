@@ -388,9 +388,12 @@ export class CheckSession {
     this.stimulusTimes.push({ atMs: now, side, settled: false })
     this.flashUntil = now + CONFIG.flashMs
     this.beep()
+    // A device with its own side lamps is the flash. A white screen on top would light both sides
+    // at once and leave nothing for the eyes to turn toward.
+    const ownLamps = !!this.o.device?.hello.lamps
     this.set({
-      flash: side,
-      message: 'Keep looking at the dot',
+      flash: ownLamps ? null : side,
+      message: ownLamps ? 'Keep looking at the camera' : 'Keep looking at the dot',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
     })
   }
@@ -689,6 +692,12 @@ export class CheckSession {
         )
       } else if (v.held === true) {
         reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
+      }
+      if (v.looked !== undefined) {
+        reasons.push(
+          `Eyes turned toward the lit lamp on ${v.looked} flash${v.looked === 1 ? '' : 'es'} and away from it on ${v.lookedAway ?? 0} ` +
+            (v.gazeRequired ? '(required for a pass)' : '(reported; the eye direction is not required yet)'),
+        )
       }
       if (v.buzz !== undefined) {
         reasons.push(

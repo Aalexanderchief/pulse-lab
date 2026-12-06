@@ -288,6 +288,8 @@ interface RunResult {
   decidingAt: number
   /** When the "look at the dot" first showed. */
   lookHereAt: number
+  /** How many times the screen flashed white. */
+  flashes: number
   posts: Post[]
   gets: number
   beeps: number
@@ -321,6 +323,8 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
   let runningAt = NaN
   let decidingAt = NaN
   let lookHereAt = NaN
+  let flashes = 0
+  let flashing = false
   const tracker = {
     init: async () => {},
     read: (_video: HTMLVideoElement, now: number) => face.frame(now),
@@ -341,6 +345,8 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
       if (s.phase === 'running' && Number.isNaN(runningAt)) runningAt = now
       if (s.phase === 'deciding' && Number.isNaN(decidingAt)) decidingAt = now
       if (s.lookHere && Number.isNaN(lookHereAt)) lookHereAt = now
+      if (s.flash && !flashing) flashes++
+      flashing = !!s.flash
       if (s.task && shown[shown.length - 1] !== s.task && !shown.some((t) => t.index === s.task!.index)) shown.push(s.task)
       behaviour(s, now, face)
     },
@@ -355,7 +361,7 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
   } finally {
     stopPulse()
   }
-  return { session, final: session.snapshot, shown, runningAt, decidingAt, lookHereAt, posts: server.posts, gets: server.gets(), beeps, face }
+  return { session, final: session.snapshot, shown, runningAt, decidingAt, lookHereAt, flashes, posts: server.posts, gets: server.gets(), beeps, face }
 }
 
 async function hmacHex(key: string, message: string): Promise<string> {
@@ -656,6 +662,26 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
     await device.close()
   })
 
+  it('with a device that has its own side lamps, never flashes the screen but still records and beeps', async () => {
+    const device = simulatedDevice(true, true)
+    device.hello.lamps = true
+    const r = await runCheck({
+      seed: 11,
+      level: 'strong',
+      device,
+      pulseSource: 'device',
+      behaviour: person(),
+      realYield: true,
+      maxMs: 30_000,
+    })
+    const s = r.final
+    expect(s.phase, s.message).toBe('done')
+    expect(r.flashes).toBe(0)
+    expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
+    expect(r.beeps).toBeGreaterThanOrEqual(CONFIG.stimulusCount)
+    await device.close()
+  })
+
   it('with a device that gives the tasks (the Pi), shows its tasks and judges none here', async () => {
     const device = simulatedDevice(true, true)
     const r = await runCheck({
@@ -676,6 +702,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 15_0
     expect(s.verdict?.reasons.join(' ')).toContain('Device saw 2 of 2 instructions followed')
     expect(s.verdict?.reasons.join(' ')).not.toContain('checked on this laptop')
     expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
+    expect(r.flashes).toBe(CONFIG.stimulusCount) // no lamps of its own, so the screen is the flash
     // The surprise came after the last task window, as on the Pi.
     const lastTaskEnd = CONFIG.taskFirstMs + CONFIG.taskCount * (CONFIG.taskWindowMs + CONFIG.taskGapMs) - CONFIG.taskGapMs
     expect(s.stimuli[0].atMs - r.runningAt).toBeGreaterThanOrEqual(lastTaskEnd + CONFIG.flashAfterTasksMinMs - 50)

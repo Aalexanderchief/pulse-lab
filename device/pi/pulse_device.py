@@ -246,6 +246,12 @@ async def main() -> None:
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
     parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22; give the same pin twice when one transistor drives both lamps (17,17,22)")
     parser.add_argument(
+        "--require-gaze",
+        action="store_true",
+        help="with --gpio: no pass unless the eyes turned toward the lit lamp more often than away. "
+        "Only once the eye direction is confirmed on real faces (GAZE_SIGN in signal_math.py).",
+    )
+    parser.add_argument(
         "--pulse-optional",
         action="store_true",
         help="pass on reactions alone. Then do not claim on stage that this device reads a pulse.",
@@ -291,6 +297,8 @@ async def main() -> None:
                             "touch": False,
                             "camera": True,
                             "tasks": True,
+                            # Its own lamp on one side is the flash, so the screen must not flash too.
+                            "lamps": bool(lights),
                         }
                     )
                 elif m.get("cmd") == "start" and isinstance(m.get("nonce"), str):
@@ -309,6 +317,8 @@ async def main() -> None:
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
                             face_tasks=True,
+                            side_lamps=bool(lights),
+                            require_gaze=args.require_gaze,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:
