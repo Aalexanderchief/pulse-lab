@@ -198,15 +198,27 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     spoon is held up than when it lies on the table, but the ranges overlap, and where the hand
     holds it makes no difference. One tap's peak varies by a fifth by itself (the tap is shorter
     than the gap between two readings). One person, one run: keep it "measured, not judged".
-  - **Buzzing the relay (`{"cmd":"buzz"}`) gives a strong, steady vibration, and a hand still does
-    not change it.** Average shake over one second, hands off: 102 mg at 10 switches a second,
-    166 at 20, 209 at 30, 242 at 40, 282 at 50, 317 at 60 (the still plate: 4.4 mg). At 60 a
-    second, three buzzes each: on the table 316 mg, held by the far end 312, a hand beside the
-    parts 310, on the table again 302. Each reading repeats within about 1%, so the measurement is
-    good; the positions simply do not differ, and the drift between the two table runs is larger
-    than any of them. The likely reason: the MPU6050 is taped to the relay, so it measures the
-    relay's own case, which a hand on the spoon does not hold back. Not tried yet: the relay at
-    one end, the sensor at the other, the hand gripping the wood between them.
+  - **Buzzing the relay (`{"cmd":"buzz"}`) gives a strong, steady vibration.** Average shake over
+    one second, hands off: 102 mg at 10 switches a second, 166 at 20, 209 at 30, 242 at 40, 282 at
+    50, 317 at 60. With the relay and the MPU6050 taped side by side on a wooden spoon, at 60 a
+    second, three buzzes of 1.5 s in each position (one person, one run):
+
+    | Position | Shake while buzzing (mg) | Shake in the 200 ms before, relay off (mg) |
+    |---|---|---|
+    | On the table, hands off | 300, 303, 303 | 4.3, 4.3, 4.3 |
+    | Held by the far end | 390, 386, 388 | 13.7, 18.7, 13.4 |
+    | A hand resting beside the parts | 319, 320, 320 | 12.0, 8.9, 7.0 |
+    | On the table again | 314, 318, 315 | 4.3, 4.7, 4.4 |
+
+    What this shows and does not show:
+    - A reading repeats within about 1%, but the table itself drifted from about 302 to 316 between
+      runs (in an earlier run that never left the table: 316, 312, 310, 302).
+    - Held by the far end the spoon shakes about a quarter more than on the table, every time.
+    - A hand beside the parts (320) cannot be told from the table (302 to 316). It does shake less
+      than the far-end hold, so the hand takes something away, but not against a table.
+    - **The shake before the buzz separated a hand from the table in all six readings** (7 to 19 mg
+      against 4.3 to 4.7): a hand is never still. Anything hand-held would show it, so it says
+      "held by something alive or moving", not "skin". Nothing in the code judges it yet.
   - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
     taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
     `{"cmd":"trace"}` prints every reading of one knock.
