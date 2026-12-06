@@ -20,8 +20,6 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
 | Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
 | MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
-| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
-| Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
 | Passive buzzer (the hand unit's own beep) | through a transistor | ESP32 GPIO 25 |
 | Relay coil (knock test) | through a transistor, fed from a 9 V battery | ESP32 GPIO 26 |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
@@ -37,19 +35,16 @@ Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long l
 Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
 react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
 
-The TCRT5000 sits right beside the pulse sensor, facing the same fingertip. Turn the small
-screw on its board until its light comes on with a finger over it and goes off without. If a
-check then says the finger left while it did not, the board's output is the other way round:
-flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
-`PIN_FINGER` to -1**, or every check fails on "the finger left".
+**The TCRT5000 was tried and removed (2026-12-06).** It had two jobs, a finger-in-place detector
+and a second pulse reading in infrared, and neither earned its place:
+- As a pulse sensor it found no heartbeat. Pressed flat it reads 0 to 5 (blinded by its own
+  reflected light); held where it reads mid-range (640 to 920), the finger's slow drift moves the
+  reading by 150 to 240 counts and no steady rate shows in three recordings of 20 to 30 s.
+- As a finger detector it watched a second fingertip, not the one on the pulse sensor, it reacts
+  to any object, and it failed an honest run when that finger lifted during a nod. A finger that
+  leaves the pulse sensor already breaks the pulse, which fails the check by itself.
 
-**Second pulse reading, in infrared.** GPIO 35 is streamed as `p2` in every sample line. With a
-finger resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through
-the fingertip), watch `p2` in `pio device monitor`: it should rise and fall about once a second,
-by more than a few counts. The device finds beats in it and reports `bpm2` and `agree` in the
-verdict; the screen shows them. By default this is **reported only**. Once the signal is proven
-on several people, make it count: `REQUIRE_IR_AGREEMENT = true` in `esp32/src/main.cpp`, or
-`--require-ir-agreement` on the Pi.
+Its code is gone from the firmware, the Pi service and the web app.
 
 **The two buzzers.** The active one goes on the Pi (it sounds when switched on). The passive one
 goes on the ESP32, which drives it with a tone: `BUZZER_PASSIVE = true` in `esp32/src/main.cpp`.
@@ -101,14 +96,13 @@ are reserved here so nobody wires two things to one pin.
 |---|---|---|
 | Coin vibration motor (3 V) | Replaced by the relay knock test on GPIO 26 (see "Knock test" above) | Not used |
 | Magnetometer GY-271 (QMC5883L / HMC5883L) | Same two wires as the MPU6050: SDA GPIO 21, SCL GPIO 22, plus 3V3 and GND | Not bought, no firmware |
-| Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware; the TCRT5000 already detects the finger |
-| Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is now the infrared pulse reading | Dropped by the team |
+| Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware |
+| Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is input-only and would also work | Dropped by the team |
 | ESP32's internal Hall sensor | No wiring; keep GPIO 36 and 39 unconnected | `hallRead()` is missing from the ESP32 framework version this firmware builds with, so it would not compile as described |
 
 Three more points where that document and the code differ today:
 - It says the phone check is "implemented in `web/src/sensors/haptic.ts`". That file is not in the repository.
 - It describes a signed message `<nonce>|<ctx>|<deviceId>|<1|0>|<score>` with a key derived per device. The code signs `<nonce>|<1 or 0>|<score>` with one shared key (`PROTOCOL.md`, rule 3).
-- It does not mention the TCRT5000 finger detector or the second, infrared pulse reading, which are built.
 
 ## Raspberry Pi
 
@@ -170,8 +164,8 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-06
 
-- The check logic, signing and the network link are tested with the scripted body (28 tests in
-  `pi/test_check.py`: face tasks, the random first stimulus, finger, flinch and infrared pulse);
+- The check logic, signing and the network link are tested with the scripted body (23 tests in
+  `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor and flinch);
   one full run through the browser with the fake device, including its face tasks, was accepted
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
@@ -179,17 +173,17 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):
-  - Two full checks. The pulse was found at 71 and 75 beats per minute, the finger detector held,
-    and both signatures verified against the device key. The first failed with 0 of 3 reactions
+  - Two full checks. The pulse was found at 71 and 75 beats per minute, and both signatures
+    verified against the device key. The first failed with 0 of 3 reactions
     (nobody reacted); the second passed with 3 of 3, at 317, 283 and 336 ms. The messages do not
     say whether a reaction was a flinch or a press of BOOT, so the flinch thresholds
     (`FLINCH_MIN_DPS`, `FLINCH_FACTOR`, also in `pi/signal_math.py`) are still unproven.
   - The pulse sensor's wave is small (about 50 to 70 counts of 4095) and needs the sensor taped
     to the finger: pressing by hand gave no usable pulse. Each sample is the mean of 20 ms of
     reads; with single reads the heartbeat was lost in the converter's noise.
-  - **The infrared pulse does not work as built:** with a finger on the TCRT5000 its analog pin
-    reads 0 to 5 (blinded by reflected light), so `bpm2` is 0 and `REQUIRE_IR_AGREEMENT` must stay
-    false. The same module's finger-in-place output works.
+  - One check through the browser over USB: connected, run and signed, and the server accepted
+    the board's verdict and rejected an edited copy (`bad-signature`). It failed as a human check
+    (the finger detector, since removed, saw a finger lift).
   - **The knock test has measured nothing yet:** the relay was not fixed beside the MPU6050, and
     three knocks gave 14 to 23 mg, which is sensor noise.
   - This board does not enter download mode by itself: hold BOOT while uploading.

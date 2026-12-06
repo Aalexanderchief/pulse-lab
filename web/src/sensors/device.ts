@@ -12,8 +12,6 @@ export interface DeviceHello {
   touch: boolean
   /** True when the device has its own camera and judges blinks and eye movements itself. */
   camera?: boolean
-  /** True when the device can tell whether a finger is on its pulse sensor. */
-  finger?: boolean
   /** True when the device says it is a stand-in with a scripted body (device/pi/fake_device.py). */
   sim?: boolean
   /** True when the device gives and judges the face tasks itself (Raspberry Pi). */
@@ -35,22 +33,15 @@ export interface DeviceVerdict {
   reactions: number
   /** Every face task the device gave, in order. Display only: pass and score already include them. */
   tasks?: DeviceTask[]
-  /** Heart rate from the second, infrared pulse sensor (0 = none found); absent when there is no such sensor. */
-  bpm2?: number
-  /** True when both pulse readings show the same heart rate. */
-  agree?: boolean
   /** Knock test: how hard the plate shook at the tap, in thousandths of g (0 = no knock measured); absent with no relay. */
   knock?: number
   /** Knock test: the shaking left 15 to 80 ms after the tap, as a percentage of the peak. */
   ring?: number
-  /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
-  finger?: boolean
   sig: string
 }
 
 export interface DeviceHandlers {
-  /** `finger` is undefined when the device has no finger detector. */
-  onSample?(deviceMs: number, pulse: number, motion: number, finger?: boolean): void
+  onSample?(deviceMs: number, pulse: number, motion: number): void
   onStimulus?(index: number, side: Side, deviceMs: number): void
   onReaction?(index: number, ms: number): void
   /** The device has just given face task `index`; the subject has `windowMs` to follow it. */
@@ -87,7 +78,7 @@ function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) =>
     return
   }
   if (m.type === 'hello') onHello(m)
-  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0, m.f === undefined ? undefined : !!m.f)
+  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
   else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
   else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
   // A kind this browser does not know cannot be shown, so it is left out.

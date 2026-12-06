@@ -30,9 +30,6 @@ GAP_MIN_MS = 3_500
 GAP_MAX_MS = 7_000
 TAIL_MS = 2_000
 MIN_REACTIONS = 2
-FINGER_GRACE_MS = 3_000  # time to settle the finger after the check starts
-FINGER_GAP_MS = 500  # a finger gone for longer than this has left
-IR_AGREE_BPM = 8  # the two pulse readings agree when they are this close
 TICK_MS = 20  # longest pause between two looks at the body
 MIN_PAUSE_MS = 1
 
@@ -70,14 +67,6 @@ class Body(Protocol):
         """(time, degrees a second) from a gyroscope under the hand since the last call; empty when there is none."""
         ...
 
-    def ir_samples(self) -> list[tuple[float, float]]:
-        """(time, value) from a second, infrared pulse sensor since the last call; empty when there is none."""
-        ...
-
-    def finger_samples(self) -> list[tuple[float, bool]]:
-        """(time, finger on the sensor) from a finger detector since the last call; empty when there is none."""
-        ...
-
     def stimulus(self, index: int, side: str) -> None:
         """Fire the device's own lights and buzzer, when it has them."""
         ...
@@ -111,7 +100,6 @@ class Check:
     sleep: Callable[[float], Awaitable[None]]
     require_pulse: bool = True
     face_tasks: bool = True  # the device has a camera, so it gives and judges face tasks
-    require_ir_agreement: bool = False
     random_ms: Callable[[float, float], float] = lambda lo, hi: _RANDOM.uniform(lo, hi)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
     random_index: Callable[[int], int] = lambda n: secrets.randbelow(n)
@@ -127,9 +115,6 @@ class Check:
     _sensor_v: list[float] = field(default_factory=list)
     _motion_t: list[float] = field(default_factory=list)
     _motion_v: list[float] = field(default_factory=list)
-    _finger: list[tuple[float, bool]] = field(default_factory=list)
-    _ir_t: list[float] = field(default_factory=list)
-    _ir_v: list[float] = field(default_factory=list)
 
     async def run(self, nonce: str, stimuli: int) -> dict:
         start = self.now_ms()
@@ -191,21 +176,12 @@ class Check:
         pulse, beats = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
-        # A pulse only counts when the finger stayed on the sensor for the whole check.
-        finger_stayed = self._finger_stayed(start)
-        pulse_counts = pulse.present and finger_stayed is not False
-        # A second pulse reading in infrared, on another finger, should show the same heart.
-        infrared = self._recent_pulse(self._ir_t, self._ir_v) if self._ir_t else None
-        agree = bool(
-            infrared and pulse.present and infrared.present and abs(pulse.bpm - infrared.bpm) <= IR_AGREE_BPM
-        )
-        if self.require_ir_agreement and not agree:
-            pulse_counts = False
+        pulse_counts = pulse.present
         tasks_done = sum(1 for r in results if r.done)
         passed = (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds)
         jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms)) if pulse_counts else 0
         score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps)
-        verdict = {
+        return {
             "type": "verdict",
             "nonce": nonce,
             "pass": passed,
@@ -215,33 +191,12 @@ class Check:
             "tasks": [{"kind": r.kind, "done": r.done, "ms": _ms(r.latency_ms)} for r in results],
             "sig": sign(self.key, nonce, passed, score),
         }
-        if finger_stayed is not None:
-            verdict["finger"] = finger_stayed
-        if infrared is not None:
-            verdict["bpm2"] = round(infrared.bpm) if infrared.present else 0
-            verdict["agree"] = agree
-        return verdict
 
     @staticmethod
     def _recent_pulse(t: list[float], v: list[float]) -> sm.PulseReading:
         """The pulse in the latest 12 s of a contact sensor's samples."""
         keep = [i for i, at in enumerate(t) if at >= t[-1] - 12_000]
         return sm.analyse_pulse([t[i] for i in keep], [v[i] for i in keep])
-
-    def _finger_stayed(self, start_ms: float) -> bool | None:
-        """True when the finger was on the sensor throughout; None when there is no finger detector."""
-        if not self._finger:
-            return None
-        off_since: float | None = None
-        for t, on in self._finger:
-            if on:
-                off_since = None
-                continue
-            if off_since is None:
-                off_since = t
-            if t - start_ms > FINGER_GRACE_MS and t - off_since > FINGER_GAP_MS:
-                return False
-        return True
 
     async def _collect(self) -> None:
         for f in self.body.frames():
@@ -256,20 +211,13 @@ class Check:
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
-            sample = {"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0}
-            if self._finger:
-                sample["f"] = 1 if self._finger[-1][1] else 0
-            await self.send(sample)
+            await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
         for t, v in self.body.pulse_samples():
             self._sensor_t.append(t)
             self._sensor_v.append(v)
         for t, v in self.body.motion_samples():
             self._motion_t.append(t)
             self._motion_v.append(v)
-        self._finger.extend(self.body.finger_samples())
-        for t, v in self.body.ir_samples():
-            self._ir_t.append(t)
-            self._ir_v.append(v)
 
     async def _judge(self, index: int, kind: str, at_ms: float) -> sm.TaskResult:
         """Judges one instruction and tells the screen (display only: the verdict counts it again)."""
