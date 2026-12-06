@@ -10,7 +10,8 @@ import { Verify } from './screens/Verify'
 export default function App() {
   return (
     <HashRouter>
-      <Intro />
+      {/* #/verify?outro shows the ending on its own. */}
+      {!window.location.hash.includes('outro') && <Intro />}
       <TopOnNavigate />
       <Routes>
         <Route path="/" element={<Landing />} />

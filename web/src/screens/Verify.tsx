@@ -2,6 +2,7 @@ import QRCode from 'qrcode'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { DataPanel } from '../components/DataPanel'
+import { Intro } from '../components/Intro'
 import { Wave } from '../components/Wave'
 import { Wordmark } from '../components/Wordmark'
 import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
@@ -46,7 +47,7 @@ function download(name: string, blob: Blob) {
 }
 
 export function Verify() {
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
   const [level, setLevel] = useState<Level>(params.get('level') === 'strong' ? 'strong' : 'quick')
   const [contestant, setContestant] = useState<Contestant>('human')
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
@@ -309,6 +310,24 @@ export function Verify() {
               sub: 'Nothing here reacted the way a body does.',
             }
 
+  // A check that found a human ends the way the site opened: the mark comes at you, with its own line.
+  // It plays once per verdict: the one it last played for is kept.
+  const [celebrated, setCelebrated] = useState<Snapshot['verdict']>(null)
+  const celebrate = banner?.tone === 'good' && s.verdict !== celebrated
+  const verdict = s.verdict
+  // To see it without a check (no camera or no sensor at hand): Demo controls, or #/verify?outro.
+  const outro = params.has('outro')
+  const endCelebrate = useCallback(() => {
+    setCelebrated(verdict)
+    setParams(
+      (p) => {
+        p.delete('outro')
+        return p
+      },
+      { replace: true },
+    )
+  }, [verdict, setParams])
+
   const [drawer, setDrawer] = useState(false)
   useEffect(() => {
     if (!drawer) return
@@ -338,6 +357,7 @@ export function Verify() {
     <div className={`verify phase-${s.phase} ${lightsDown ? 'lights-down' : ''} ${showEvidence ? 'results' : ''} ${s.lookHere ? 'look-here' : ''}`}>
       {s.flash && <div className="flash" />}
       {s.lookHere && <div className="look-dot" role="img" aria-label="Look at this dot, just under the camera" />}
+      {(celebrate || outro) && <Intro text="So you really are human." showMs={2_000} className="intro-human" onDone={endCelebrate} />}
 
       <header className="topbar">
         <Link to="/" className="brand" aria-label="Pulse home">
@@ -724,6 +744,20 @@ export function Verify() {
           <Link to="/pupil" className="button lab-link">
             Pupil reflex experiment
           </Link>
+          <button
+            onClick={() => {
+              setDrawer(false)
+              setParams(
+                (p) => {
+                  p.set('outro', '')
+                  return p
+                },
+                { replace: true },
+              )
+            }}
+          >
+            Play the ending of a passed check
+          </button>
         </div>
       </aside>
     </div>
