@@ -297,6 +297,57 @@ static Knock knock() {
   return k;
 }
 
+// A run of taps, for comparing mounts and hand positions: the relay switches `hz` times a second.
+// Each switch-on's peak shake is printed, and each release's (letting go is a knock too). Peaks
+// only, on x and y (see knock()), each against the plate's resting reading just before the tap.
+static void burst(int taps, int hz) {
+  if (PIN_RELAY < 0 || !hasGyro) return;
+  taps = constrain(taps, 1, 60);
+  hz = constrain(hz, 1, 5);
+  const uint32_t periodUs = 1000000UL / hz;
+  static int onMg[60];
+  static int offMg[60];
+  float a[3];
+  for (int i = 0; i < taps; i++) {
+    const uint32_t start = micros();
+    float rest[2] = {0, 0};
+    int n = 0;
+    while (micros() - start < 30000) {
+      if (!readAccel(a)) continue;
+      rest[0] += a[0];
+      rest[1] += a[1];
+      n++;
+    }
+    onMg[i] = 0;
+    offMg[i] = 0;
+    if (n > 0) {
+      rest[0] /= n;
+      rest[1] /= n;
+      float peak = 0;
+      digitalWrite(PIN_RELAY, HIGH);
+      uint32_t t0 = micros();
+      while (micros() - t0 < 80000) {
+        if (readAccel(a)) peak = max(peak, hypotf(a[0] - rest[0], a[1] - rest[1]));
+      }
+      onMg[i] = (int)lroundf(peak);
+      peak = 0;
+      digitalWrite(PIN_RELAY, LOW);
+      t0 = micros();
+      while (micros() - t0 < 60000) {
+        if (readAccel(a)) peak = max(peak, hypotf(a[0] - rest[0], a[1] - rest[1]));
+      }
+      offMg[i] = (int)lroundf(peak);
+    }
+    digitalWrite(PIN_RELAY, LOW);
+    while (micros() - start < periodUs) delay(1);
+  }
+  Serial.printf("{\"type\":\"burst\",\"hz\":%d,\"on\":[", hz);
+  for (int i = 0; i < taps; i++) Serial.printf(i ? ",%d" : "%d", onMg[i]);
+  Serial.print("],\"off\":[");
+  for (int i = 0; i < taps; i++) Serial.printf(i ? ",%d" : "%d", offMg[i]);
+  Serial.print("]}\n");
+}
+
 // ---- Signing --------------------------------------------------------------------------------
 
 // HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
@@ -450,6 +501,11 @@ static void handleLine(const String &line) {
     // For trying the knock by hand: type {"cmd":"knock"} in the serial monitor.
     const Knock k = knock();
     Serial.printf("{\"type\":\"knock\",\"peak\":%d,\"ring\":%d,\"raw\":%d,\"n\":%d}\n", k.peakMg, k.ringPct, k.rawMg, k.samples);
+  } else if (cmd == "burst" && !running) {
+    // {"cmd":"burst","n":20,"hz":4}: 20 taps at 4 a second, then every tap's peak in mg.
+    const int n = field(line, "n").toInt();
+    const int hz = field(line, "hz").toInt();
+    burst(n > 0 ? n : 20, hz > 0 ? hz : 4);
   } else if (cmd == "trace" && !running) {
     // One knock, then every accelerometer reading of it: microseconds after the tap, and x, y, z in mg.
     knock();

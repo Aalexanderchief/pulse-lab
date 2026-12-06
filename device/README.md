@@ -185,11 +185,19 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     the board's verdict and rejected an edited copy (`bad-signature`). It failed as a human check
     (the finger detector, since removed, saw a finger lift).
   - **The knock test measures a knock but does not tell a hand from a table.** With the relay
-    taped beside the MPU6050 on a wooden spoon, five knocks each: lying untouched 442 to 616 mg,
-    held by the far end 457 to 613 mg, a hand resting beside the parts 383 to 479 mg. The ringing
-    left 15 to 80 ms later was 1% in the first two and 1 to 7% with the hand. So a hand lowers the
-    peak by about a fifth, the ranges overlap, and the ringing does not drop (the hypothesis).
-    One person, one run: keep it "measured, not judged".
+    taped beside the MPU6050 on a wooden spoon, 20 taps at 4 a second in each position
+    (`{"cmd":"burst"}`), peak shake in mg as median (range):
+
+    | Position | Switch-on | Release |
+    |---|---|---|
+    | Lying on the table, untouched | 482 (345 to 577) | 628 (448 to 780) |
+    | Held by the far end | 492 (360 to 629) | 854 (573 to 1066) |
+    | A hand resting beside the parts | 468 (318 to 540) | 808 (565 to 887) |
+
+    The switch-on peak is the same everywhere. The release peak is about a third higher when the
+    spoon is held up than when it lies on the table, but the ranges overlap, and where the hand
+    holds it makes no difference. One tap's peak varies by a fifth by itself (the tap is shorter
+    than the gap between two readings). One person, one run: keep it "measured, not judged".
   - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
     taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
     `{"cmd":"trace"}` prints every reading of one knock.
