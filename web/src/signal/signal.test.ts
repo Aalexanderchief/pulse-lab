@@ -327,6 +327,21 @@ describe('decide', () => {
     expect(v.reasons.join(' ')).toContain('No pupil reflex after any of 2 flashes')
   })
 
+  it('gives pupil reflex priority over blink: a blink cannot override a measured non-reacting pupil', () => {
+    const spoofBlink = decide(pulse, [
+      stim({ pupil: pupil(0.01, true), blinkMs: 180 }),
+      stim({ pupil: pupil(0.0, true), blinkMs: 210 }),
+    ])
+    expect(spoofBlink.pass).toBe(false)
+    expect(spoofBlink.reactions).toBe(0)
+    expect(spoofBlink.axes.notes?.reflex).toContain('Pupil reflex on 0 of 2 flashes')
+
+    // Fallback still applies when the camera could not measure the pupil at all (pupil: null).
+    const fallback = decide(pulse, [stim({ pupil: null, blinkMs: 180 }), stim({ pupil: null })])
+    expect(fallback.pass).toBe(true)
+    expect(fallback.reactions).toBe(1)
+  })
+
   it('says when the flash barely reached the eyes, from how much it lit the face', () => {
     const bright = decide(pulse, [stim({ pupil: pupil(0.01, true), flashStrength: 0.05 }), stim({ pupil: pupil(0.0, true), flashStrength: 0.07 })])
     expect(bright.reasons.join(' ')).toContain('only 5% brighter, so the screen barely reached your eyes')

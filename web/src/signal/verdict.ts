@@ -62,12 +62,25 @@ export interface DecideOptions {
 }
 
 /**
- * The flash covers the whole screen, so the reaction is the pupil's light reflex, a startled blink,
- * or what the device measured. Eye movements are still recorded, but with no side to look toward
- * they prove nothing.
+ * The flash covers the whole screen, so the primary camera reaction is the pupil's light reflex
+ * (smaller after the flash, then wider again). A startled blink only acts as a fallback when the
+ * camera could not measure the pupil on that flash; if the pupil was measured and did not react,
+ * a blink cannot override it. Hardware device reactions always count.
  */
 export function reacted(s: StimulusEvidence): boolean {
-  return pupilReacted(s) || s.blinkMs !== null || s.deviceMs !== null
+  if (s.deviceMs !== null) return true
+  if (pupilMeasured(s)) return pupilReacted(s)
+  return s.blinkMs !== null
+}
+
+/** Short label for one flash's pupil reflex, used in evidence panels. */
+export function pupilSummary(s: StimulusEvidence): string {
+  if (!pupilMeasured(s)) return 'pupil not measured'
+  const after = s.pupil!.after
+  const pct = `${Math.round(Math.abs(after.drop!) * 100)}%`
+  if (pupilReacted(s)) return `pupil −${pct}, recovered`
+  if (after.drop! >= CONFIG.pupilPhaseMinDrop && after.recovered === false) return `pupil −${pct}, stayed small`
+  return after.drop! > 0 ? `pupil −${pct} (too small)` : 'no pupil shrink'
 }
 
 /** The reason line for the pupil reflex; null when no pupil was measured at any flash. */
@@ -126,10 +139,10 @@ export function decide(
   else if (pulse.present) reasons.push(`Pulse of ${bpm} beats per minute is outside a human range`)
   else reasons.push(`No pulse: ${pulse.reason.toLowerCase()}`)
 
-  if (reactions >= Math.min(CONFIG.minReactions, stimuli.length)) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
-  else reasons.push(`Reacted to only ${reactions} of ${stimuli.length} stimuli`)
   const pupil = pupilReason(stimuli)
   if (pupil) reasons.push(pupil)
+  if (reactions >= Math.min(CONFIG.minReactions, stimuli.length)) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
+  else reasons.push(`Reacted to only ${reactions} of ${stimuli.length} stimuli`)
 
   if (jumps > 0) reasons.push(`Heart rate rose after ${jumps} stimul${jumps > 1 ? 'i' : 'us'}`)
 
@@ -153,6 +166,12 @@ export function decide(
       : axes.cardio === 'warn'
         ? `${bpm} BPM, too regular (pacemaker or generated)`
         : pulse.reason || 'No pulse'
-  axes.notes = { cardio: cardioNote, reflex: `${reactions} of ${stimuli.length} flashes got a reaction`, physical: physicalNote }
+  const pupilMeasuredCount = stimuli.filter(pupilMeasured).length
+  const pupilSeenCount = stimuli.filter(pupilReacted).length
+  const reflexNote =
+    pupilMeasuredCount > 0
+      ? `Pupil reflex on ${pupilSeenCount} of ${stimuli.length} flashes`
+      : `${reactions} of ${stimuli.length} flashes got a reaction (blink fallback)`
+  axes.notes = { cardio: cardioNote, reflex: reflexNote, physical: physicalNote }
   return { level, pass, score, reactions, axes, reasons }
 }

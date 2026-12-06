@@ -3,7 +3,7 @@ import type { AxesSummary, AxisState, Level } from '../../server/protocol'
 import type { DeviceVerdict } from '../sensors/device-types'
 import { LEVEL_STIMULI } from '../signal/config'
 import type { PulseReading } from '../signal/peaks'
-import { reacted, type StimulusEvidence } from '../signal/verdict'
+import { pupilMeasured, pupilSummary, reacted, type StimulusEvidence } from '../signal/verdict'
 
 const STATE_TEXT: Record<AxisState | 'pending', string> = {
   pass: 'PASS',
@@ -103,9 +103,11 @@ export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physical
                   <span className="ev-name">
                     #{i + 1} {e.side === 'L' ? 'left' : 'right'}
                   </span>
-                  <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
-                  <span>
-                    {e.gazeMs !== null ? `eyes ${Math.round(e.gazeMs)} ms ${e.gazeToward ? 'toward' : 'wrong way'}` : 'eyes still'}
+                  <span>{pupilSummary(e)}</span>
+                  <span className="muted">
+                    {e.blinkMs !== null
+                      ? `blink ${Math.round(e.blinkMs)} ms${pupilMeasured(e) ? ' (secondary)' : ' (fallback)'}`
+                      : 'no blink'}
                   </span>
                   {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
                 </li>

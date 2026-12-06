@@ -110,7 +110,8 @@ export function extraFlashReason(
 ): 'no pupil' | 'no reaction' | null {
   if (planned >= CONFIG.quickFlashMax) return null
   const s = stimuli[i]
-  if (pupilsSeen && s && !pupilMeasured(s) && !reacted(s)) return 'no pupil'
+  // Pupil is the primary flash signal: if this camera measures pupils and a blink covered them, take one more flash.
+  if (pupilsSeen && s && !pupilMeasured(s) && s.deviceMs === null) return 'no pupil'
   if (i === planned - 1 && !stimuli.some(reacted)) return 'no reaction'
   return null
 }

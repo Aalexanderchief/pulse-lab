@@ -74,8 +74,10 @@ describe('extraFlashReason', () => {
     expect(extraFlashReason(0, [flash({ pupil: null })], 2, true)).toBe('no pupil')
     // The camera never measured this person's pupils: nothing to replace.
     expect(extraFlashReason(0, [flash({ pupil: null })], 2, false)).toBeNull()
-    // It got a startled blink instead: that already counts.
-    expect(extraFlashReason(0, [flash({ pupil: null, blinkMs: 300 })], 2, true)).toBeNull()
+    // Pupil is primary: even if a blink covered the eyes on that flash, still ask for one clean open-eye pupil flash.
+    expect(extraFlashReason(0, [flash({ pupil: null, blinkMs: 300 })], 2, true)).toBe('no pupil')
+    // Hardware device reaction already counts without needing an extra screen flash.
+    expect(extraFlashReason(0, [flash({ pupil: null, deviceMs: 220 })], 2, true)).toBeNull()
   })
 
   it('adds one when the last planned flash is judged and none got a reaction', () => {

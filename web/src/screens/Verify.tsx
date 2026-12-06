@@ -931,7 +931,11 @@ export function Verify() {
                     ) : (
                       <>
                         <span>{pupilText(e)}</span>
-                        <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                        <span className="muted">
+                          {e.blinkMs !== null
+                            ? `blink ${Math.round(e.blinkMs)} ms${pupilMeasured(e) ? ' (secondary)' : ' (fallback)'}`
+                            : 'no blink'}
+                        </span>
                       </>
                     )}
                     {e.flashStrength != null && (
