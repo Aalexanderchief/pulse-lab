@@ -151,7 +151,6 @@ export class CheckSession {
   private replayPulseIndex = 0
   private replayLoops = 0
   private frameCount = 0
-  private fingerNow: boolean | null = null
   private lastFaceAt = 0
   private deviceDeadline = Infinity
   private raf = 0
@@ -333,9 +332,8 @@ export class CheckSession {
     const device = this.o.device
     if (!device) throw new Error('No Pulse device is connected')
     device.handlers = {
-      onSample: (deviceMs, pulse, _motion, finger) => {
+      onSample: (deviceMs, pulse) => {
         if (this.o.pulseSource === 'device') this.ownPulse.push(this.deviceClock.toLocal(deviceMs, performance.now()), pulse)
-        if (finger !== undefined) this.fingerNow = finger
       },
       // The device picks the moment and the side; the screen only obeys.
       onStimulus: (_i, side) => this.fire(side),
@@ -477,7 +475,7 @@ export class CheckSession {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
       const total = this.o.level !== 'strong' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
-      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount, fingerOn: this.fingerNow })
+      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
     }
 
     if (this.o.level !== 'strong' && now >= this.endMs) {
@@ -680,31 +678,30 @@ export class CheckSession {
         // A device without a camera gives no tasks: they are checked here and are not part of the signature.
         reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
       }
-      if (v.bpm2 !== undefined) {
-        reasons.splice(
-          1,
-          0,
-          v.bpm2 > 0
-            ? `Infrared pulse on a second finger: ${v.bpm2} beats per minute, ${v.agree ? 'the same heart' : 'which does not match'}`
-            : 'No infrared pulse found on the second sensor',
+      if (v.held === false) {
+        reasons.unshift(
+          `The hand unit lay still (${v.tremor ?? 0} degrees a second in its stillest second), as on a table: no hand held it, so the pulse does not count`,
         )
+      } else if (v.held === true) {
+        reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
       }
-      if (v.knock !== undefined) {
+      if (v.buzz !== undefined) {
         reasons.push(
-          v.knock > 0
-            ? `Knock test: the plate shook at ${v.knock} mg and ${v.ring}% of that was left shortly after (measured, not judged yet)`
-            : 'Knock test: no knock was measured',
+          v.vibration
+            ? `Vibration test: the held unit shook at ${v.buzz} mg, as it does in a hand (low-trust evidence, 10 of the 100 points)`
+            : v.held === false
+              ? `Vibration test: ${v.buzz} mg, not counted because no hand held the unit`
+              : `Vibration test: the unit shook at only ${v.buzz} mg, less than it does in a hand (low-trust evidence, no points)`,
         )
       }
       // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.
       const pupil = pupilReason(stimuli)
       if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)
-      if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
       // A device before v0.2 reports no axes: they are read off its verdict.
       const axes: AxesSummary = v.axes ?? {
         cardio: v.bpm > 0 ? 'pass' : 'fail',
         reflex: v.reactions >= 2 ? 'pass' : 'fail',
-        physical: v.finger === true || v.agree === true ? 'pass' : 'na',
+        physical: v.held === true ? 'pass' : v.held === false ? 'fail' : 'na',
         stimulusLocked: v.reactions > 0,
       }
       this.set({

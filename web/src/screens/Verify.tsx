@@ -24,6 +24,7 @@ import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-li
 import { Series } from '../sensors/series'
 import { CheckSession, IDLE, isAndroidEnclave, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
 import { CONFIG, LEVEL_STIMULI } from '../signal/config'
+import { analysePulse, type PulseReading } from '../signal/peaks'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
@@ -187,6 +188,36 @@ export function Verify() {
   const s: Snapshot = holding ? { ...snap, phase: 'deciding', message: 'Checking the answer', verdict: null, server: null } : snap
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
+
+  // Between checks the device keeps streaming: show whether its pulse sensor reads a heartbeat right
+  // now, so a check is not started while the finger's pulse has faded. A hint only; it blocks nothing.
+  const [devicePulse, setDevicePulse] = useState<PulseReading | null>(null)
+  useEffect(() => {
+    if (!device || running || !device.hello.pulse || device.simulated) return
+    const series = new Series()
+    let lastRead = 0
+    let watching = true
+    const mine = {
+      onSample: (_deviceMs: number, pulse: number) => {
+        if (!watching) return
+        const now = performance.now()
+        series.push(now, pulse)
+        if (now - lastRead < 500) return
+        lastRead = now
+        const w = series.last(CONFIG.pulseWindowMs)
+        setDevicePulse(analysePulse(w.t, w.v))
+      },
+    }
+    // The device object is a live link, not React state to copy: its handlers are swapped in place (a check does the same).
+    // oxlint-disable-next-line react/immutability
+    device.handlers = mine
+    return () => {
+      // The handlers stay where they are until a check puts its own there: the link wraps whatever it
+      // is given (watchForLoss), so these cannot be recognised and taken out again. They only go quiet.
+      watching = false
+      setDevicePulse(null)
+    }
+  }, [device, running])
 
   // Which attacker recordings has the team put in public/attackers?
   useEffect(() => {
@@ -670,8 +701,10 @@ export function Verify() {
               <span className="chip chip-warn">Simulated device{device.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}</span>
             )}
             {onPhone && <span className="chip chip-ok">Android phone · {sensorNames(device!.hello)}</span>}
-            {level === 'strong' && s.fingerOn !== null && (
-              <span className={`chip ${s.fingerOn ? 'chip-ok' : 'chip-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
+            {level === 'strong' && !running && devicePulse && (
+              <span className={`chip ${devicePulse.present ? 'chip-ok' : 'chip-warn'}`}>
+                {devicePulse.present ? `Pulse sensor ready: ${Math.round(devicePulse.bpm)} beats per minute` : 'Pulse sensor: no steady pulse yet, wait'}
+              </span>
             )}
             {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}

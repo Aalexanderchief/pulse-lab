@@ -20,8 +20,6 @@ Build the hand unit first: it is also the fallback device if the Pi path fails.
 | Pulse sensor | signal / + / - | ESP32 GPIO 34 / 3V3 (never 5 V) / GND |
 | Capacitor 100 nF (and 10 uF if you have one) | | across the pulse sensor's + and - |
 | MPU6050 | SDA / SCL / VCC / GND | ESP32 GPIO 21 / GPIO 22 / 3V3 / GND |
-| TCRT5000 (finger in place) | D0 / A0 / VCC / GND | ESP32 GPIO 27 / GPIO 35 / 3V3 / GND |
-| Infrared LED above the fingertip (experiment) | long leg / short leg | 3V3 through 100 Ω / GND |
 | Passive buzzer (the hand unit's own beep) | through a transistor | ESP32 GPIO 25 |
 | Relay coil (knock test) | through a transistor, fed from a 9 V battery | ESP32 GPIO 26 |
 | LED left, LED right | one transistor each | Pi GPIO 17 and GPIO 27 |
@@ -37,19 +35,28 @@ Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long l
 Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
 react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
 
-The TCRT5000 sits right beside the pulse sensor, facing the same fingertip. Turn the small
-screw on its board until its light comes on with a finger over it and goes off without. If a
-check then says the finger left while it did not, the board's output is the other way round:
-flip `FINGER_ACTIVE_LOW` in `esp32/src/main.cpp`. **If the TCRT5000 is not fitted, set
-`PIN_FINGER` to -1**, or every check fails on "the finger left".
+**The build of 2026-12-06: one transistor per lamp, so they flash separately.** Left lamp: a
+2N2222A, its base fed from GPIO 17 through about 440 Ω. Right lamp: an S9013 (grade H, a high
+gain), its base fed from GPIO 27 through 5 kΩ, which is enough for that transistor at 30 mA; two
+220 Ω end to end in its place if the right lamp looks dimmer. Each LED has four 220 Ω side by
+side to 5 V (about 30 mA). Start the service with `--gpio 17,27,22`. The lamp on the side the
+check picked flashes; the check does not yet judge whether the eyes followed that side.
 
-**Second pulse reading, in infrared.** GPIO 35 is streamed as `p2` in every sample line. With a
-finger resting on the TCRT5000 (and, for a stronger signal, an infrared LED shining down through
-the fingertip), watch `p2` in `pio device monitor`: it should rise and fall about once a second,
-by more than a few counts. The device finds beats in it and reports `bpm2` and `agree` in the
-verdict; the screen shows them. By default this is **reported only**. Once the signal is proven
-on several people, make it count: `REQUIRE_IR_AGREEMENT = true` in `esp32/src/main.cpp`, or
-`--require-ir-agreement` on the Pi.
+**With only one transistor:** hang both LEDs on it, feed its base from GPIO 17 alone through
+330 Ω to 2 kΩ, and start the service with `--gpio 17,17,22` (the same pin for both sides, so
+every flash lights both lamps). Do not feed one base from two pins through two resistors: the
+pin that stays low pulls the base down, and with unequal resistors the lamps stay dark.
+
+**The TCRT5000 was tried and removed (2026-12-06).** It had two jobs, a finger-in-place detector
+and a second pulse reading in infrared, and neither earned its place:
+- As a pulse sensor it found no heartbeat. Pressed flat it reads 0 to 5 (blinded by its own
+  reflected light); held where it reads mid-range (640 to 920), the finger's slow drift moves the
+  reading by 150 to 240 counts and no steady rate shows in three recordings of 20 to 30 s.
+- As a finger detector it watched a second fingertip, not the one on the pulse sensor, it reacts
+  to any object, and it failed an honest run when that finger lifted during a nod. A finger that
+  leaves the pulse sensor already breaks the pulse, which fails the check by itself.
+
+Its code is gone from the firmware, the Pi service and the web app.
 
 **The two buzzers.** The active one goes on the Pi (it sounds when switched on). The passive one
 goes on the ESP32, which drives it with a tone: `BUZZER_PASSIVE = true` in `esp32/src/main.cpp`.
@@ -101,14 +108,13 @@ are reserved here so nobody wires two things to one pin.
 |---|---|---|
 | Coin vibration motor (3 V) | Replaced by the relay knock test on GPIO 26 (see "Knock test" above) | Not used |
 | Magnetometer GY-271 (QMC5883L / HMC5883L) | Same two wires as the MPU6050: SDA GPIO 21, SCL GPIO 22, plus 3V3 and GND | Not bought, no firmware |
-| Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware; the TCRT5000 already detects the finger |
-| Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is now the infrared pulse reading | Dropped by the team |
+| Touch pad (foil under tape) | ESP32 GPIO 13 | No firmware |
+| Force sensor FSR402 | ESP32 **GPIO 32** with a 10 kΩ divider. The document says GPIO 35, which is input-only and would also work | Dropped by the team |
 | ESP32's internal Hall sensor | No wiring; keep GPIO 36 and 39 unconnected | `hallRead()` is missing from the ESP32 framework version this firmware builds with, so it would not compile as described |
 
-Three more points where that document and the code differ today:
-- It says the phone check is "implemented in `web/src/sensors/haptic.ts`". That file is not in the repository.
-- It describes a signed message `<nonce>|<ctx>|<deviceId>|<1|0>|<score>` with a key derived per device. The code signs `<nonce>|<1 or 0>|<score>` with one shared key (`PROTOCOL.md`, rule 3).
-- It does not mention the TCRT5000 finger detector or the second, infrared pulse reading, which are built.
+Two points where that document and the code used to differ no longer do (protocol 0.2, merged
+2026-12-06): the phone check is in `web/src/sensors/haptic.ts`, and every device signs
+`<nonce>|<ctx>|<deviceId>|<1 or 0>|<score>` with its own key (`PROTOCOL.md`, rule 3).
 
 ## Device keys
 
@@ -186,18 +192,114 @@ board's lamp flashes, press the BOOT button, or with the MPU6050 fitted just kee
 resting on it: a flinch counts. The press is deliberate, not a reflex: it proves a hand is at
 the device, and the pulse proves the hand is alive. Say it that way on stage.
 
-## State on 2026-12-05
+## State on 2026-12-06
 
-- The check logic, signing and the network link are tested with the scripted body (28 tests in
-  `pi/test_check.py`: face tasks, the random first stimulus, finger, flinch and infrared pulse);
+- **The firmware in this branch is not the one the runs below were made with.** They were made
+  with the firmware of protocol 0.1 (one flash when the browser asked for one, the signature over
+  nonce, pass and score). This branch joins that firmware's sensing (the tremor rule, the run of 6
+  beats, the buzz at the end) with protocol 0.2: every check fires 3 flashes and needs 2 reactions,
+  so it lasts about 19 to 29 s, and the signature also covers the transaction and the device's id.
+  **It has not been built or flashed yet** (no PlatformIO on the laptop that did the merge): build
+  it, flash it, and run a check before trusting any number below for it. With `DEVICE_MASTER_KEY`
+  on the server the board needs its own key (see "Device keys").
+- The check logic, signing and the network link are tested with the scripted body (27 tests in
+  `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor, flinch and the
+  tremor rule; one of them, the spread of the first stimulus, fails about one run in six by chance);
   one full run through the browser with the fake device, including its face tasks, was accepted
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
   when it was written.
-- The ESP32 firmware compiles for the `esp32dev` board, and its signing code is tested on a PC
-  against the server's vectors (`esp32/test/test_hmac.cpp`). It has **never run on a board**:
-  the beat detection, the button timing and the flinch thresholds are untested against real
-  sensors. **Whether a flash and a beep make a resting hand flinch enough to measure is not known:**
-  try it on a few people and adjust `FLINCH_MIN_DPS` and `FLINCH_FACTOR` (the same numbers are in
-  `esp32/src/main.cpp` and `pi/signal_math.py`). Its first stimulus now comes at a random moment
-  9 to 12 s after start; that build compiles (PlatformIO 6.2, 2026-12-05) but has not run on a board.
+- The ESP32 firmware's signing code is tested on a PC against the server's vectors
+  (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
+  USB, driven by a script and not yet through the browser):
+  - Two full checks. The pulse was found at 71 and 75 beats per minute, and both signatures
+    verified against the device key. The first failed with 0 of 3 reactions
+    (nobody reacted); the second passed with 3 of 3, at 317, 283 and 336 ms. The messages do not
+    say whether a reaction was a flinch or a press of BOOT, so the flinch thresholds
+    (`FLINCH_MIN_DPS`, `FLINCH_FACTOR`, also in `pi/signal_math.py`) are still unproven.
+  - The pulse sensor's wave is small (about 50 to 70 counts of 4095) and needs the sensor taped
+    to the finger: pressing by hand gave no usable pulse. Each sample is the mean of 20 ms of
+    reads; with single reads the heartbeat was lost in the converter's noise.
+  - One check through the browser over USB: connected, run and signed, and the server accepted
+    the board's verdict and rejected an edited copy (`bad-signature`). It failed as a human check
+    (the finger detector, since removed, saw a finger lift).
+  - **The knock test measures a knock but does not tell a hand from a table.** With the relay
+    taped beside the MPU6050 on a wooden spoon, 20 taps at 4 a second in each position
+    (`{"cmd":"burst"}`), peak shake in mg as median (range):
+
+    | Position | Switch-on | Release |
+    |---|---|---|
+    | Lying on the table, untouched | 482 (345 to 577) | 628 (448 to 780) |
+    | Held by the far end | 492 (360 to 629) | 854 (573 to 1066) |
+    | A hand resting beside the parts | 468 (318 to 540) | 808 (565 to 887) |
+
+    The switch-on peak is the same everywhere. The release peak is about a third higher when the
+    spoon is held up than when it lies on the table, but the ranges overlap, and where the hand
+    holds it makes no difference. One tap's peak varies by a fifth by itself (the tap is shorter
+    than the gap between two readings). One person, one run: keep it "measured, not judged".
+  - **Buzzing the relay (`{"cmd":"buzz"}`) gives a strong, steady vibration.** Average shake over
+    one second, hands off: 102 mg at 10 switches a second, 166 at 20, 209 at 30, 242 at 40, 282 at
+    50, 317 at 60. With the relay and the MPU6050 taped side by side on a wooden spoon, at 60 a
+    second, three buzzes of 1.5 s in each position (one person, one run):
+
+    | Position | Shake while buzzing (mg) | Shake in the 200 ms before, relay off (mg) |
+    |---|---|---|
+    | On the table, hands off | 300, 303, 303 | 4.3, 4.3, 4.3 |
+    | Held by the far end | 390, 386, 388 | 13.7, 18.7, 13.4 |
+    | A hand resting beside the parts | 319, 320, 320 | 12.0, 8.9, 7.0 |
+    | On the table again | 314, 318, 315 | 4.3, 4.7, 4.4 |
+
+    What this shows and does not show:
+    - A reading repeats within about 1%, but the table itself drifted from about 302 to 316 between
+      runs (in an earlier run that never left the table: 316, 312, 310, 302).
+    - Held by the far end the spoon shakes about a quarter more than on the table, every time.
+    - A hand beside the parts (320) cannot be told from the table (302 to 316). It does shake less
+      than the far-end hold, so the hand takes something away, but not against a table.
+    - **The shake before the buzz separated a hand from the table in all six readings** (7 to 19 mg
+      against 4.3 to 4.7): a hand is never still. Anything hand-held would show it, so it says
+      "held by something alive or moving", not "skin". Nothing in the code judges it yet.
+  - **Tremor rule (in the verdict): the unit must be held by a hand.** A hand is never still.
+    One-second averages of the gyroscope's turning rate: lying on a table never above 0.15
+    degrees a second, in a hand never below 0.94 (in the air or resting on the table; 15 s each).
+    The stillest second of a check, counted from 3 s after the start, must be at least 0.4, or
+    the pulse does not count (`held`, `tremor` in the verdict). Checks on the board: table 0.13
+    and 0.14, not held; hand 0.75, 1.0, 1.28 and 1.76, held. One run had the unit picked up late
+    and read "not held", which is why the first 3 s are now left out. It proves "held by something
+    that moves a little", not skin: a unit taped to anything that trembles would pass it.
+  - **Vibration evidence (in the verdict, low trust): 10 of the 100 points, never needed to
+    pass.** At the very end of a check the relay buzzes for half a second at 60 a second and the average
+    shake is reported (`buzz`). Held in a hand it read 343 to 419 mg; lying on a table 235 to 367,
+    depending on how it lay. **So this number does not tell a hand from a table**, and the points
+    are only given to a unit the tremor rule found held and that shook at 305 mg or more.
+    It adds little beyond the tremor rule; it is there because the team wants the response shown.
+  - **The buzz must come last.** It stops every other reading for 0.7 s. Placed 3 to 6 s into the
+    check it fell inside the 12 s the pulse is read from (a check with one flash lasts only 12 to
+    15 s) and the board found no pulse on a finger that read a clean 92 beats a minute when left
+    alone. With the buzz after everything else, two checks with one flash found 82 and 84.
+  - **First full pass through the browser with a real person (2026-12-06, 03:50):** Strong
+    check over USB, "You're human. Signed.", score 100. The board read 81 beats a minute, counted
+    1 of 1 reactions (474 ms), found the unit held (1.82 degrees a second in its stillest second)
+    and gave the vibration points (367 mg); the laptop saw both face instructions followed. One
+    person, one pass, after several failed attempts: the pass rate is not known.
+  - **The pulse in a fingertip comes and goes by itself, and that is what fails most checks.**
+    With the finger still, the wave's swing went from 5 counts to 126 over 20 s in one recording,
+    and in another held 160 to 240 for 30 s and then fell to 23 within 3 s, with the level steady
+    and no jolt. Four recordings in a row were flat (swing 13 to 19) on a finger that read a clean
+    92 and 75 beats a minute minutes before and 83 to 88 minutes after. The sensor reacts fully to
+    light (0 to 4092 when the finger is lifted) and the relay buzz does not disturb it (swing 160
+    to 240 before and after a buzz). The likely cause is the finger's own blood flow closing down
+    (cold hands at night); not proven. Warm the hand before a check.
+  - **The board's pulse rule is a run of 6 evenly spaced beats** in the last 12 s, not all the
+    beats of the 12 s together: one jolt used to blind the beat detector for about 10 s. Replayed
+    over eleven recordings of that night: the four with a pulse always pass (one passed half the
+    time before), the six without never pass.
+  - **The flinch works with the gyroscope:** in one held check, three jerks of the hand after the
+    flash were caught at 235, 213 and 174 ms with no button pressed. They were deliberate jerks;
+    whether a resting hand flinches enough by itself is still not known.
+  - The Pi service (`pi/check.py`) has the tremor rule too (same numbers; tested with a scripted hand
+    unit that lies on a table, one that is held, and one picked up late). It does not have the
+    vibration evidence: the buzz runs only inside the ESP32's own check.
+  - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
+    taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
+    `{"cmd":"trace"}` prints every reading of one knock.
+  - This board does not enter download mode by itself: hold BOOT while uploading.

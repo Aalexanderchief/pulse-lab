@@ -14,8 +14,6 @@ export interface DeviceHello {
   ir?: boolean
   /** True when physical hardware stimulus LEDs / flash are attached. */
   leds?: boolean
-  /** True when the device can tell whether a finger is on its pulse sensor (TCRT5000). */
-  finger?: boolean
   /** True when the device is a stand-in with a scripted body (device/pi/fake_device.py or the simulated device). */
   sim?: boolean
   /** True when the device gives and judges the face tasks itself (Raspberry Pi). */
@@ -41,24 +39,21 @@ export interface DeviceVerdict {
   reactions: number
   /** Every face task the device gave, in order. Display only: pass and score already include them. */
   tasks?: DeviceTask[]
-  /** Heart rate from a second infrared pulse sensor (0 = none found); absent when none is attached. */
-  bpm2?: number
-  /** True when both pulse readings agree within 8 BPM. */
-  agree?: boolean
-  /** False when the finger left the pulse sensor during the check; absent with no finger detector. */
-  finger?: boolean
-  /** Knock test: how hard the plate shook at the tap, in thousandths of g (0 = no knock measured); absent with no relay. */
-  knock?: number
-  /** Knock test: the shaking left 15 to 80 ms after the tap, as a percentage of the peak. */
-  ring?: number
+  /** False when the hand unit lay still at some point of the check, as on a table: then its pulse was not counted. Absent with no gyroscope. */
+  held?: boolean
+  /** The stillest second of the check: the unit's average turning rate in it, degrees a second. */
+  tremor?: number
+  /** Vibration test: the unit's average shake while its relay buzzed, in thousandths of g; absent with no relay. */
+  buzz?: number
+  /** True when the unit was held and that shake was as large as it is in a hand. Low-trust evidence: 10 of the 100 points, never needed to pass. */
+  vibration?: boolean
   /** The device's three kinds of evidence (v0.2). Not signed: they explain, pass and score decide. */
   axes?: AxesSummary
   sig: string
 }
 
 export interface DeviceHandlers {
-  /** `finger` is undefined when the device has no finger detector. */
-  onSample?(deviceMs: number, pulse: number, motion: number, finger?: boolean): void
+  onSample?(deviceMs: number, pulse: number, motion: number): void
   onStimulus?(index: number, side: Side, deviceMs: number): void
   onReaction?(index: number, ms: number): void
   /** The device has just given face task `index`; the subject has `windowMs` to follow it. */

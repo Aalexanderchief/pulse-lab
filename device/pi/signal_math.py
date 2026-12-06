@@ -54,6 +54,14 @@ FLINCH_MIN_DPS = 6.0
 FLINCH_FACTOR = 4.0
 FLINCH_REST_MS = 1000
 
+# Held by a hand (the same numbers as the ESP32 firmware). A hand is never still: measured on
+# 2026-12-06 with one person, in one-second averages of the turning rate, the unit lying alone on
+# a table never read above 0.15 degrees a second, and in a hand never below 0.94.
+HELD_MIN_DPS = 0.4
+HELD_GRACE_MS = 3000  # time to pick the unit up after the check starts
+HELD_SECOND_MS = 1000
+HELD_MIN_SAMPLES = 20  # a second with fewer readings than this is not judged
+
 
 @dataclass
 class PulseReading:
@@ -334,6 +342,24 @@ def judge_task(kind: str, f: PoseFrames, at_ms: float) -> TaskResult:
         if abs(f.roll[i] - rest) >= TILT_THRESHOLD_DEG:
             return done(i, "tilted")
     return fail("head did not tilt")
+
+
+def stillest_second(t_ms, motion, start_ms: float) -> float | None:
+    """The lowest one-second average of the hand unit's turning rate, in degrees a second.
+
+    Seconds are counted from HELD_GRACE_MS after the check starts. None when there is no gyroscope
+    or no second held enough readings to judge.
+    """
+    sums: dict[int, list[float]] = {}
+    first = start_ms + HELD_GRACE_MS
+    for t, m in zip(t_ms, motion):
+        if t < first:
+            continue
+        second = sums.setdefault(int((t - first) // HELD_SECOND_MS), [0.0, 0.0])
+        second[0] += m
+        second[1] += 1
+    means = [total / count for total, count in sums.values() if count >= HELD_MIN_SAMPLES]
+    return min(means) if means else None
 
 
 def flinch_latency(t_ms, motion, stimulus_ms: float) -> float | None:

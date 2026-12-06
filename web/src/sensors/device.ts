@@ -25,7 +25,7 @@ function receive(device: PulseDevice, line: string, onHello: (h: DeviceHello) =>
     return
   }
   if (m.type === 'hello') onHello(m)
-  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0, m.f === undefined ? undefined : !!m.f)
+  else if (m.type === 's') device.handlers.onSample?.(m.t, m.p, m.m ?? 0)
   else if (m.type === 'stim') device.handlers.onStimulus?.(m.i, m.side, m.t)
   else if (m.type === 'react') device.handlers.onReaction?.(m.i, m.ms)
   // A kind this browser does not know cannot be shown, so it is left out.

@@ -58,8 +58,6 @@ export interface Snapshot {
   /** 0 to 1 through the run. */
   progress: number
   faceFound: boolean
-  /** Whether a finger is on the device's pulse sensor; null when the device cannot tell. */
-  fingerOn: boolean | null
   framesAnalysed: number
   pulse: PulseReading | null
   /** The three kinds of evidence, live from an Android phone and final from every verdict. */
@@ -146,7 +144,6 @@ export const IDLE: Snapshot = {
   message: '',
   progress: 0,
   faceFound: false,
-  fingerOn: null,
   framesAnalysed: 0,
   pulse: null,
   axes: null,
