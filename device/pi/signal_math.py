@@ -58,6 +58,10 @@ FLINCH_REST_MS = 1000
 # 2026-12-06 with one person, in one-second averages of the turning rate, the unit lying alone on
 # a table never read above 0.15 degrees a second, and in a hand never below 0.94.
 HELD_MIN_DPS = 0.4
+# The vibration test: the hand unit's relay buzzes for half a second and its accelerometer says how
+# hard the unit shook, in thousandths of g. In a hand it shook at 305 or more; the same number as
+# VIBRATION_HELD_MIN_MG in the ESP32 firmware. Low-trust evidence: points, never needed to pass.
+VIBRATION_HELD_MIN_MG = 305.0
 HELD_GRACE_MS = 3000  # time to pick the unit up after the check starts
 HELD_SECOND_MS = 1000
 HELD_MIN_SAMPLES = 20  # a second with fewer readings than this is not judged

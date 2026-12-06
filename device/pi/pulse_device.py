@@ -163,6 +163,8 @@ class SensorHub(threading.Thread):
         self.motion: deque[tuple[float, float]] = deque(maxlen=3000)
         self.has_motion = False
         self.lock = threading.Lock()
+        self.buzz_done = threading.Event()
+        self.buzz_rms: float | None = None
 
     def run(self) -> None:
         while True:
@@ -182,6 +184,18 @@ class SensorHub(threading.Thread):
                     self.has_motion = self.has_motion or turning != 0
                     if self.has_motion:
                         self.motion.append((t, turning))
+            elif m.get("type") == "buzz":
+                self.buzz_rms = float(m.get("rms", 0))
+                self.buzz_done.set()
+
+    def buzz(self, hz: int = 60, ms: int = 500) -> float | None:
+        """Buzz the hand unit's relay; the unit's average shake in thousandths of g, or None with no answer.
+
+        Blocks for the length of the buzz: call it from a thread, not from the event loop."""
+        self.buzz_done.clear()
+        self.buzz_rms = None
+        self.serial.write(('{"cmd":"buzz","hz":%d,"ms":%d}\n' % (hz, ms)).encode())  # the firmware takes no spaces
+        return self.buzz_rms if self.buzz_done.wait(ms / 1000 + 2.5) else None
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
@@ -347,6 +361,7 @@ async def main() -> None:
                             face_tasks=True,
                             side_lamps=bool(lights) and args.one_side,  # both lamps together: no side to look toward
                             require_gaze=args.require_gaze and args.one_side,
+                            buzz=(lambda: asyncio.to_thread(hub.buzz)) if hub else None,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:

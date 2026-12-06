@@ -331,6 +331,32 @@ def test_a_hand_unit_held_in_a_hand_is_reported_and_passes():
     assert verdict["pass"] is True and 67 <= verdict["bpm"] <= 77
 
 
+def buzzing(mg):
+    async def buzz():
+        return mg
+
+    return buzz
+
+
+def test_a_held_unit_that_shakes_as_in_a_hand_earns_the_vibration_points():
+    plain, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"))
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(350.0))
+    assert verdict["vibration"] is True and verdict["buzz"] == 350
+    assert verdict["score"] == min(100, plain["score"] + 10) and "buzz" not in plain
+    assert verdict["sig"] == sign(KEY, NONCE, True, verdict["score"])
+
+
+def test_the_vibration_test_gives_nothing_on_a_table_or_with_a_weak_shake_and_never_decides():
+    table, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="table"), buzz=buzzing(350.0))
+    assert table["vibration"] is False and table["pass"] is False
+    weak, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(200.0))
+    assert weak["vibration"] is False and weak["pass"] is True
+    silent, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(None))
+    assert "buzz" not in silent and silent["pass"] is True
+    no_gyro, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True), buzz=buzzing(350.0))
+    assert "buzz" not in no_gyro
+
+
 def test_no_gyroscope_means_no_held_field():
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
     assert "held" not in verdict and "tremor" not in verdict

@@ -82,13 +82,16 @@ def sign(key: str, nonce: str, passed: bool, score: int) -> str:
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
-def score_of(pulse: bool, reactions: int, stimuli: int, tasks_done: int, tasks: int, jumps: int) -> int:
-    """0 to 100. The same weights as decide() in web/src/signal/verdict.ts."""
+def score_of(
+    pulse: bool, reactions: int, stimuli: int, tasks_done: int, tasks: int, jumps: int, vibration: bool = False
+) -> int:
+    """0 to 100. The same weights as decide() in web/src/signal/verdict.ts; the vibration test adds 10, as in the firmware."""
     reaction_share = reactions / stimuli if stimuli else 0.0
+    extra = 10 if vibration else 0
     if tasks == 0:
-        return round((50 if pulse else 0) + 40 * reaction_share)
+        return min(100, round((50 if pulse else 0) + 40 * reaction_share + extra))
     bonus = 10 * jumps / stimuli if stimuli else 0.0  # heart rate rose after a stimulus; never required
-    return min(100, round((40 if pulse else 0) + 35 * tasks_done / tasks + 20 * reaction_share + bonus / 2))
+    return min(100, round((40 if pulse else 0) + 35 * tasks_done / tasks + 20 * reaction_share + bonus / 2 + extra))
 
 
 @dataclass
@@ -106,6 +109,9 @@ class Check:
     # With side lamps: no pass unless the eyes turned toward the lit lamp more often than away
     # from it. Only once the eye direction (GAZE_SIGN) is confirmed on real faces.
     require_gaze: bool = False
+    # The hand unit's vibration test, when it has a relay: buzzes it and gives the unit's average
+    # shake in thousandths of g, or None when the unit did not answer.
+    buzz: Callable[[], Awaitable[float | None]] | None = None
     random_ms: Callable[[float, float], float] = lambda lo, hi: _RANDOM.uniform(lo, hi)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
     random_index: Callable[[int], int] = lambda n: secrets.randbelow(n)
@@ -190,12 +196,15 @@ class Check:
         tremor = sm.stillest_second(self._motion_t, self._motion_v, start)
         held = tremor is None or tremor >= sm.HELD_MIN_DPS
         pulse_counts = pulse.present and held
+        # The buzz comes last, when everything else has been read, so it cannot disturb the pulse.
+        shake = await self.buzz() if self.buzz and tremor is not None else None
+        vibration = shake is not None and held and shake >= sm.VIBRATION_HELD_MIN_MG
         tasks_done = sum(1 for r in results if r.done)
         passed = (
             (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds) and gaze_ok
         )
         jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms)) if pulse_counts else 0
-        score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps)
+        score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps, vibration)
         verdict = {
             "type": "verdict",
             "nonce": nonce,
@@ -209,6 +218,9 @@ class Check:
         if tremor is not None:  # not signed: it explains the verdict, pass and score decide
             verdict["held"] = held
             verdict["tremor"] = round(tremor, 2)
+        if shake is not None:  # not signed; its points are in the signed score
+            verdict["buzz"] = round(shake)
+            verdict["vibration"] = vibration
         if self.side_lamps:  # not signed either
             verdict["looked"] = looked
             verdict["lookedAway"] = looked_away
