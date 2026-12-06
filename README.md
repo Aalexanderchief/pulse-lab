@@ -75,17 +75,28 @@ Not working or not checked yet:
   quick check on "no pulse". Use the phone finger sensor as the pulse source to compare.
 - The phone finger sensor and the phone pairing have never run on a phone.
 - The network link to the device works with a scripted stand-in (`device/pi/fake_device.py`).
-  The real Pi service (`pulse_device.py`) and the ESP32 firmware have never run on hardware,
-  and the USB link has never met a real board.
+  The real Pi service (`pulse_device.py`) has never run on hardware. The ESP32 hand unit has:
+  on 2026-12-06 it passed one full Strong check through the browser over USB with a real person
+  (details and everything that failed on the way: `device/README.md`).
 - The eye-direction sign (`gazeSign` in config.ts) is derived from the tracker's documentation, not
   yet confirmed on a face: look left and right on purpose and check the evidence rows.
-- Nothing is deployed.
+- Deployed on 2026-12-06 at **https://pulse-proof-of-body.vercel.app**. Checked on the live
+  address: the page and the face tracker's files load, no secret is in the served script, a
+  verdict signed with the device key is accepted and one with a wrong signature is rejected
+  (`bad-signature`). Not yet done there: a check in a browser, with or without the board.
 
 ## Deploy (Vercel)
 
-Import the repository in Vercel with **Root Directory = `web`**, framework preset Vite. Set the
-environment variables `SERVER_SECRET` and `DEVICE_KEY` (not the `VITE_` one). The files in
-`web/api/` become the functions.
+The Vercel project is `pulse-proof-of-body`, linked to the `web` folder, with the production
+settings `SERVER_SECRET` and `DEVICE_KEY` (never the `VITE_` one). `DEVICE_KEY` must be the same
+value the board was flashed with (`device/esp32/include/secrets.h`), or the server rejects every
+signed verdict. The files in `web/api/` become the functions.
+
+It does not deploy by itself on a push. After pulling, from the `web` folder:
+
+```
+npx vercel@latest deploy --prod
+```
 
 ## Rules
 
