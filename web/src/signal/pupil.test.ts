@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { flashStrength, pupilEdgeFit, pupilPhases, pupilResponse, pupilSize } from './pupil'
+import { carryOver, flashStrength, pupilEdgeFit, pupilPhases, pupilResponse, pupilSize } from './pupil'
 
 const SIDE = 48
 const IRIS = 18 // iris radius in patch pixels
@@ -257,6 +257,36 @@ describe('pupilPhases', () => {
     const p = pupilPhases(t, v, FLASH, 1_000)
     expect(p.lit.seen).toBe(false)
     expect(p.after.seen).toBe(false)
+  })
+
+  /** A pupil that never moves, seen by a camera whose noise carries from frame to frame (as webcam noise and small head movements do). */
+  function drifting(seed: number, jitter: number, carry: number) {
+    let s = seed
+    const rand = () => (s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296
+    const t: number[] = []
+    const v: number[] = []
+    let e = 0
+    for (let x = 0; x <= 6_500; x += 33) {
+      const g = Math.sqrt(-2 * Math.log(rand() || 1e-9)) * Math.cos(2 * Math.PI * rand())
+      e = carry * e + Math.sqrt(1 - carry * carry) * g * jitter
+      t.push(x)
+      v.push(0.5 * (1 + e))
+    }
+    return { t, v }
+  }
+
+  it('a still pupil seldom passes on a camera whose noise drifts (judged as independent frames, 11% did; now 4%)', () => {
+    let passes = 0
+    for (let k = 1; k <= 400; k++) {
+      const { t, v } = drifting(k * 7919, 0.03, 0.9)
+      if (pupilPhases(t, v, FLASH, 500).after.seen) passes++
+    }
+    expect(passes / 400).toBeLessThan(0.06)
+  })
+
+  it('reads how much noise carries over from frame to frame', () => {
+    expect(carryOver(drifting(5, 0.03, 0.9).v)).toBeGreaterThan(0.6)
+    expect(carryOver(drifting(5, 0.03, 0).v)).toBeLessThan(0.2)
   })
 })
 

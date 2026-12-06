@@ -24,6 +24,8 @@ const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
 /** The Android app listens on the phone itself; adb forwards this laptop's port to it over USB. */
 const ANDROID_URL = 'ws://localhost:8765'
+/** How long a passed verdict shows before the ending plays over it. */
+const OUTRO_DELAY_MS = 1_500
 const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
 
 const LEVELS: { level: Level; name: string; time: string }[] = [
@@ -261,6 +263,8 @@ export function Verify() {
 
   // The Android phone does the check in the hand: no face, no camera on this laptop.
   const onPhone = level === 'strong' && !!device && isAndroidEnclave(device.hello)
+  // Then this laptop's camera does not look for the face: the device does, or no face is needed.
+  const deviceSeesFace = level === 'strong' && !!device && (onPhone || !!device.hello.camera)
 
   // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
   const needsFace = contestant === 'human' && !(level === 'strong' && (device?.hello.camera || onPhone))
@@ -437,9 +441,17 @@ export function Verify() {
 
   // A check that found a human ends the way the site opened: the mark comes at you, with its own line.
   // It plays once per verdict: the one it last played for is kept.
+  // It waits a moment first, so the verdict is seen before the mark covers it.
   const [celebrated, setCelebrated] = useState<Snapshot['verdict']>(null)
-  const celebrate = banner?.tone === 'good' && s.verdict !== celebrated
+  const [celebrateDue, setCelebrateDue] = useState<Snapshot['verdict']>(null)
   const verdict = s.verdict
+  const passed = banner?.tone === 'good'
+  useEffect(() => {
+    if (!passed || !verdict) return
+    const wait = window.setTimeout(() => setCelebrateDue(verdict), OUTRO_DELAY_MS)
+    return () => window.clearTimeout(wait)
+  }, [passed, verdict])
+  const celebrate = passed && verdict === celebrateDue && verdict !== celebrated
   // To see it without a check (no camera or no sensor at hand): Demo controls, or #/verify?outro.
   const outro = params.has('outro')
   const endCelebrate = useCallback(() => {
@@ -510,7 +522,7 @@ export function Verify() {
             <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
           </div>
           <div className="cam-tags">
-            {running || !needsFace ? (
+            {deviceSeesFace ? null : running || !needsFace ? (
               <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
                 <span className="chip-dot" aria-hidden="true" />
                 {s.faceFound ? 'Face found' : 'Looking for a face'}

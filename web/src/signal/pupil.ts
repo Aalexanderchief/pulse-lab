@@ -331,9 +331,15 @@ export function pupilPhases(t: readonly number[], size: readonly number[], flash
   const empty: PupilPhase = { seen: false, drop: null, ratio: null }
   if (before.length < 5) return { base: null, lit: empty, after: empty }
   const base = median(before)
-  const noise = Math.max(1.4826 * median(before.map((v) => Math.abs(v - base))), 0.005)
-  // The uncertainty of the difference of two medians: a median of n frames wobbles by about 1.25·jitter/√n.
-  const uncertainty = (n1: number, n2: number) => 1.2533 * noise * Math.sqrt(1 / n1 + 1 / n2)
+  // Jitter and how much it carries from frame to frame, over a longer stretch than the base.
+  const quiet = span(-Math.max(CONFIG.pupilNoiseMs, CONFIG.pupilBaselineMs), 0)
+  const level = median(quiet)
+  const noise = Math.max(1.4826 * median(quiet.map((v) => Math.abs(v - level))), 0.005)
+  const carry = carryOver(quiet)
+  // A median of n frames wobbles by about 1.25·jitter/√n for independent frames; frames that carry over
+  // count as fewer: n·(1 − ρ)/(1 + ρ).
+  const frames = (n: number) => Math.max(1, (n * (1 - carry)) / (1 + carry))
+  const uncertainty = (n1: number, n2: number) => 1.2533 * noise * Math.sqrt(1 / frames(n1) + 1 / frames(n2))
   const judge = (values: number[]): PupilPhase => {
     if (values.length < 3) return empty
     const m = median(values)
@@ -354,6 +360,20 @@ export function pupilPhases(t: readonly number[], size: readonly number[], flash
     lit: judge(span(CONFIG.pupilFromMs, Math.max(CONFIG.pupilFromMs + 100, flashMs + 100))),
     after: { ...after, seen: after.seen && recovered === true, recovered, lateDrop },
   }
+}
+
+/** How much each value carries over to the next (lag-1 autocorrelation), from 0 to 0.9. */
+export function carryOver(values: readonly number[]): number {
+  if (values.length < 6) return 0
+  const m = values.reduce((a, b) => a + b, 0) / values.length
+  let num = 0
+  let den = 0
+  for (let i = 0; i < values.length; i++) {
+    const d = values[i] - m
+    den += d * d
+    if (i > 0) num += d * (values[i - 1] - m)
+  }
+  return den > 0 ? Math.min(0.9, Math.max(0, num / den)) : 0
 }
 
 /** One frame's pupil size: the mean of the eyes that could be measured, NaN when neither could. */

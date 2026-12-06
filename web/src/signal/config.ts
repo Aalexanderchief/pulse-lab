@@ -52,6 +52,11 @@ export const CONFIG = {
   // The check judges it by the two phases below; the #/pupil lab shows every number.
   pupilMinContrast: 10, // red-channel levels between iris and pupil; less and the pupil cannot be told apart
   pupilBaselineMs: 500, // the size before the flash: median of this stretch
+  // The camera's jitter is read over a longer stretch, and with how much one frame carries over to the
+  // next: webcam noise and small head movements drift together, so 15 frames are worth fewer than 15
+  // independent ones. Judged as independent, a pupil that never moved passed up to 1 flash in 10.
+  // 1 s: flashes are at least 4 s apart and the last one's pupil has settled 3 s after it.
+  pupilNoiseMs: 1_000,
   pupilFromMs: 250, // the smallest size is looked for from here (the flash's own reflection is gone by then) ...
   pupilToMs: 1_500, // ... to here
   pupilMinDrop: 0.08, // shrinks by at least this share of its size before the flash
