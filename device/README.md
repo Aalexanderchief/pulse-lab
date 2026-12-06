@@ -228,11 +228,15 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     and read "not held", which is why the first 3 s are now left out. It proves "held by something
     that moves a little", not skin: a unit taped to anything that trembles would pass it.
   - **Vibration evidence (in the verdict, low trust): 10 of the 100 points, never needed to
-    pass.** Early in a check the relay buzzes for half a second at 60 a second and the average
+    pass.** At the very end of a check the relay buzzes for half a second at 60 a second and the average
     shake is reported (`buzz`). Held in a hand it read 343 to 419 mg; lying on a table 235 to 367,
     depending on how it lay. **So this number does not tell a hand from a table**, and the points
     are only given to a unit the tremor rule found held and that shook at 305 mg or more.
     It adds little beyond the tremor rule; it is there because the team wants the response shown.
+  - **The buzz must come last.** It stops every other reading for 0.7 s. Placed 3 to 6 s into the
+    check it fell inside the 12 s the pulse is read from (a check with one flash lasts only 12 to
+    15 s) and the board found no pulse on a finger that read a clean 92 beats a minute when left
+    alone. With the buzz after everything else, two checks with one flash found 82 and 84.
   - **The flinch works with the gyroscope:** in one held check, three jerks of the hand after the
     flash were caught at 235, 213 and 174 ms with no button pressed. They were deliberate jerks;
     whether a resting hand flinches enough by itself is still not known.

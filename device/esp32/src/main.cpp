@@ -35,10 +35,6 @@ static const int PIN_RELAY = 26;             // relay coil's transistor; -1 when
 static const uint32_t KNOCK_REST_US = 40000;   // listen to the still plate first
 static const uint32_t KNOCK_LISTEN_US = 150000; // then to the knock and what follows
 static const float KNOCK_MIN_MG = 30.0f;       // a smaller peak than this is no knock at all
-// The knock lands at a random moment this long after a check starts: early, so that it disturbs
-// neither the reaction windows nor the last 12 s the pulse is read from.
-static const uint32_t KNOCK_MIN_MS = 3000;
-static const uint32_t KNOCK_MAX_MS = 6000;
 
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
@@ -478,8 +474,6 @@ static uint32_t endAt = 0;
 static uint32_t lampOffAt = 0;
 static bool buttonWasDown = false;
 static float restAtStimulus = 0;
-static uint32_t knockAt = 0;
-static bool knockDone = false;
 static Buzz lastBuzz = {0, 0, 0, 0};
 
 static uint32_t checkStartedAt = 0;
@@ -498,8 +492,6 @@ static void startCheck(const String &newNonce, int n) {
   green.beatCount = 0;
   checkStartedAt = millis();
   tremorStart(checkStartedAt);
-  knockAt = checkStartedAt + KNOCK_MIN_MS + esp_random() % (KNOCK_MAX_MS - KNOCK_MIN_MS + 1);
-  knockDone = false;
   lastBuzz = {0, 0, 0, 0};
   running = true;
 }
@@ -525,6 +517,10 @@ static void finishCheck(uint32_t now) {
   }
   // With a gyroscope, a pulse only counts when a hand held the unit: no second of the check was still.
   const bool held = !hasGyro || stillest >= HELD_MIN_DPS;
+  // The buzz comes last, when the pulse, the reactions and the tremor have all been read: it stops
+  // every other reading for 0.7 s, and a check with one flash is too short to hide that from the
+  // 12 s the pulse is read from.
+  lastBuzz = buzz(CHECK_BUZZ_HZ, CHECK_BUZZ_MS);
   const bool pulseCounts = pulse && held;
   if (!pulseCounts) bpm = 0;
   const bool pass = pulseCounts && reactions >= min(2, stimuli);
@@ -540,11 +536,6 @@ static void finishCheck(uint32_t now) {
 }
 
 static void stepCheck(uint32_t now) {
-  if (!knockDone && (int32_t)(now - knockAt) >= 0) {
-    knockDone = true;
-    lastBuzz = buzz(CHECK_BUZZ_HZ, CHECK_BUZZ_MS);
-    return; // 0.2 s have passed; carry on with a fresh clock reading
-  }
   if (fired < stimuli && (int32_t)(now - planAt[fired]) >= 0) fire(now);
 
   // A new press counts for the newest stimulus, once, inside its window.
