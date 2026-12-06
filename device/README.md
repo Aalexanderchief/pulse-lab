@@ -191,8 +191,22 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   tremor rule; one of them, the spread of the first stimulus, fails about one run in six by chance);
   one full run through the browser with the fake device, including its face tasks, was accepted
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
-- `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
-  when it was written.
+- `pulse_device.py` **ran on a Raspberry Pi 5 on 2026-12-06** (Raspberry Pi OS Bookworm, Python
+  3.11; `pip install -r requirements.txt` worked, with mediapipe 1.3.0 and OpenCV 5.1):
+  - One full check driven from a laptop over Wi-Fi: hello, two face tasks, three stimuli, a
+    verdict whose signature verified against the device key. It failed as a human check, rightly:
+    nobody sat at the camera and the hand unit lay on the table (`held` false, 0.12).
+  - The hand unit reads over USB on the Pi at 50 samples a second (`/dev/ttyUSB0`).
+  - **The camera is too slow in a dim room.** The 480p USB camera gives 8.7 frames a second on
+    automatic exposure there (brightness 71 of 255), far below what blink timing needs. With a
+    fixed exposure it gives 30 but the picture is black. It needs bright, steady light on the
+    face; nothing in software fixes that. No face has been tracked on the Pi yet.
+  - **Power:** the Pi reported under-voltage (`vcgencmd get_throttled` 0x50005, 4.78 V at its
+    input). Use a short, thick cable on the power bank's strongest port.
+  - A laptop's Wi-Fi hotspot must be on 2.4 GHz for the Pi to see it when the laptop itself is
+    on a 5 GHz channel reserved for radar (eduroam, channel 124).
+  - `pi/run-pulse.sh` starts or restarts the service and leaves it running; its log is
+    `~/pulse-service.log`. Not yet run: a check with a face, the lamps, the browser against the Pi.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):
