@@ -39,8 +39,9 @@ static const float KNOCK_MIN_MG = 30.0f;       // a smaller peak than this is no
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
 // The first stimulus lands at a random moment in this range after start (no camera, so no face tasks).
-static const uint32_t FIRST_MIN_MS = 9000;
-static const uint32_t FIRST_MAX_MS = 12000;
+// Six seconds longer than before (9 to 12 s): the pulse now has 20 s to show itself.
+static const uint32_t FIRST_MIN_MS = 15000;
+static const uint32_t FIRST_MAX_MS = 18000;
 static const uint32_t GAP_MIN_MS = 3500;
 static const uint32_t GAP_MAX_MS = 7000;
 static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
@@ -91,6 +92,9 @@ static void buzzer(bool on) {
 
 // ---- Beat detection -------------------------------------------------------------------------
 
+// The smoothed wave of the last 20.5 s, 50 values a second, kept to ask whether it repeats.
+static const int WAVE_N = 1024;
+
 // Finds the beats in the pulse sensor's wave.
 struct BeatDetector {
   float slowMean = 0;  // follows the sensor's resting level
@@ -100,6 +104,11 @@ struct BeatDetector {
   uint32_t lastBeatMs = 0;
   uint32_t beats[MAX_BEATS];
   int beatCount = 0;
+  float wave[WAVE_N];
+  uint32_t waveAt[WAVE_N];
+  int waveHead = 0;  // the next slot to write
+  int waveCount = 0;
+  bool waveSkip = false;
 
   void add(uint32_t at) {
     if (beatCount == MAX_BEATS) {
@@ -111,12 +120,18 @@ struct BeatDetector {
 
   void feed(uint32_t now, float raw) {
     if (slowMean == 0) slowMean = raw;
-    slowMean += 0.01f * (raw - slowMean);           // about 1 s
+    // In about a third of a second. At 0.01 (a full second) a level that drifts, as it does for a
+    // while after the finger settles, left the wave riding above zero: the detector never
+    // re-armed and beats were missed (25 found of 39 in a clean pulse). Tuned on the recordings
+    // of 2026-12-06: a pulse is read in 144 of 148 windows that have one (125 before), and in
+    // none of the 16 recordings that do not. The same number is in pi/signal_math.py.
+    slowMean += 0.03f * (raw - slowMean);
     smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
     // The size of the wave is forgotten within a few seconds, so a jolt does not hide the beats
     // after it for long; and a wave under 4 counts is the sensor's own noise, not a beat.
     envelope = max(envelope * 0.995f, fabsf(smooth));
-    const float threshold = max(0.4f * envelope, 4.0f);
+    // The floor was 4 counts; 2 reads the faint pulses this sensor often gives (see pi/signal_math.py).
+    const float threshold = max(0.4f * envelope, 2.0f);
     if (!above && smooth > threshold && now - lastBeatMs > 330) {
       above = true;
       lastBeatMs = now;
@@ -124,6 +139,44 @@ struct BeatDetector {
     } else if (above && smooth < 0) {
       above = false;
     }
+    waveSkip = !waveSkip;
+    if (waveSkip) { // every other step: 50 a second
+      wave[waveHead] = smooth;
+      waveAt[waveHead] = now;
+      waveHead = (waveHead + 1) % WAVE_N;
+      if (waveCount < WAVE_N) waveCount++;
+    }
+  }
+
+  // How alike the wave is to itself one beat (gapMs) later, between two moments: 1 = the same
+  // shape, 0 = unrelated. A heartbeat repeats; noise that happens to trip the detector at an even
+  // pace does not (it read as "164 beats a minute" on a noisy supply before this test existed).
+  float likeness(uint32_t from, uint32_t to, float gapMs) const {
+    static float seg[WAVE_N];
+    int n = 0;
+    for (int k = 0; k < waveCount; k++) {
+      const int i = (waveHead - waveCount + k + WAVE_N) % WAVE_N;
+      if ((int32_t)(waveAt[i] - from) >= 0 && (int32_t)(to - waveAt[i]) >= 0) seg[n++] = wave[i];
+    }
+    const int lag = max(1, (int)lroundf(gapMs / 20.0f));
+    const int m = n - lag;
+    if (m < 5) return 0;
+    float meanA = 0, meanB = 0;
+    for (int i = 0; i < m; i++) {
+      meanA += seg[i];
+      meanB += seg[i + lag];
+    }
+    meanA /= m;
+    meanB /= m;
+    float ab = 0, aa = 0, bb = 0;
+    for (int i = 0; i < m; i++) {
+      const float a = seg[i] - meanA, b = seg[i + lag] - meanB;
+      ab += a * b;
+      aa += a * a;
+      bb += b * b;
+    }
+    const float d = sqrtf(aa * bb);
+    return d > 0 ? ab / d : 0;
   }
 };
 
@@ -142,7 +195,7 @@ static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
   uint32_t recent[MAX_BEATS];
   int n = 0;
   for (int i = 0; i < d.beatCount; i++) {
-    if (now - d.beats[i] <= 12000) recent[n++] = d.beats[i];
+    if (now - d.beats[i] <= 20000) recent[n++] = d.beats[i]; // 20 s, as in pi/signal_math.py
   }
   bpm = 0;
   if (n < PULSE_MIN_BEATS) return false;
@@ -181,6 +234,10 @@ static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
   const float rmssd = bestGaps > 1 ? sqrtf(diffSq / (bestGaps - 1)) : 0;
   const float rate = 60000.0f / mean;
   if (rate < 45 || rate > 180 || rmssd < 2.0f) return false;
+  // The wave must repeat from beat to beat: 0.4, or 0.6 when the run is only six beats, which is
+  // little to go on. Real pulses recorded scored 0.46 to 0.95; noise on a bad supply 0.14.
+  const float alike = d.likeness(recent[bestStart], recent[bestStart + bestGaps], mean);
+  if (alike < (bestGaps + 1 <= PULSE_MIN_BEATS ? 0.6f : 0.4f)) return false;
   bpm = (int)lroundf(rate);
   return true;
 }

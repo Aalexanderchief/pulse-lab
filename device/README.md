@@ -40,7 +40,17 @@ react. Single flashes only, never a rapid strobe. Start the service with `--gpio
 gain), its base fed from GPIO 27 through 5 kΩ, which is enough for that transistor at 30 mA; two
 220 Ω end to end in its place if the right lamp looks dimmer. Each LED has four 220 Ω side by
 side to 5 V (about 30 mA). Start the service with `--gpio 17,27,22`. The lamp on the side the
-check picked flashes; the check does not yet judge whether the eyes followed that side.
+check picked flashes, and the screen does not flash (it still beeps).
+
+**What the side is used for.** With `--gpio`, the eyes turning toward the lit lamp within 0.12 to
+0.7 s counts as a reaction, beside a blink and a hand flinch; turning away does not. The verdict
+reports how often they turned toward it and away from it (`looked`, `lookedAway`). Frames with
+the eyes shut are left out, since the tracker's guess jumps during a blink. By default the
+direction is not required. `--require-gaze` makes it so: no pass unless the eyes turned toward
+the lamp more often than away. **Do not use that flag before the direction is confirmed on real
+faces:** `GAZE_SIGN` in `pi/signal_math.py` comes from the tracker's documentation, and if it is
+the wrong way round every honest person fails. To confirm it, run a few checks and read `looked`
+against `lookedAway`: an honest subject should score toward, and if it is the reverse, flip the sign.
 
 **With only one transistor:** hang both LEDs on it, feed its base from GPIO 17 alone through
 330 Ω to 2 kΩ, and start the service with `--gpio 17,17,22` (the same pin for both sides, so
@@ -194,21 +204,62 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-06
 
-- **The firmware in this branch is not the one the runs below were made with.** They were made
-  with the firmware of protocol 0.1 (one flash when the browser asked for one, the signature over
-  nonce, pass and score). This branch joins that firmware's sensing (the tremor rule, the run of 6
-  beats, the buzz at the end) with protocol 0.2: every check fires 3 flashes and needs 2 reactions,
-  so it lasts about 19 to 29 s, and the signature also covers the transaction and the device's id.
-  **It has not been built or flashed yet** (no PlatformIO on the laptop that did the merge): build
-  it, flash it, and run a check before trusting any number below for it. With `DEVICE_MASTER_KEY`
-  on the server the board needs its own key (see "Device keys").
-- The check logic, signing and the network link are tested with the scripted body (27 tests in
+- **The firmware in this branch has not been built or flashed yet.** It is `main`'s firmware (the
+  tremor rule, a run of evenly spaced beats that repeat their shape, 20 s to read the pulse, the
+  buzz at the end) signing as protocol 0.2: every check fires 3 flashes and needs 2 reactions,
+  whatever the browser asks, so a check lasts about 25 to 37 s, and the signature also covers the
+  transaction and the device's id. The runs below were made with `main`'s firmware (protocol 0.1,
+  one flash when the browser asked for one). Build it, flash it, and run a check before trusting
+  any number below for it. With `DEVICE_MASTER_KEY` on the server the board needs its own key
+  (see "Device keys").
+- The check logic, signing and the network link are tested with the scripted body (41 tests in
   `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor, flinch and the
   tremor rule; one of them, the spread of the first stimulus, fails about one run in six by chance);
   one full run through the browser with the fake device, including its face tasks, was accepted
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
-- `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
-  when it was written.
+- `pulse_device.py` **ran on a Raspberry Pi 5 on 2026-12-06** (Raspberry Pi OS Bookworm, Python
+  3.11; `pip install -r requirements.txt` worked, with mediapipe 1.3.0 and OpenCV 5.1):
+  - One full check driven from a laptop over Wi-Fi: hello, two face tasks, three stimuli, a
+    verdict whose signature verified against the device key. It failed as a human check, rightly:
+    nobody sat at the camera and the hand unit lay on the table (`held` false, 0.12).
+  - The hand unit reads over USB on the Pi at 50 samples a second (`/dev/ttyUSB0`).
+  - **The camera is too slow in a dim room.** The 480p USB camera gives 8.7 frames a second on
+    automatic exposure there (brightness 71 of 255), far below what blink timing needs. With a
+    fixed exposure it gives 30 but the picture is black. It needs bright, steady light on the
+    face; nothing in software fixes that. No face has been tracked on the Pi yet.
+  - **Power:** the Pi reported under-voltage (`vcgencmd get_throttled` 0x50005, 4.78 V at its
+    input). Use a short, thick cable on the power bank's strongest port.
+  - A laptop's Wi-Fi hotspot must be on 2.4 GHz for the Pi to see it when the laptop itself is
+    on a 5 GHz channel reserved for radar (eduroam, channel 124).
+  - **It starts by itself when the Pi is powered on** (`pi/pulse.service`, copied to
+    `/etc/systemd/system/` and enabled; written for the user `pi-slave1`, so change the name and
+    paths in it for another Pi). After a restart the service answered again within 35 s. If the
+    hand unit or the camera is not plugged in it keeps retrying every 3 s.
+  - `pi/run-pulse.sh [--gpio 17,27,22]` restarts it with other arguments and remembers them for
+    the next start; its log is `~/pulse-service.log`.
+  - **The two lamps work** on GPIO 17 and 27, one transistor each, and the service runs with
+    `--gpio 17,27,22`. One lamp's group of four 220 ohm resistors was miswired at first; a jumper
+    from the collector column to ground is the quick way to tell an LED-side fault from a
+    transistor-side one.
+  - **First check with a real face on the Pi's camera (07:40, driven by a script, so the person
+    could not see the instructions):** the face was tracked at about 8 frames a second; a nod
+    was seen ("nodded after 1944 ms"); of two blinks asked for, one was seen; one of three lamp
+    flashes drew a reaction (135 ms); no eye turn toward or away from a lamp was seen. No pulse
+    and "not held", because the hand unit lay on the table. Signed, signature valid, fail.
+  - **The Pi reads the hand unit's pulse with the hand unit's own rule, made stricter.** A run of
+    evenly spaced beats, and the wave must look like itself one beat later (0.4 or more; 0.6 for
+    a run of only six beats). Without that second condition, noise that trips the beat detector
+    at its fastest pace read as "164 beats a minute". All fifteen recordings of the night come
+    out right in every window. The ESP32's own firmware does not have the second condition yet.
+  - **With a hand unit the screen is sent the sensor's wave**, during a check and between checks,
+    so the wave, the number and the "Pulse sensor ready" chip are the real sensor. Before, the
+    Pi sent the face's colour from a camera at 8 frames a second, and the screen showed "159".
+  - **Every flash lights both lamps together**, once, for 0.18 s (the team's choice: one small lamp
+    was easy to miss). With both lit there is no side to look toward, so the eye-direction rule
+    is off and a reaction is a blink or a hand flinch. `--one-side` brings back the single lamp on
+    a random side, with the eyes turning toward it counted (and `--require-gaze` to demand it).
+  - Not yet seen: a clean pulse through the Pi (every recording there was irregular or flat), a
+    check through the browser against the Pi, and a pass.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):
@@ -281,6 +332,16 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     1 of 1 reactions (474 ms), found the unit held (1.82 degrees a second in its stillest second)
     and gave the vibration points (367 mg); the laptop saw both face instructions followed. One
     person, one pass, after several failed attempts: the pass rate is not known.
+  - **A strong reading at 09:00, cause not established.** On the unchanged 3.3 V wiring the same
+    finger once gave a swing of 100 to 220 counts a second around a level of 2600 (the usual
+    resting level is 1840) and read 80 beats a minute; minutes later the reading sat flat at
+    4070, the top of the scale. Both point to much more light reaching the sensor than its own
+    green light gives, most likely the bright lamp added for the Pi's camera shining through or
+    past the fingertip. An earlier version of this note said the sensor had been rewired to 5 V
+    with a divider: that was a wrong assumption, the wiring was never changed. Whether light
+    through the fingertip is a dependable way to a stronger pulse has not been tested.
+  - The size of the wave also dips for a few seconds now and then (220 down to 25 and back within
+    ten seconds, finger still). The beat detector used to lose two to four beats in such a dip.
   - **The pulse in a fingertip comes and goes by itself, and that is what fails most checks.**
     With the finger still, the wave's swing went from 5 counts to 126 over 20 s in one recording,
     and in another held 160 to 240 for 30 s and then fell to 23 within 3 s, with the level steady

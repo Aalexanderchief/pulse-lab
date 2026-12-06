@@ -3,7 +3,7 @@ import type { DeviceVerdict, PulseDevice } from '../sensors/device-types'
 import type { FaceTracker } from '../sensors/face'
 import type { Series } from '../sensors/series'
 import type { Verdict } from '../signal/verdict'
-import type { Contestant, NetEntry, PipelineStep, PulseSourceKind, ReplayData, ServerAnswer, Snapshot } from './types'
+import type { Contestant, NetEntry, PipelineStep, PulseSourceKind, ReplayData, ServerAnswer, SignedVerdict, Snapshot } from './types'
 
 /** Which steps of the 2-step Strong Check are active. */
 export type StrongMode = 'step1' | 'step2' | 'both'
@@ -85,6 +85,8 @@ export interface StrongFlowOptions {
   /** Step 2 device: Dedicated ESP32 (USB) / Raspberry Pi (WS) / Simulated Pi hardware enclave. */
   hwDevice: PulseDevice | null
   forge: boolean
+  /** Demo: an earlier accepted verdict of the Step 2 device, sent again in place of this check's. */
+  oldVerdict?: SignedVerdict | null
   replay: ReplayData | null
   siteKey?: string
   ctx?: string

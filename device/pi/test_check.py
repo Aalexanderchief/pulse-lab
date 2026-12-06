@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import math
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -62,8 +63,10 @@ class ScriptedBody:
 
     def __init__(
         self, clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, follows=None, skip=(), moves=(),
-        hand=None, sensor=False,
+        hand=None, sensor=False, looks=None,
     ):
+        self.looks = looks  # None = eyes stay put; "toward" or "away" = they turn after each lamp
+        self.sides: list[str] = []
         self.sensor = sensor  # False = camera only; True = a contact pulse sensor as well
         self.last_sensor = 0.0
         self.hand = hand  # None = no gyroscope; "flinch", "still", "shaking", or "table" (nobody holds the unit)
@@ -110,7 +113,7 @@ class ScriptedBody:
                     t=t,
                     found=True,
                     blink=0.9 if shut else 0.05,
-                    gaze_x=0.0,
+                    gaze_x=self.gaze(t),
                     yaw=yaw,
                     pitch=pitch,
                     roll=roll,
@@ -120,6 +123,14 @@ class ScriptedBody:
                 )
             )
         return out
+
+    def gaze(self, t: float) -> float:
+        """Where the eyes point: 0 at rest; after each lamp, toward or away from its side for a moment."""
+        for at, side in zip(self.stimuli, self.sides):
+            if self.looks and at + 200 <= t < at + 500:
+                toward = 0.3 * sm.GAZE_SIGN * (1 if side == "R" else -1)
+                return toward if self.looks == "toward" else -toward
+        return 0.0
 
     def pulse_samples(self):
         """The contact pulse sensor, when there is one."""
@@ -145,6 +156,7 @@ class ScriptedBody:
 
     def stimulus(self, index: int, side: str) -> None:
         self.stimuli.append(self.clock.t)
+        self.sides.append(side)
 
     def instruction(self, index: int, kind: str) -> None:
         self.instructions.append((self.clock.t, kind))
@@ -326,6 +338,32 @@ def test_a_hand_unit_held_in_a_hand_is_reported_and_passes():
     assert verdict["axes"]["physical"] == "pass"
 
 
+def buzzing(mg):
+    async def buzz():
+        return mg
+
+    return buzz
+
+
+def test_a_held_unit_that_shakes_as_in_a_hand_earns_the_vibration_points():
+    plain, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"))
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(350.0))
+    assert verdict["vibration"] is True and verdict["buzz"] == 350
+    assert verdict["score"] == min(100, plain["score"] + 10) and "buzz" not in plain
+    assert verdict["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", True, verdict["score"])
+
+
+def test_the_vibration_test_gives_nothing_on_a_table_or_with_a_weak_shake_and_never_decides():
+    table, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="table"), buzz=buzzing(350.0))
+    assert table["vibration"] is False and table["pass"] is False
+    weak, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(200.0))
+    assert weak["vibration"] is False and weak["pass"] is True
+    silent, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"), buzz=buzzing(None))
+    assert "buzz" not in silent and silent["pass"] is True
+    no_gyro, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True), buzz=buzzing(350.0))
+    assert "buzz" not in no_gyro
+
+
 def test_no_gyroscope_means_no_held_field():
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
     assert "held" not in verdict and "tremor" not in verdict
@@ -350,6 +388,150 @@ def test_the_stillest_second_leaves_out_the_first_three_and_seconds_with_few_rea
     # No gyroscope, or a check shorter than the three seconds: nothing to judge.
     assert sm.stillest_second([], [], 0) is None
     assert sm.stillest_second(*stream(lambda x: 1.0, 2500), 0) is None
+
+
+def test_with_side_lamps_eyes_turning_toward_the_lit_lamp_are_a_reaction():
+    # It never blinks at the flash; its eyes go to the lamp that lit, whichever side that was.
+    verdict, sent, _ = run(
+        lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="toward"), side_lamps=True
+    )
+    assert verdict["reactions"] == 3 and verdict["pass"] is True
+    assert verdict["looked"] == 3 and verdict["lookedAway"] == 0
+    assert all(180 <= m["ms"] <= 280 for m in sent if m["type"] == "react")
+
+
+def test_with_side_lamps_eyes_turning_away_are_not_a_reaction():
+    # A recording that happens to move its eyes cannot know the side: here it is wrong every time.
+    verdict, _, _ = run(
+        lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="away"), side_lamps=True
+    )
+    assert verdict["reactions"] == 0 and verdict["pass"] is False
+    assert verdict["looked"] == 0 and verdict["lookedAway"] == 3
+
+
+def test_without_side_lamps_an_eye_movement_proves_nothing():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="toward"))
+    assert verdict["reactions"] == 0 and verdict["pass"] is False
+    assert "looked" not in verdict and "lookedAway" not in verdict
+
+
+def test_requiring_the_gaze_fails_blinks_alone_and_eyes_that_turn_the_wrong_way():
+    def strict(looks):
+        verdict, _, _ = run(
+            lambda clock: ScriptedBody(clock, pulse=True, reacts=True, looks=looks), side_lamps=True, require_gaze=True
+        )
+        return verdict
+
+    toward, still, away = strict("toward"), strict(None), strict("away")
+    assert toward["pass"] is True and toward["gazeRequired"] is True
+    assert still["reactions"] == 3 and still["pass"] is False  # it blinked every time, and that is not enough
+    assert away["reactions"] == 3 and away["pass"] is False
+    assert away["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", False, away["score"])
+    # Not required (the default): the same blinks pass, and the direction is only reported.
+    lenient, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, looks="away"), side_lamps=True)
+    assert lenient["pass"] is True and lenient["lookedAway"] == 3 and lenient["gazeRequired"] is False
+
+
+def test_where_a_shut_eye_seems_to_point_is_not_an_eye_movement():
+    t = list(range(0, 2000, 33))
+    blinking = [0.9 if 1200 <= x < 1400 else 0.05 for x in t]
+    jumpy = [0.4 * sm.GAZE_SIGN if 1200 <= x < 1400 else 0.0 for x in t]  # the tracker's guess while the lid is down
+    assert sm.gaze_shift(t, jumpy, 1000, "L") == (pytest.approx(221, abs=34), False)  # read as "away" without the lids
+    assert sm.gaze_shift(t, jumpy, 1000, "L", blinking) == (None, False)
+    # A real turn of open eyes is still seen, with the lids given.
+    turning = [0.3 * sm.GAZE_SIGN if 1200 <= x < 1500 else 0.0 for x in t]
+    delay, toward = sm.gaze_shift(t, turning, 1000, "R", [0.05] * len(t))
+    assert toward is True and 180 <= delay <= 260
+
+
+def contact_wave(seconds=14, jolt_at=None, beat=60.0, seed=3):
+    """A fingertip sensor's stream at 50 samples a second: a heartbeat near 72 a minute on a resting level."""
+    rand = random.Random(seed)
+    t = [20.0 * i for i in range(int(seconds * 50))]
+    v = []
+    for x in t:
+        phase = 2 * math.pi * 1.2 * x / 1000 + 0.4 * math.sin(x / 1500)
+        jolt = 600 * math.exp(-((x - jolt_at) / 120) ** 2) if jolt_at is not None else 0.0
+        v.append(1840 + beat * math.sin(phase) + rand.gauss(0, 4) + jolt)
+    return t, v
+
+
+def test_a_contact_pulse_survives_one_jolt_of_the_finger():
+    steady = sm.contact_pulse(*contact_wave())
+    assert steady.present and 67 <= steady.bpm <= 77
+    jolted = sm.contact_pulse(*contact_wave(jolt_at=6000))
+    assert jolted.present and 67 <= jolted.bpm <= 77
+    # A jolt at the very end leaves the six beats before it: still a pulse.
+    late = sm.contact_pulse(*contact_wave(jolt_at=13000))
+    assert late.present and 67 <= late.bpm <= 77
+
+
+def test_a_contact_sensor_with_no_finger_reads_no_pulse():
+    # The sensor's own noise, and a level that wanders as a hand moves near it: never a pulse.
+    for seed in range(6):
+        assert sm.contact_pulse(*contact_wave(beat=0.0, seed=seed)).present is False
+    rand = random.Random(9)
+    t = [20.0 * i for i in range(700)]
+    wandering = [1840 + 150 * math.sin(x / 2300) + 40 * math.sin(x / 610) + rand.gauss(0, 6) for x in t]
+    assert sm.contact_pulse(t, wandering).present is False
+    assert sm.contact_pulse(t[:100], wandering[:100]).reason == "Not enough signal yet"
+
+
+def test_noise_that_fires_the_detector_at_an_even_pace_is_not_a_pulse():
+    # Recorded on the Pi on 2026-12-06: the hand unit's sensor with no steady rhythm in it, noisy
+    # enough to trip the detector as fast as it may fire, about every 0.36 s. That is evenly spaced
+    # too, and without the last condition it read as "164 beats a minute".
+    rows = [line.split(",") for line in (Path(__file__).parent / "fixtures" / "sensor-noise.csv").read_text().splitlines()[1:]]
+    t, v = [float(r[0]) for r in rows], [float(r[1]) for r in rows]
+    reasons = set()
+    for end_ms in range(12_000, 24_001, 1_000):
+        keep = [i for i, at in enumerate(t) if at <= end_ms]
+        reading = sm.contact_pulse([t[i] for i in keep], [v[i] for i in keep])
+        assert reading.present is False, (end_ms, reading.bpm)
+        reasons.add(reading.reason)
+    assert "The wave does not repeat from beat to beat" in reasons
+    # Made-up noise several times stronger than the sensor's own. Noise through any filter looks a
+    # little periodic, so this cannot be "never": measured over 1500 windows it was about 1 in 1000.
+    # Here: at most 2 of 260 windows.
+    accepted = 0
+    for seed in range(20):
+        rand = random.Random(seed)
+        level, noisy = 0.0, []
+        for _ in range(1200):
+            level += 0.25 * (rand.gauss(0, 30) - level)
+            noisy.append(1840 + level + rand.gauss(0, 5))
+        times = [20.0 * i for i in range(1200)]
+        for end in range(600, 1201, 50):  # every second from 12 s to 24 s
+            accepted += sm.contact_pulse(times[:end], noisy[:end]).present
+    assert accepted <= 2, accepted
+    assert sm.contact_pulse(*contact_wave()).snr > 0.6  # a real pulse repeats, and says how well
+
+
+def test_dips_from_the_pis_power_are_not_a_pulse_once_despiked():
+    rows = [line.split(",") for line in (Path(__file__).parent / "fixtures" / "pi-power-spikes.csv").read_text().split()[1:]]
+    t, raw = [float(r[0]) for r in rows], [float(r[1]) for r in rows]
+    despike = sm.Despiker()
+    clean = [despike.add(v) for v in raw]
+
+    def accepted(values):
+        return sum(sm.contact_pulse(t[:end], values[:end]).present for end in range(700, len(t), 50))
+
+    assert accepted(raw) >= 3  # the fault: the dips read as an even, fast pulse
+    assert accepted(clean) == 0
+    # A real pulse goes through unchanged in what matters.
+    pt, pv = contact_wave()
+    despike = sm.Despiker()
+    reading = sm.contact_pulse(pt, [despike.add(v) for v in pv])
+    assert reading.present and abs(reading.bpm - sm.contact_pulse(pt, pv).bpm) < 2
+
+
+def test_with_a_hand_unit_the_screen_is_sent_the_sensors_wave_not_the_faces_colour():
+    _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensor=True))
+    samples = [m["p"] for m in sent if m["type"] == "s"]
+    assert len(samples) > 500 and all(1900 <= p <= 2100 for p in samples)  # the sensor's counts, 50 a second
+    _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    samples = [m["p"] for m in sent if m["type"] == "s"]
+    assert len(samples) > 300 and all(80 <= p <= 140 for p in samples)  # camera only: the face's green
 
 
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():

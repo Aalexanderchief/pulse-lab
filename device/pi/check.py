@@ -17,7 +17,7 @@ import signal_math as sm
 
 # Face tasks (the judging thresholds are in signal_math.py, next to the other face rules).
 TASK_COUNT = 2
-TASK_FIRST_MS = 1_500  # first instruction, after the subject settles
+TASK_FIRST_MS = 7_500  # first instruction; six quiet seconds first, so the pulse has 20 s in all to be read
 TASK_GAP_MS = 600  # between one instruction's window and the next instruction
 TASK_SETTLE_MS = 150  # frames reach the check a little late, so a window is judged this long after it closes
 
@@ -107,13 +107,16 @@ def sign(key: str, nonce: str, ctx: str, device_id: str, passed: bool, score: in
     return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
 
 
-def score_of(pulse: bool, reactions: int, stimuli: int, tasks_done: int, tasks: int, jumps: int) -> int:
-    """0 to 100. The same weights as decide() in web/src/signal/verdict.ts."""
+def score_of(
+    pulse: bool, reactions: int, stimuli: int, tasks_done: int, tasks: int, jumps: int, vibration: bool = False
+) -> int:
+    """0 to 100. The same weights as decide() in web/src/signal/verdict.ts; the vibration test adds 10, as in the firmware."""
     reaction_share = reactions / stimuli if stimuli else 0.0
+    extra = 10 if vibration else 0
     if tasks == 0:
-        return round((50 if pulse else 0) + 40 * reaction_share)
+        return min(100, round((50 if pulse else 0) + 40 * reaction_share + extra))
     bonus = 10 * jumps / stimuli if stimuli else 0.0  # heart rate rose after a stimulus; never required
-    return min(100, round((40 if pulse else 0) + 35 * tasks_done / tasks + 20 * reaction_share + bonus / 2))
+    return min(100, round((40 if pulse else 0) + 35 * tasks_done / tasks + 20 * reaction_share + bonus / 2 + extra))
 
 
 @dataclass
@@ -126,6 +129,15 @@ class Check:
     device_id: str = "pulse-pi-01"  # signed with every verdict; the server checks it with this device's own key
     require_pulse: bool = True
     face_tasks: bool = True  # the device has a camera, so it gives and judges face tasks
+    # The device fires a lamp on one side (its own left or right lamp), and nothing else flashes.
+    # Then the side means something: nobody can know it in advance, and living eyes turn toward it.
+    side_lamps: bool = False
+    # With side lamps: no pass unless the eyes turned toward the lit lamp more often than away
+    # from it. Only once the eye direction (GAZE_SIGN) is confirmed on real faces.
+    require_gaze: bool = False
+    # The hand unit's vibration test, when it has a relay: buzzes it and gives the unit's average
+    # shake in thousandths of g, or None when the unit did not answer.
+    buzz: Callable[[], Awaitable[float | None]] | None = None
     random_ms: Callable[[float, float], float] = lambda lo, hi: _RANDOM.uniform(lo, hi)
     random_side: Callable[[], str] = lambda: secrets.choice("LR")
     random_index: Callable[[int], int] = lambda n: secrets.randbelow(n)
@@ -205,15 +217,23 @@ class Check:
         pulse, beats = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
+        looks = [self._look(at_ms, side) for at_ms, side in fired] if self.side_lamps else []
+        looked, looked_away = looks.count("toward"), looks.count("away")
+        gaze_ok = not (self.side_lamps and self.require_gaze) or looked > looked_away
         # With a gyroscope under the hand, a pulse only counts when a hand held the unit: no second
         # of the check was still. The same rule as the ESP32 firmware uses on its own.
         tremor = sm.stillest_second(self._motion_t, self._motion_v, start)
         held = tremor is None or tremor >= sm.HELD_MIN_DPS
         pulse_counts = pulse.present and held
+        # The buzz comes last, when everything else has been read, so it cannot disturb the pulse.
+        shake = await self.buzz() if self.buzz and tremor is not None else None
+        vibration = shake is not None and held and shake >= sm.VIBRATION_HELD_MIN_MG
         tasks_done = sum(1 for r in results if r.done)
-        passed = (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds)
+        passed = (
+            (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds) and gaze_ok
+        )
         jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms)) if pulse_counts else 0
-        score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps)
+        score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps, vibration)
         verdict = {
             "type": "verdict",
             "nonce": nonce,
@@ -237,15 +257,32 @@ class Check:
         if tremor is not None:  # not signed: it explains the verdict, pass and score decide
             verdict["held"] = held
             verdict["tremor"] = round(tremor, 2)
+        if shake is not None:  # not signed; its points are in the signed score
+            verdict["buzz"] = round(shake)
+            verdict["vibration"] = vibration
+        if self.side_lamps:  # not signed either
+            verdict["looked"] = looked
+            verdict["lookedAway"] = looked_away
+            verdict["gazeRequired"] = self.require_gaze
         return verdict
 
     @staticmethod
     def _recent_pulse(t: list[float], v: list[float]) -> sm.PulseReading:
-        """The pulse in the latest 12 s of a contact sensor's samples."""
-        keep = [i for i, at in enumerate(t) if at >= t[-1] - 12_000]
-        return sm.analyse_pulse([t[i] for i in keep], [v[i] for i in keep])
+        """The pulse in the latest 12 s of a contact sensor's samples, by the hand unit's own rule."""
+        return sm.contact_pulse(t, v)
 
     async def _collect(self) -> None:
+        # The hand unit first. When there is one, its sensor's wave is what the screen draws and
+        # counts beats in: the face's colour at a few frames a second is no pulse for a screen
+        # (it showed "159 beats a minute" from a face on a Pi camera giving 8 frames a second).
+        for t, v in self.body.motion_samples():
+            self._motion_t.append(t)
+            self._motion_v.append(v)
+        turning = round(self._motion_v[-1], 2) if self._motion_v else 0
+        for t, v in self.body.pulse_samples():
+            self._sensor_t.append(t)
+            self._sensor_v.append(v)
+            await self.send({"type": "s", "t": round(t), "p": round(v, 1), "m": turning})
         for f in self.body.frames():
             if not f.found:
                 continue
@@ -258,13 +295,8 @@ class Check:
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
-            await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
-        for t, v in self.body.pulse_samples():
-            self._sensor_t.append(t)
-            self._sensor_v.append(v)
-        for t, v in self.body.motion_samples():
-            self._motion_t.append(t)
-            self._motion_v.append(v)
+            if not self._sensor_t:  # camera only: the face's colour is all there is to show
+                await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
 
     async def _judge(self, index: int, kind: str, at_ms: float) -> sm.TaskResult:
         """Judges one instruction and tells the screen (display only: the verdict counts it again)."""
@@ -273,13 +305,22 @@ class Check:
         return r
 
     def _reaction(self, at_ms: float, side: str) -> float | None:
-        """Delay of a startled blink or a hand flinch; None when neither came. The screen flashes
-        whole, so `side` no longer says where to look, and an eye movement proves nothing
-        (web/src/signal/verdict.ts)."""
+        """Delay of a startled blink, a hand flinch or, with side lamps, the eyes turning toward the
+        lit lamp; None when none came. When the screen flashes whole there is no side to look
+        toward, and an eye movement proves nothing (web/src/signal/verdict.ts)."""
         blink = sm.latency_after(sm.blink_onsets(self._t, self._blink), at_ms)
         if blink is not None:
             return blink
-        return sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
+        flinch = sm.flinch_latency(self._motion_t, self._motion_v, at_ms)
+        if flinch is not None or not self.side_lamps:
+            return flinch
+        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side, self._blink)
+        return delay if toward else None
+
+    def _look(self, at_ms: float, side: str) -> str:
+        """Where the eyes went after a lamp lit: "toward" it, "away" from it, or "none"."""
+        delay, toward = sm.gaze_shift(self._t, self._gaze, at_ms, side, self._blink)
+        return "none" if delay is None else "toward" if toward else "away"
 
     def _pulse(self, start_ms: float, first_stimulus_ms: float) -> tuple[sm.PulseReading, list[float]]:
         """The pulse the verdict rests on, and the beats used for heart-rate changes (none from the face)."""
@@ -287,7 +328,7 @@ class Check:
             # A contact sensor is not disturbed by the flash, so the latest 12 s are used.
             reading = self._recent_pulse(self._sensor_t, self._sensor_v)
             # Without a real pulse the "beats" are noise, so no heart-rate change is read.
-            beats = sm.analyse_pulse(self._sensor_t, self._sensor_v).beat_times_ms if reading.present else []
+            beats = sm.contact_beats(self._sensor_t, self._sensor_v) if reading.present else []
             return reading, beats
         # The face's colour is disturbed by the flash, so only the calm stretch before it counts.
         calm = [i for i, t in enumerate(self._t) if start_ms <= t <= first_stimulus_ms]

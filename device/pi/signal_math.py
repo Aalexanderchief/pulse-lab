@@ -58,6 +58,10 @@ FLINCH_REST_MS = 1000
 # 2026-12-06 with one person, in one-second averages of the turning rate, the unit lying alone on
 # a table never read above 0.15 degrees a second, and in a hand never below 0.94.
 HELD_MIN_DPS = 0.4
+# The vibration test: the hand unit's relay buzzes for half a second and its accelerometer says how
+# hard the unit shook, in thousandths of g. In a hand it shook at 305 or more; the same number as
+# VIBRATION_HELD_MIN_MG in the ESP32 firmware. Low-trust evidence: points, never needed to pass.
+VIBRATION_HELD_MIN_MG = 305.0
 HELD_GRACE_MS = 3000  # time to pick the unit up after the check starts
 HELD_SECOND_MS = 1000
 HELD_MIN_SAMPLES = 20  # a second with fewer readings than this is not judged
@@ -147,6 +151,136 @@ def analyse_pulse(t_ms, v) -> PulseReading:
     return r
 
 
+# ---- Contact pulse sensor: the hand unit's own rule (the same numbers as esp32/src/main.cpp) ----
+#
+# analyse_pulse() above judges all the beats of a stretch together, so one jolt of the finger, which
+# adds or drops a beat, spoils the whole reading. For the sensor on a fingertip the rule is the one
+# the hand unit uses when it decides alone: a run of evenly spaced beats. Replayed over the thirteen
+# recordings of 2026-12-06 it reads a pulse in every window of the six that have one and in none
+# of the six that do not.
+#
+# Evenly spaced beats are not enough by themselves: a noisy sensor with no finger on it fires the
+# detector as fast as it may, about every 0.36 s, which is evenly spaced too (seen on the Pi:
+# "164 beats a minute" from noise). So the wave must also look like itself one beat later. Over
+# the same recordings that likeness is 0.47 to 0.95 for a pulse and 0.14 for the noise.
+#
+# A dirty signal from a moving finger once held six even beats for three seconds, at a likeness of
+# 0.47, in a recording with no steady rhythm otherwise. So a run of only six beats must reach a
+# likeness of 0.6, and a longer one 0.4 (the pulses recorded gave runs of 7 to 19, at 0.47 or more).
+# Six clean beats still count, which is what is left after a jolt in the middle of the 12 s.
+# The hand unit's own firmware asks for six beats and has no likeness test yet.
+# Was 12 s. With 20 s a pulse that comes and goes has more chances to show six even beats: measured on
+# the recordings of 2026-12-06, strong pulses 71 of 71 windows (69 before), faint ones 14 of 102 (8 before),
+# and still none from recordings without a pulse or from made-up noise. Looser evenness or likeness was
+# tried too: no gain on real pulses, and noise on the Pi's power then passed as "104 beats a minute".
+CONTACT_WINDOW_MS = 20_000
+CONTACT_MIN_BEATS = 6
+CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
+# Sensor counts. Was 4.0: this sensor's pulse wanders between about 3 and 10 counts on some fingers, and
+# those were refused. Measured at 2.0 on 2026-12-06: no window accepted from made-up sensor noise of five
+# sizes, nor from the nine recordings without a pulse; the evenness and repeat tests do that work.
+CONTACT_MIN_WAVE = 2.0
+CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
+# How fast the sensor's resting level is followed, per step: in about a third of a second. At 0.01
+# (a full second) a level that drifts, as it does for a while after the finger settles, left the
+# wave riding above zero, the detector never re-armed, and beats were missed: on one strong, clean
+# pulse it found 25 beats of 39. Over the 23 recordings of 2026-12-06, 0.03 reads a pulse in 144 of
+# 148 windows that have one (125 before) and still in none of the 16 recordings that do not.
+CONTACT_BASELINE = 0.03
+CONTACT_MIN_REPEAT = 0.4  # how alike the wave must be to itself one beat later (1 = the same)
+CONTACT_SHORT_RUN_REPEAT = 0.6  # a run of only six beats is little to go on, so it must be cleaner
+
+
+def contact_beats(t_ms, v) -> list[float]:
+    """Beat times in a contact sensor's samples, found the way the hand unit's firmware finds them."""
+    return _contact_detect(t_ms, v)[0]
+
+
+def _contact_detect(t_ms, v) -> tuple[list[float], list[float]]:
+    """(beat times, the smoothed wave at each sample).
+
+    The sensor's resting level is followed slowly and removed, the wave is smoothed, and a beat is
+    the wave rising through 0.4 of its recent size. That size is forgotten within a few seconds,
+    so a jolt does not hide the beats after it for long.
+    """
+    if len(t_ms) < 2:
+        return [], []
+    spacing = float(np.median(np.diff(np.asarray(t_ms, dtype=float))))
+    steps = max(1, round(spacing / CONTACT_STEP_MS))  # the stream carries every other sample
+    slow, smooth, size, above, last = 0.0, 0.0, 1.0, False, -1e12
+    beats: list[float] = []
+    wave: list[float] = []
+    for t, raw in zip(t_ms, v):
+        for _ in range(steps):
+            if slow == 0.0:
+                slow = raw
+            slow += CONTACT_BASELINE * (raw - slow)
+            smooth += 0.12 * ((raw - slow) - smooth)
+            size = max(size * 0.995, abs(smooth))
+            if not above and smooth > max(0.4 * size, CONTACT_MIN_WAVE) and t - last > 330:
+                above, last = True, t
+                beats.append(float(t))
+            elif above and smooth < 0:
+                above = False
+        wave.append(smooth)
+    return beats, wave
+
+
+def _repeat(t_ms, wave, run) -> float:
+    """How alike the wave is to itself one beat later, over the run of beats: 1 = the same, 0 = unrelated."""
+    t = np.asarray(t_ms, dtype=float)
+    spacing = float(np.median(np.diff(t)))
+    lag = max(1, round((run[-1] - run[0]) / (len(run) - 1) / spacing))
+    seg = np.asarray(wave, dtype=float)[(t >= run[0]) & (t <= run[-1])]
+    if seg.size <= lag + 4:
+        return 0.0
+    a, b = seg[:-lag] - seg[:-lag].mean(), seg[lag:] - seg[lag:].mean()
+    denom = float(np.sqrt((a * a).sum() * (b * b).sum()))
+    return float((a * b).sum() / denom) if denom > 0 else 0.0
+
+
+def contact_pulse(t_ms, v) -> PulseReading:
+    """A pulse from a contact sensor: at least six evenly spaced beats in a row in the latest 12 s,
+    at a human rate, the gaps varying a little (a heart, not a clock), and the wave repeating its
+    shape from one beat to the next (noise does not)."""
+    if len(t_ms) < 2 or t_ms[-1] - t_ms[0] < 5000:
+        return PulseReading(False, "Not enough signal yet")
+    beats, wave = _contact_detect(t_ms, v)
+    recent = [b for b in beats if b >= t_ms[-1] - CONTACT_WINDOW_MS]
+    if len(recent) < CONTACT_MIN_BEATS:
+        return PulseReading(False, "Too few beats", beat_times_ms=recent)
+    best_start, best_gaps = 0, 0
+    i = 0
+    while i < len(recent) - 1:
+        total, gaps, j = recent[i + 1] - recent[i], 1, i + 1
+        while j < len(recent) - 1:
+            gap = recent[j + 1] - recent[j]
+            if abs(gap - total / gaps) > CONTACT_GAP_TOLERANCE * total / gaps:
+                break
+            total, gaps, j = total + gap, gaps + 1, j + 1
+        if gaps > best_gaps:
+            best_start, best_gaps = i, gaps
+        i = j if j > i + 1 else i + 1
+    run = recent[best_start : best_start + best_gaps + 1]
+    if len(run) < CONTACT_MIN_BEATS:
+        return PulseReading(False, "No six evenly spaced beats in a row", beat_times_ms=recent)
+    intervals = np.diff(run)
+    mean_iv = float(np.mean(intervals))
+    bpm = 60000.0 / mean_iv
+    rmssd = float(np.sqrt(np.mean(np.diff(intervals) ** 2))) if intervals.size > 1 else 0.0
+    cv = float(np.std(intervals, ddof=1) / mean_iv) if intervals.size > 1 else 0.0
+    r = PulseReading(False, "", bpm, rmssd, cv, _repeat(t_ms, wave, run), run)  # snr carries the likeness
+    if not MIN_BPM <= bpm <= MAX_BPM:
+        r.reason = "Rate outside the human range"
+    elif rmssd < MIN_RMSSD_MS:
+        r.reason = "Rhythm too perfect to be a heart"
+    elif r.snr < (CONTACT_SHORT_RUN_REPEAT if len(run) <= CONTACT_MIN_BEATS else CONTACT_MIN_REPEAT):
+        r.reason = "The wave does not repeat from beat to beat"
+    else:
+        r.present = True
+    return r
+
+
 def skin_pulse(t_ms, r, g, b) -> tuple[list[float], list[float]]:
     """One pulse signal from the skin's mean red, green and blue (see web/src/signal/skin.ts)."""
     R, G, B = resample(t_ms, r), resample(t_ms, g), resample(t_ms, b)
@@ -193,13 +327,22 @@ def latency_after(events_ms, stimulus_ms: float) -> float | None:
     return None
 
 
-def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str) -> tuple[float | None, bool]:
-    """(delay, toward): the eyes darting away from where they rested just before the stimulus."""
-    before = [g for t, g in zip(t_ms, gaze_x) if stimulus_ms - GAZE_BASELINE_MS <= t < stimulus_ms]
+def gaze_shift(t_ms, gaze_x, stimulus_ms: float, side: str, blink=None) -> tuple[float | None, bool]:
+    """(delay, toward): the eyes darting away from where they rested just before the stimulus.
+
+    With `blink` (the eyelid reading of each frame), frames with the eyes closing or closed are
+    left out: the tracker cannot see where a shut eye points, and its guess jumps about.
+    """
+    open_eyes = [True] * len(t_ms) if blink is None else [b < BLINK_LOW for b in blink]
+    before = [
+        g for t, g, seen in zip(t_ms, gaze_x, open_eyes) if seen and stimulus_ms - GAZE_BASELINE_MS <= t < stimulus_ms
+    ]
     if not before:
         return None, False
     rest = float(np.median(before))
-    for t, g in zip(t_ms, gaze_x):
+    for t, g, seen in zip(t_ms, gaze_x, open_eyes):
+        if not seen:
+            continue
         d = t - stimulus_ms
         if d < GAZE_MIN_MS:
             continue
@@ -342,6 +485,31 @@ def judge_task(kind: str, f: PoseFrames, at_ms: float) -> TaskResult:
         if abs(f.roll[i] - rest) >= TILT_THRESHOLD_DEG:
             return done(i, "tilted")
     return fail("head did not tilt")
+
+
+DESPIKE_WIDTH = 7  # samples: 140 ms at 50 a second
+
+
+class Despiker:
+    """The median of the latest DESPIKE_WIDTH readings of the contact pulse sensor.
+
+    On the Pi's USB power the sensor's value dips for one or two readings about eight times a
+    second (the Pi's own load, once per camera frame). Every third dip tripped the beat detector,
+    which read an even "168 beats a minute" with nobody's pulse in it: 7 of 28 windows in
+    fixtures/pi-power-spikes.csv. A median this wide ignores a dip of up to three readings and
+    leaves a pulse as it was (83 of 85 windows of real pulses, the same as without it).
+    """
+
+    def __init__(self, width: int = DESPIKE_WIDTH):
+        self.width = width
+        self.recent: list[float] = []
+
+    def add(self, value: float) -> float:
+        self.recent.append(value)
+        if len(self.recent) > self.width:
+            self.recent.pop(0)
+        ordered = sorted(self.recent)
+        return ordered[len(ordered) // 2]
 
 
 def stillest_second(t_ms, motion, start_ms: float) -> float | None:

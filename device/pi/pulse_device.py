@@ -163,6 +163,9 @@ class SensorHub(threading.Thread):
         self.motion: deque[tuple[float, float]] = deque(maxlen=3000)
         self.has_motion = False
         self.lock = threading.Lock()
+        self.buzz_done = threading.Event()
+        self.despike = sm.Despiker()  # this Pi's power puts dips into the sensor's value
+        self.buzz_rms: float | None = None
 
     def run(self) -> None:
         while True:
@@ -177,11 +180,23 @@ class SensorHub(threading.Thread):
                 with self.lock:
                     # Stamped on arrival with this device's clock; USB adds a few ms at most.
                     t = now_ms()
-                    self.samples.append((t, float(m["p"])))
+                    self.samples.append((t, self.despike.add(float(m["p"]))))
                     turning = float(m.get("m", 0))
                     self.has_motion = self.has_motion or turning != 0
                     if self.has_motion:
                         self.motion.append((t, turning))
+            elif m.get("type") == "buzz":
+                self.buzz_rms = float(m.get("rms", 0))
+                self.buzz_done.set()
+
+    def buzz(self, hz: int = 60, ms: int = 500) -> float | None:
+        """Buzz the hand unit's relay; the unit's average shake in thousandths of g, or None with no answer.
+
+        Blocks for the length of the buzz: call it from a thread, not from the event loop."""
+        self.buzz_done.clear()
+        self.buzz_rms = None
+        self.serial.write(('{"cmd":"buzz","hz":%d,"ms":%d}\n' % (hz, ms)).encode())  # the firmware takes no spaces
+        return self.buzz_rms if self.buzz_done.wait(ms / 1000 + 2.5) else None
 
     def take(self) -> list[tuple[float, float]]:
         with self.lock:
@@ -199,8 +214,12 @@ class SensorHub(threading.Thread):
 class Lights:
     """Optional: the device's own left and right lamps and a buzzer on GPIO pins (--gpio)."""
 
-    def __init__(self, left: int, right: int, buzzer: int):
+    def __init__(self, left: int, right: int, buzzer: int, both: bool = True):
         from gpiozero import LED, Buzzer  # only on the Pi
+
+        # both: every flash lights the two lamps together (the team's choice on 2026-12-06: one
+        # small lamp was easy to miss). Otherwise only the lamp on the side the check picked.
+        self.both = both
 
         # One pin for both sides (--gpio 17,17,22) is the build with a single transistor: both
         # lamps hang on it and flash together. A pin can only be claimed once, so it is shared.
@@ -209,8 +228,11 @@ class Lights:
         self.buzzer = Buzzer(buzzer)
 
     def fire(self, side: str) -> None:
-        lamp = self.left if side == "L" else self.right
-        lamp.blink(on_time=0.18, off_time=0, n=1)
+        lamps = [self.left, self.right] if self.both else [self.left if side == "L" else self.right]
+        if lamps[0] is lamps[-1]:
+            lamps = lamps[:1]  # one pin drives both lamps
+        for lamp in lamps:
+            lamp.blink(on_time=0.18, off_time=0, n=1)  # one flash; never a strobe
         self.buzzer.blink(on_time=0.15, off_time=0, n=1)
 
 
@@ -246,6 +268,18 @@ async def main() -> None:
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
     parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22; give the same pin twice when one transistor drives both lamps (17,17,22)")
     parser.add_argument(
+        "--one-side",
+        action="store_true",
+        help="with --gpio: flash only the lamp on the side the check picked, and count the eyes turning "
+        "toward it as a reaction. Without this, every flash lights both lamps and the side means nothing.",
+    )
+    parser.add_argument(
+        "--require-gaze",
+        action="store_true",
+        help="with --gpio: no pass unless the eyes turned toward the lit lamp more often than away. "
+        "Only once the eye direction is confirmed on real faces (GAZE_SIGN in signal_math.py).",
+    )
+    parser.add_argument(
         "--pulse-optional",
         action="store_true",
         help="pass on reactions alone. Then do not claim on stage that this device reads a pulse.",
@@ -258,7 +292,7 @@ async def main() -> None:
     hub = SensorHub(args.sensor) if args.sensor else None
     if hub:
         hub.start()
-    lights = Lights(*(int(p) for p in args.gpio.split(","))) if args.gpio else None
+    lights = Lights(*(int(p) for p in args.gpio.split(",")), both=not args.one_side) if args.gpio else None
     body = DeviceBody(eyes, hub, lights)
     busy = asyncio.Lock()
 
@@ -273,7 +307,22 @@ async def main() -> None:
                     await send({"type": "frame", "jpg": base64.b64encode(jpg).decode()})
                 await asyncio.sleep(0.1)
 
+        async def idle_stream() -> None:
+            # Between checks the hand unit's wave still goes to the screen, as the hand unit does
+            # when it is used alone: the screen can then show that a pulse is there before a check
+            # is started. During a check the check itself sends the samples.
+            while True:
+                if hub and not busy.locked():
+                    turning = hub.take_motion()
+                    m_now = round(turning[-1][1], 2) if turning else 0
+                    for t, v in hub.take():
+                        if busy.locked():
+                            break
+                        await send({"type": "s", "t": round(t), "p": round(v, 1), "m": m_now})
+                await asyncio.sleep(0.1)
+
         preview_task = asyncio.create_task(previews()) if eyes.preview else None
+        idle_task = asyncio.create_task(idle_stream()) if hub else None
         try:
             async for raw in ws:
                 try:
@@ -291,6 +340,8 @@ async def main() -> None:
                             "touch": False,
                             "camera": True,
                             "tasks": True,
+                            # Its own lamp on one side is the flash, so the screen must not flash too.
+                            "lamps": bool(lights),
                         }
                     )
                 elif m.get("cmd") == "start":
@@ -311,11 +362,16 @@ async def main() -> None:
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
                             face_tasks=True,
+                            side_lamps=bool(lights) and args.one_side,  # both lamps together: no side to look toward
+                            require_gaze=args.require_gaze and args.one_side,
+                            buzz=(lambda: asyncio.to_thread(hub.buzz)) if hub else None,
                         )
                         await send(await check.run(*started))
         finally:
             if preview_task:
                 preview_task.cancel()
+            if idle_task:
+                idle_task.cancel()
 
     print(f"Pulse device {args.id} listening on ws://0.0.0.0:{args.port}")
     async with serve(handler, "0.0.0.0", args.port):

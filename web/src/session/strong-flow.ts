@@ -885,6 +885,7 @@ export class StrongFlow {
         phoneSeries: this.o.phoneSeries,
         device: hwDevice,
         forge: this.o.forge,
+        oldVerdict: this.o.oldVerdict ?? null,
         replay: this.o.replay,
         siteKey: this.o.siteKey,
         ctx: this.o.ctx,
@@ -972,12 +973,14 @@ export class StrongFlow {
       if (dv && challenge && this.phoneSubmission && this.camSubmission) {
         const deviceId = dv.deviceId || hwDevice.hello.id || 'unknown'
         // The forge switch rewrites the verdict in the browser; the device's signature cannot follow it.
-        const sent = this.o.forge ? { pass: true, score: 99 } : { pass: dv.pass, score: dv.score }
+        // A resent verdict carries the signature of an earlier check's one-time code.
+        const old = this.o.oldVerdict
+        const sent = old ? { pass: old.pass, score: old.score } : this.o.forge ? { pass: true, score: 99 } : { pass: dv.pass, score: dv.score }
         const answer = await this.runComposite(myRun, {
           challenge,
           step1Phone: this.phoneSubmission,
           step1Camera: this.camSubmission,
-          step2: { challenge, deviceId, ...sent, sig: dv.sig, ...(dv.axes ? { axes: dv.axes } : {}) },
+          step2: { challenge, deviceId, ...sent, sig: old ? old.sig : dv.sig, ...(dv.axes ? { axes: dv.axes } : {}) },
         })
         if (this.stopped || myRun !== this.runId) return
         if (!answer.ok) step2Final = { ...step2, pass: false }
