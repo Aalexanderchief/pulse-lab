@@ -94,7 +94,7 @@ export function DataPanel({ s }: { s: Snapshot }) {
           ctx={s.challenge?.ctx ?? ''}
           ctxRequested={false}
           siteKey={claims?.siteKey ?? s.challenge?.siteKey ?? 'pulse-demo'}
-          deviceId={s.deviceVerdict?.deviceId ?? ''}
+          deviceId={s.stepVerdicts.map((v) => v.deviceId).join(', ')}
           rawBytesSent={s.rawBytesSent}
         />
         {s.net.length === 0 ? <p className="muted">Nothing has been sent yet.</p> : s.net.map((n, i) => <Entry key={i} n={n} />)}

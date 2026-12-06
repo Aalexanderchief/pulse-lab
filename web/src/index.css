@@ -862,6 +862,15 @@ input.address {
   max-width: 46ch;
 }
 
+/* Strong check: which of its two steps runs now. */
+.headline .step-label {
+  color: var(--pulse-ink);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 .pulse {
   background: var(--bg);
   border-radius: 22px;

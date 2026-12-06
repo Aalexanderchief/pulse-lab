@@ -1,6 +1,6 @@
 import { createHash, createHmac } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CHALLENGE_TTL_S, deriveDeviceKey, deviceMessage, newChallenge, siteVerify, TOKEN_TTL_S, verify, type Evidence } from './core.js'
+import { CHALLENGE_TTL_S, deriveDeviceKey, deviceMessage, newChallenge, siteVerify, TOKEN_TTL_S, verify, type AxesSummary, type Challenge, type Evidence } from './core.js'
 import { quickDecision } from './protocol.js'
 
 const T0 = 1_800_000_000 // seconds; every call gets its own clock
@@ -25,13 +25,25 @@ afterEach(() => {
 const sign = (nonce: string, ctx: string, deviceId: string, pass: boolean, score: number, key = deriveDeviceKey(deviceId)) =>
   createHmac('sha256', key).update(deviceMessage(nonce, ctx, deviceId, pass, score)).digest('hex')
 
-function strong(o: { ctx?: string; deviceId?: string; pass?: boolean; score?: number; sig?: string; signedPass?: boolean; signedScore?: number } = {}) {
-  const challenge = newChallenge({ siteKey: 'meridian-bank', ctx: o.ctx ?? WIRE }, T0)
-  const deviceId = o.deviceId ?? 'pulse-esp-01'
+type Step = { deviceId?: string; pass?: boolean; score?: number; sig?: string; signedPass?: boolean; signedScore?: number; axes?: AxesSummary }
+
+const PHONE_AXES: AxesSummary = { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true }
+const SENSOR_AXES: AxesSummary = { cardio: 'pass', reflex: 'pass', physical: 'pass', stimulusLocked: true }
+
+/** One step's signed verdict for this challenge. */
+function signedStep(challenge: Challenge, o: Step, deviceId: string, score: number) {
+  const id = o.deviceId ?? deviceId
   const pass = o.pass ?? true
-  const score = o.score ?? 92
-  const sig = o.sig ?? sign(challenge.nonce, challenge.ctx, deviceId, o.signedPass ?? pass, o.signedScore ?? score)
-  return { challenge, level: 'strong' as const, deviceId, pass, score, sig }
+  const s = o.score ?? score
+  const sig = o.sig ?? sign(challenge.nonce, challenge.ctx, id, o.signedPass ?? pass, o.signedScore ?? s)
+  return { deviceId: id, pass, score: s, sig, ...(o.axes ? { axes: o.axes } : {}) }
+}
+
+/** A strong check: step 1 on the phone, step 2 on the Pulse sensor, both on one challenge. */
+function strong(o: { ctx?: string; phone?: Step; sensor?: Step } = {}) {
+  const challenge = newChallenge({ siteKey: 'meridian-bank', ctx: o.ctx ?? WIRE }, T0)
+  const devices = [signedStep(challenge, o.phone ?? {}, 'pulse-phone-01', 88), signedStep(challenge, o.sensor ?? {}, 'pulse-esp-01', 92)]
+  return { challenge, level: 'strong' as const, devices }
 }
 
 describe('challenge', () => {
@@ -54,30 +66,52 @@ describe('challenge', () => {
   })
 })
 
-describe('strong level', () => {
-  it('accepts what the device signed, with its own key', () => {
-    const r = verify(strong(), LATER)
+describe('strong level: the phone, then the Pulse sensor', () => {
+  it('accepts the two signed verdicts, each with its own key, and names both devices in the token', () => {
+    const r = verify(strong({ phone: { axes: PHONE_AXES }, sensor: { axes: SENSOR_AXES } }), LATER)
     expect(r.ok).toBe(true)
     if (!r.ok) return
     expect(siteVerify({ token: r.token, expectedSiteKey: 'meridian-bank', expectedCtx: WIRE }, LATER)).toMatchObject({
       success: true,
       human: true,
       level: 'strong',
-      score: 92,
-      deviceId: 'pulse-esp-01',
+      score: 88, // the weaker step
+      devices: ['pulse-phone-01', 'pulse-esp-01'],
       ctx: WIRE,
+      // The heart from the Pulse sensor; the phone has no pulse sensor.
+      axes: { cardio: 'pass', reflex: 'pass', physical: 'pass', stimulusLocked: true },
     })
   })
 
-  it('refuses a verdict edited after signing, a key of another device, and a device on the revoked list', () => {
-    expect(verify(strong({ signedPass: false, signedScore: 20 }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
+  it('is not human when either step failed, though both signatures are good', () => {
+    for (const body of [strong({ phone: { pass: false, score: 30 } }), strong({ sensor: { pass: false, score: 10 } })]) {
+      const r = verify(body, LATER)
+      if (!r.ok) throw new Error(r.error)
+      expect(siteVerify(r.token, LATER)).toMatchObject({ success: true, human: false })
+    }
+  })
+
+  it('needs both devices: refuses one, three, or the same device twice', () => {
+    const body = strong()
+    expect(verify({ ...body, devices: [body.devices[1]] }, LATER)).toEqual({ ok: false, error: 'bad-devices' })
+    expect(verify({ ...body, devices: [...body.devices, body.devices[0]] }, LATER)).toEqual({ ok: false, error: 'bad-devices' })
+    expect(verify({ ...body, devices: [body.devices[1], body.devices[1]] }, LATER)).toEqual({ ok: false, error: 'same-device-twice' })
+    // The v0.2 body, one device's fields at the top level, is not enough any more.
+    const { deviceId, pass, score, sig } = body.devices[1]
+    expect(verify({ challenge: body.challenge, level: 'strong', deviceId, pass, score, sig } as never, LATER)).toEqual({ ok: false, error: 'bad-devices' })
+  })
+
+  it('refuses a verdict edited after signing, a key of another device, and a device on the revoked list, in either step', () => {
+    expect(verify(strong({ sensor: { signedPass: false, signedScore: 20 } }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    expect(verify(strong({ phone: { signedPass: false, signedScore: 20 } }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
     // A key taken from one device cannot sign for another.
-    const c = strong({ deviceId: 'pulse-pi-01' })
+    const c = strong({ sensor: { deviceId: 'pulse-pi-01' } })
     const stolen = sign(c.challenge.nonce, c.challenge.ctx, 'pulse-pi-01', true, 92, deriveDeviceKey('pulse-esp-01'))
-    expect(verify({ ...c, sig: stolen }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
-    expect(verify(strong({ sig: sign('ab'.repeat(16), WIRE, 'pulse-esp-01', true, 92) }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
-    expect(verify(strong({ deviceId: 'pulse-revoked-01' }), LATER)).toEqual({ ok: false, error: 'device-revoked' })
-    expect(verify(strong({ deviceId: 'pulse|01' }), LATER)).toEqual({ ok: false, error: 'bad-device-id' })
+    expect(verify({ ...c, devices: [c.devices[0], { ...c.devices[1], sig: stolen }] }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    // A signature over another check's code.
+    expect(verify(strong({ sensor: { sig: sign('ab'.repeat(16), WIRE, 'pulse-esp-01', true, 92) } }), LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    expect(verify(strong({ phone: { deviceId: 'pulse-revoked-01' } }), LATER)).toEqual({ ok: false, error: 'device-revoked' })
+    expect(verify(strong({ sensor: { deviceId: 'pulse|01' } }), LATER)).toEqual({ ok: false, error: 'bad-device-id' })
   })
 
   it('without DEVICE_MASTER_KEY, every device shares DEVICE_KEY (the setup before v0.2)', () => {
@@ -106,7 +140,7 @@ describe('quick level', () => {
     expect(r.ok).toBe(true)
     if (!r.ok) return
     const site = siteVerify(r.token, LATER)
-    expect(site).toMatchObject({ success: true, human: true, level: 'quick', deviceId: null })
+    expect(site).toMatchObject({ success: true, human: true, level: 'quick', devices: null })
     if (site.success) expect(site.score).toBe(quickDecision(ALIVE).score)
     expect(site).toMatchObject({ axes: { cardio: 'pass', reflex: 'pass', physical: 'na', stimulusLocked: true } })
 
@@ -161,15 +195,14 @@ describe('fast level', () => {
 })
 
 describe('Android phone', () => {
-  it("signs with its own key and passes on reflex and the phone's proof of a body, with no pulse sensor", () => {
-    const deviceId = 'pulse-phone-01'
-    const axes = { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } as const
-    const body = { ...strong({ deviceId, score: 88 }), axes }
+  it("passes its step on reflex and the phone's proof of a body, with no pulse sensor, and only with its own key", () => {
+    const body = strong({ phone: { axes: PHONE_AXES }, sensor: { axes: SENSOR_AXES } })
     const r = verify(body, LATER)
     if (!r.ok) throw new Error(r.error)
-    expect(siteVerify(r.token, LATER)).toMatchObject({ success: true, human: true, deviceId, axes })
-    const other = sign(body.challenge.nonce, body.challenge.ctx, deviceId, true, 88, deriveDeviceKey('pulse-pi-01'))
-    expect(verify({ ...body, sig: other }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
+    expect(siteVerify(r.token, LATER)).toMatchObject({ success: true, human: true, devices: ['pulse-phone-01', 'pulse-esp-01'] })
+    const phone = body.devices[0]
+    const other = sign(body.challenge.nonce, body.challenge.ctx, phone.deviceId, true, 88, deriveDeviceKey('pulse-pi-01'))
+    expect(verify({ ...body, devices: [{ ...phone, sig: other }, body.devices[1]] }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
   })
 })
 

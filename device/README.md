@@ -197,7 +197,8 @@ pio device monitor        # a line of {"type":"s",...} about 50 times a second
 For an ESP32-S3 change `board` in `platformio.ini` and check the pin numbers at the top of
 `src/main.cpp` (the on-board lamp and the BOOT button differ between boards).
 
-Used alone: in the app choose Strong check and "Connect over USB" (Chrome or Edge). When the
+The ESP32 (or the Pi) is the strong check's step 2; step 1 is the Android phone (`android/`), and
+the check needs both connected. In the app choose Strong check and "Connect over USB" (Chrome or Edge). When the
 board's lamp flashes, press the BOOT button, or with the MPU6050 fitted just keep the hand
 resting on it: a flinch counts. The press is deliberate, not a reflex: it proves a hand is at
 the device, and the pulse proves the hand is alive. Say it that way on stage.

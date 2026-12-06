@@ -42,12 +42,17 @@ no camera over plain http, except on localhost.
 |---|---|
 | `/#/` | Landing page |
 | `/#/verify?level=quick` | Quick check: camera only, verdict decided in the browser |
-| `/#/verify?level=strong` | Strong check: the device measures, decides and signs |
+| `/#/verify?level=strong` | Strong check, two steps: the phone, then the Pulse sensor; each measures, decides and signs, both must pass |
 | `/#/phone` | Opened on a phone from the QR code: fingertip pulse sensor |
 
-In `npm run dev` the strong check's **Demo controls** drawer offers two stand-in devices ("Simulated device" and "Simulated,
-sensor empty") so the screen can be worked on without the hardware. They do not exist in the
-deployed site.
+The strong check needs both devices connected: step 1 the Android phone (metal near the hand,
+and how it shakes in a hand when it vibrates), step 2 the Pulse sensor, the ESP32 or the Pi (the
+pulse, and the gyroscope's tremor of a hand). Both sign the same challenge, each with its own key,
+and the server accepts the check only with both signatures (protocol 0.3, `device/PROTOCOL.md`).
+
+In `npm run dev` the strong check's **Demo controls** drawer offers a stand-in for each step ("Use
+a simulated phone", "Use the simulated Pulse sensor") so the screen can be worked on without the
+hardware. They are labelled as simulated on screen and do not exist in the deployed site.
 
 ## Where things are
 

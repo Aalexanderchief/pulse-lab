@@ -51,7 +51,7 @@ const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
 const LEVELS: { level: Level; name: string; time: string }[] = [
   { level: 'fast', name: 'Fast', time: '5 s' },
   { level: 'quick', name: 'Quick', time: '20 s' },
-  { level: 'strong', name: 'Strong', time: '25 s' },
+  { level: 'strong', name: 'Strong', time: '1 min' },
 ]
 
 /** The simulated device's scripted bodies. Every one is labelled as simulated on screen. */
@@ -74,7 +74,9 @@ const CAPS: { key: keyof SimCaps; name: string }[] = [
 /** What the server's refusals mean, in plain words. */
 const SERVER_ERRORS: Record<string, string> = {
   'device-revoked': "This device is on the server's list of lost or stolen devices.",
-  'bad-signature': "The signature does not match this device's key: the verdict was changed after the device signed it.",
+  'bad-signature': "A signature does not match its device's key: a verdict was changed after the device signed it.",
+  'bad-devices': 'A strong check needs both devices to sign: the phone and the Pulse sensor.',
+  'same-device-twice': 'Both verdicts came from the same device. A strong check needs the phone and the Pulse sensor.',
   'too-fast': 'The answer came back faster than any real check can.',
   'challenge-expired': 'The challenge expired before the verdict arrived.',
   'bad-evidence': 'The counts sent are not ones a real check can give.',
@@ -152,6 +154,7 @@ export function Verify() {
   const [simProfile, setSimProfile] = useState<SimProfile>('living')
   const [simCaps, setSimCaps] = useState<SimCaps>({ ...DEFAULT_SIM_CAPS, camera: false })
   const [simTasks, setSimTasks] = useState(false)
+  const [simPhoneHeld, setSimPhoneHeld] = useState(true)
   const [contestant, setContestant] = useState<Contestant>('human')
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
   const [forge, setForge] = useState(false)
@@ -164,7 +167,9 @@ export function Verify() {
   const [phoneStatus, setPhoneStatus] = useState<PhoneStatus | null>(null)
   const [phoneQr, setPhoneQr] = useState('')
   const [phoneUrl, setPhoneUrl] = useState('')
-  const [device, setDevice] = useState<PulseDevice | null>(null)
+  // The strong check's two devices: step 1 the phone, step 2 the Pulse sensor (the ESP32 or the Pi).
+  const [phone, setPhone] = useState<PulseDevice | null>(null)
+  const [sensor, setSensor] = useState<PulseDevice | null>(null)
   const [deviceError, setDeviceError] = useState('')
   const [deviceUrl, setDeviceUrl] = useState(() => localStorage.getItem('pulse-device-url') ?? 'ws://raspberrypi.local:8765')
   const [preview, setPreview] = useState('')
@@ -201,12 +206,14 @@ export function Verify() {
   const s: Snapshot = holding ? { ...snap, phase: 'deciding', message: 'Checking the answer', verdict: null, server: null } : snap
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
+  // The device the screen speaks of: the phone while its step runs, the Pulse sensor otherwise.
+  const device = level !== 'strong' ? null : running && s.strongStep === 0 ? phone : sensor
 
   // Between checks the device keeps streaming: show whether its pulse sensor reads a heartbeat right
   // now, so a check is not started while the finger's pulse has faded. A hint only; it blocks nothing.
   const [devicePulse, setDevicePulse] = useState<PulseReading | null>(null)
   useEffect(() => {
-    if (!device || running || !device.hello.pulse || device.simulated) return
+    if (!sensor || running || !sensor.hello.pulse || sensor.simulated) return
     const series = new Series()
     let lastRead = 0
     let watching = true
@@ -223,14 +230,14 @@ export function Verify() {
     }
     // The device object is a live link, not React state to copy: its handlers are swapped in place (a check does the same).
     // oxlint-disable-next-line react/immutability
-    device.handlers = mine
+    sensor.handlers = mine
     return () => {
       // The handlers stay where they are until a check puts its own there: the link wraps whatever it
       // is given (watchForLoss), so these cannot be recognised and taken out again. They only go quiet.
       watching = false
       setDevicePulse(null)
     }
-  }, [device, running])
+  }, [sensor, running])
 
   // Which attacker recordings has the team put in public/attackers?
   useEffect(() => {
@@ -343,27 +350,31 @@ export function Verify() {
     }
   }, [pulseSource])
 
-  // Leaving the screen ends the run and lets go of the device.
-  const deviceRef = useRef<PulseDevice | null>(null)
+  // Leaving the screen ends the run and lets go of the devices.
+  const phoneRef = useRef<PulseDevice | null>(null)
+  const sensorRef = useRef<PulseDevice | null>(null)
   useEffect(() => {
-    deviceRef.current = device
-  }, [device])
+    phoneRef.current = phone
+    sensorRef.current = sensor
+  }, [phone, sensor])
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
       session.current?.stop()
-      void deviceRef.current?.close()
+      void phoneRef.current?.close()
+      void sensorRef.current?.close()
     }
   }, [])
 
-  // The Android phone does the check in the hand: no face, no camera on this laptop.
+  // The phone's step happens in the hand: the face is optional then.
   const onPhone = level === 'strong' && !!device && isAndroidEnclave(device.hello)
   // Then this laptop's camera does not look for the face: the device does, or no face is needed.
   const deviceSeesFace = level === 'strong' && !!device && (onPhone || !!device.hello.camera)
 
   // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
-  const needsFace = contestant === 'human' && !(level === 'strong' && (device?.hello.camera || onPhone))
+  // A strong check needs it for the Pulse sensor's step, unless that device has a camera of its own.
+  const needsFace = contestant === 'human' && !(level === 'strong' && sensor?.hello.camera)
   useEffect(() => {
     const el = video.current
     if (!needsFace || running || cameraError || !el) return
@@ -429,11 +440,11 @@ export function Verify() {
     const run = new CheckSession({
       level,
       contestant,
-      pulseSource: level === 'strong' && device?.hello.pulse ? 'device' : source,
+      pulseSource: level === 'strong' && sensor?.hello.pulse ? 'device' : source,
       video: video.current,
       tracker: tracker.current,
       phoneSeries: phoneSeries.current,
-      device,
+      devices: level === 'strong' && phone && sensor ? [phone, sensor] : [],
       forge,
       oldVerdict: resend ? signed : null,
       replay: contestant === 'replay' ? replay : null,
@@ -441,9 +452,9 @@ export function Verify() {
       ctx,
       onChange: (snapshot) => {
         setS(snapshot)
-        // An honest verdict the server accepted: what an eavesdropper would have recorded.
-        if (snapshot.phase === 'done' && snapshot.server?.ok && snapshot.deviceVerdict && !forge && !resend) {
-          setSigned({ pass: snapshot.deviceVerdict.pass, score: snapshot.deviceVerdict.score, sig: snapshot.deviceVerdict.sig })
+        // Honest verdicts the server accepted: what an eavesdropper would have recorded.
+        if (snapshot.phase === 'done' && snapshot.server?.ok && snapshot.stepVerdicts.length > 0 && !forge && !resend) {
+          setSigned(snapshot.stepVerdicts.map((v) => ({ deviceId: v.deviceId, pass: v.pass, score: v.score, sig: v.sig, ...(v.axes ? { axes: v.axes } : {}) })))
         }
         if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
           recorder.current.stop()
@@ -452,23 +463,31 @@ export function Verify() {
     })
     session.current = run
     await run.start()
-  }, [contestant, device, forge, level, pulseSource, replay, siteKey, ctx, resend, signed])
+  }, [contestant, phone, sensor, forge, level, pulseSource, replay, siteKey, ctx, resend, signed])
 
   const dropDevice = (gone: PulseDevice) => {
-    setDevice((d) => (d === gone ? null : d))
-    setPreview('')
-    setDeviceError('The Pulse device disconnected.')
+    const isPhone = isAndroidEnclave(gone.hello)
+    if (isPhone) setPhone((d) => (d === gone ? null : d))
+    else {
+      setSensor((d) => (d === gone ? null : d))
+      setPreview('')
+    }
+    setDeviceError(isPhone ? 'The phone disconnected.' : 'The Pulse sensor disconnected.')
     void gone.close()
   }
 
+  /** A device that answered goes to its step's place: the phone to step 1, any other to step 2. */
   const attach = (found: PulseDevice) => {
-    // Two links can answer at about the same moment (a board on USB and the phone): the first one stays.
-    if (deviceRef.current && deviceRef.current !== found) return void found.close()
-    deviceRef.current = found
+    const isPhone = isAndroidEnclave(found.hello)
+    const slot = isPhone ? phoneRef : sensorRef
+    // Two links can answer for the same place at about the same moment: the first one stays.
+    if (slot.current && slot.current !== found) return void found.close()
+    slot.current = found
     watchForLoss(found, () => dropDevice(found))
-    found.onPreview = setPreview
+    if (!isPhone) found.onPreview = setPreview
     setDeviceError('')
-    setDevice(found)
+    if (isPhone) setPhone(found)
+    else setSensor(found)
   }
 
   const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
@@ -491,7 +510,8 @@ export function Verify() {
     }
   }
 
-  const useSimulated = () => setDevice(simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks }))
+  const useSimulated = () => setSensor(simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks }))
+  const useSimulatedPhone = () => setPhone(simulatedDevice({ profile: simPhoneHeld ? 'living' : 'deepfake', caps: DEFAULT_SIM_CAPS, phone: true }))
 
   // Strong check: an Android phone plugged in by USB connects by itself. The dev server forwards its port
   // (vite.config.ts, androidLink) and says at /__android when one is there. Off once the phone is
@@ -502,7 +522,7 @@ export function Verify() {
     attachRef.current = attach
   })
   useEffect(() => {
-    if (!import.meta.env.DEV || level !== 'strong' || device || running || !autoPhone) return
+    if (!import.meta.env.DEV || level !== 'strong' || phone || running || !autoPhone) return
     let stopped = false
     let trying = false
     const look = async () => {
@@ -526,7 +546,7 @@ export function Verify() {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [level, device, running, autoPhone])
+  }, [level, phone, running, autoPhone])
 
   // Strong check: a board on a USB port connects by itself, as the phone does. A page may open only
   // the ports its user chose once ("Connect over USB"); the browser remembers them, and tells the page
@@ -540,7 +560,7 @@ export function Verify() {
   })
   const silentPorts = useRef(new WeakSet<object>())
   useEffect(() => {
-    if (!serialSupported || level !== 'strong' || device || running) return
+    if (!serialSupported || level !== 'strong' || sensor || running) return
     let stopped = false
     let trying = false
     const look = async () => {
@@ -586,9 +606,9 @@ export function Verify() {
       navigator.serial.removeEventListener('connect', plugged)
       window.clearInterval(timer)
     }
-  }, [level, device, running, autoUsb])
+  }, [level, sensor, running, autoUsb])
   // A board is plugged in but this page was never allowed to open a port: one press is needed, once.
-  const usbNeedsAllowing = level === 'strong' && !device && usb.plugged.length > 0 && usb.allowed === 0
+  const usbNeedsAllowing = level === 'strong' && !sensor && usb.plugged.length > 0 && usb.allowed === 0
 
   const saveReplay = () => {
     if (!session.current) return
@@ -601,18 +621,23 @@ export function Verify() {
     if (recording) download('replay.webm', recording)
   }
 
+  // A strong check is two steps and needs both devices: the phone, then the Pulse sensor.
   const blocked =
-    level === 'strong' && !device
+    level === 'strong' && !sensor
       ? usb.trying
         ? 'Connecting to the board on USB'
         : usbNeedsAllowing
           ? `A board is plugged in on ${usb.plugged.join(', ')}: allow it once`
-          : 'Connect the Pulse device first'
-      : contestant === 'replay' && !replay
-        ? 'No replay recorded yet'
-        : contestant === 'human' && cameraError && !device?.hello.camera && !onPhone
-          ? cameraError
-          : ''
+          : phone
+            ? 'Phone connected. Connect the Pulse sensor too'
+            : 'Connect the phone and the Pulse sensor first'
+      : level === 'strong' && !phone
+        ? 'Pulse sensor connected. Connect the phone too: plug it in by USB with the Pulse app open'
+        : contestant === 'replay' && !replay
+          ? 'No replay recorded yet'
+          : contestant === 'human' && cameraError && !(level === 'strong' && sensor?.hello.camera)
+            ? cameraError
+            : ''
 
   // Nothing else in the way: the face must be ready before the check can start.
   const faceHint = !blocked && !running && needsFace && !face.ready ? FACE_HINT[face.state] : ''
@@ -634,7 +659,7 @@ export function Verify() {
             title: 'Rejected by the server',
             sub:
               s.server?.error === 'bad-signature' && resend
-                ? 'That signature was made for an earlier check. Every check gets a new one-time code, so an old verdict is worth nothing.'
+                ? 'Those signatures were made for an earlier check. Every check gets a new one-time code, so an old verdict is worth nothing.'
                 : (SERVER_ERRORS[s.server?.error ?? ''] ?? `The server said: ${s.server?.error}`),
           }
         : siteRefused
@@ -749,10 +774,19 @@ export function Verify() {
               </span>
             )}
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
-            {level === 'strong' && device?.simulated && (
-              <span className="chip chip-warn">Simulated device{device.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}</span>
+            {level === 'strong' && phone && (
+              <span className={`chip ${phone.simulated ? 'chip-warn' : 'chip-ok'}`}>
+                1 · {phone.simulated ? `Simulated phone${simPhoneHeld ? '' : ': on a table'}` : `Android phone · ${sensorNames(phone.hello)}`}
+              </span>
             )}
-            {onPhone && <span className="chip chip-ok">Android phone · {sensorNames(device!.hello)}</span>}
+            {level === 'strong' && sensor && (
+              <span className={`chip ${sensor.simulated ? 'chip-warn' : 'chip-ok'}`}>
+                2 ·{' '}
+                {sensor.simulated
+                  ? `Simulated Pulse sensor${sensor.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}`
+                  : `Pulse sensor · ${sensor.hello.id}`}
+              </span>
+            )}
             {level === 'strong' && !running && devicePulse && (
               <span className={`chip ${devicePulse.present ? 'chip-ok' : 'chip-warn'}`}>
                 {devicePulse.present ? `Pulse sensor ready: ${Math.round(devicePulse.bpm)} beats per minute` : 'Pulse sensor: no steady pulse yet, wait'}
@@ -860,22 +894,27 @@ export function Verify() {
                   <li key={r}>{r}</li>
                 ))}
               </ul>
-              {forge && level === 'strong' && s.deviceVerdict && (
+              {forge && level === 'strong' && s.stepVerdicts.length > 0 && (
                 <p className="forge-note">
-                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99" with that
-                  signature.
+                  The devices signed {s.stepVerdicts.map((v) => `"${v.pass ? 'pass' : 'fail'}, score ${v.score}"`).join(' and ')}. The browser sent "pass, score
+                  99" for each, with those signatures.
                 </p>
               )}
             </div>
           ) : (
             <div className="headline">
+              {level === 'strong' && running && s.strongStep !== null && (
+                <span className="label step-label">
+                  Step {s.strongStep + 1} of 2 · {s.strongStep === 0 ? 'the phone' : 'the Pulse sensor'}
+                </span>
+              )}
               <h1>
                 {s.task
                   ? TASK_TEXT[s.task.kind]
                   : s.lookHere
                     ? 'Look at the dot'
                     : s.phase === 'idle' && level === 'strong'
-                      ? 'Strong check'
+                      ? 'Strong check, in two steps'
                       : s.phase === 'idle' && level === 'fast'
                         ? 'Fast check'
                         : onPhone && running
@@ -891,13 +930,11 @@ export function Verify() {
                     ? s.message
                     : s.phase === 'idle'
                       ? level === 'strong'
-                        ? onPhone
-                          ? PHONE_INTRO
-                          : STRONG_INTRO
+                        ? STRONG_INTRO
                         : level === 'fast'
                           ? FAST_INTRO
                           : QUICK_INTRO
-                      : onPhone && running
+                      : level === 'strong' && running && s.message
                         ? s.message
                         : head.sub}
               </p>
@@ -1006,10 +1043,17 @@ export function Verify() {
           stimuli={s.stimuli}
           deviceVerdict={s.deviceVerdict}
           physicalSensors={
-            level === 'strong' && device
-              ? [device.hello.ir && 'infrared camera', device.hello.gyro && 'motion sensor', onPhone && !device.hello.sim && 'magnetometer'].filter(
-                  (x): x is string => !!x,
-                )
+            level === 'strong'
+              ? [
+                  ...new Set(
+                    [
+                      sensor?.hello.ir && 'infrared camera',
+                      (sensor?.hello.gyro || phone?.hello.gyro) && 'motion sensor',
+                      phone && 'magnetometer',
+                      phone && 'vibration',
+                    ].filter((x): x is string => !!x),
+                  ),
+                ]
               : []
           }
         />
@@ -1078,24 +1122,72 @@ export function Verify() {
 
         {level === 'strong' && (
           <div className="field">
-            Pulse device
-            {device ? (
+            Step 1 · the phone
+            {phone ? (
               <div className="device-on">
                 <span>
-                  <strong>{device.hello.id}</strong> connected
+                  <strong>{phone.hello.id}</strong> connected
                   <span className="muted">
                     {' '}
-                    ({sensorNames(device.hello)})
+                    ({phone.simulated ? 'simulated' : sensorNames(phone.hello)})
                   </span>
                 </span>
                 <button
                   disabled={running}
                   onClick={() => {
                     // Disconnected by hand: the phone is not taken back on its own.
-                    if (isAndroidEnclave(device.hello)) setAutoPhone(false)
-                    if (device.link === 'usb') setAutoUsb(false)
-                    void device.close().then(() => {
-                      setDevice(null)
+                    if (!phone.simulated) setAutoPhone(false)
+                    void phone.close().then(() => setPhone(null))
+                  }}
+                >
+                  Disconnect
+                </button>
+              </div>
+            ) : (
+              <div className="device-connect">
+                <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
+                <span className="small muted">
+                  {import.meta.env.DEV ? (
+                    <>Plug the phone in by USB and open the Pulse app: on the Strong check it connects by itself.</>
+                  ) : (
+                    <>
+                      Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
+                    </>
+                  )}
+                </span>
+                {import.meta.env.DEV && (
+                  <div className="sim-box">
+                    <label className="check">
+                      <input type="checkbox" checked={simPhoneHeld} onChange={(e) => setSimPhoneHeld(e.target.checked)} />
+                      Held in a hand (untick: lying on a table)
+                    </label>
+                    <button onClick={useSimulatedPhone}>Use a simulated phone</button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {level === 'strong' && (
+          <div className="field">
+            Step 2 · the Pulse sensor
+            {sensor ? (
+              <div className="device-on">
+                <span>
+                  <strong>{sensor.hello.id}</strong> connected
+                  <span className="muted">
+                    {' '}
+                    ({sensorNames(sensor.hello)})
+                  </span>
+                </span>
+                <button
+                  disabled={running}
+                  onClick={() => {
+                    // Disconnected by hand: the board is not taken back on its own.
+                    if (sensor.link === 'usb') setAutoUsb(false)
+                    void sensor.close().then(() => {
+                      setSensor(null)
                       setPreview('')
                     })
                   }}
@@ -1125,20 +1217,10 @@ export function Verify() {
                   <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
                   <button onClick={() => void plugIn('network')}>Connect</button>
                 </div>
-                <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
-                <span className="small muted">
-                  {import.meta.env.DEV ? (
-                    <>Plug the phone in by USB and open the Pulse app: on the Strong check it connects by itself.</>
-                  ) : (
-                    <>
-                      Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
-                    </>
-                  )}
-                </span>
                 {import.meta.env.DEV && (
                   <div className="sim-box">
                     <label className="field">
-                      Simulated device
+                      Simulated Pulse sensor
                       <select value={simProfile} onChange={(e) => setSimProfile(e.target.value as SimProfile)}>
                         {PROFILES.map((p) => (
                           <option key={p.id} value={p.id}>
@@ -1148,7 +1230,7 @@ export function Verify() {
                       </select>
                     </label>
                     <span className="small muted">{PROFILES.find((p) => p.id === simProfile)?.note}</span>
-                    <div className="caps" role="group" aria-label="Sensors of the simulated device">
+                    <div className="caps" role="group" aria-label="Sensors of the simulated Pulse sensor">
                       {CAPS.map((c) => (
                         <label key={c.key} className="check">
                           <input type="checkbox" checked={simCaps[c.key]} onChange={() => setSimCaps((x) => ({ ...x, [c.key]: !x[c.key] }))} />
@@ -1160,7 +1242,7 @@ export function Verify() {
                         Gives the instructions itself, as the Pi
                       </label>
                     </div>
-                    <button onClick={useSimulated}>Use the simulated device</button>
+                    <button onClick={useSimulated}>Use the simulated Pulse sensor</button>
                   </div>
                 )}
               </div>
@@ -1181,7 +1263,7 @@ export function Verify() {
                 if (e.target.checked) setResend(false)
               }}
             />
-            Simulated attacker: change the device's verdict in the browser
+            Simulated attacker: change the devices' verdicts in the browser
           </label>
         )}
 
@@ -1196,7 +1278,7 @@ export function Verify() {
                 if (e.target.checked) setForge(false)
               }}
             />
-            Simulated attacker: send the last accepted verdict again
+            Simulated attacker: send the last accepted verdicts again
             {signed ? '' : ' (pass one check first)'}
           </label>
         )}
@@ -1261,12 +1343,10 @@ const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
 }
 const FAST_INTRO =
   'Face the camera and look at the dot under it. One surprise flash, a few seconds in, and only your reflex is judged. About 5 seconds. For low-risk pages.'
-const PHONE_INTRO =
-  'Hold the Android phone in your hand. It buzzes and listens to how your hand answers, then signs its verdict. Nothing it measures leaves the phone.'
 const QUICK_INTRO =
   'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
 const STRONG_INTRO =
-  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 25 seconds. The device reads your pulse and signs its verdict.'
+  'About a minute. First hold the Android phone: it buzzes, feels how your hand answers and checks for metal near it. Then rest a fingertip on the Pulse sensor and face the camera: it reads your pulse and feels the tremor of your hand. Each device signs its own verdict with its own key.'
 /** The three kinds of evidence, each with its state and, on hover, its line. */
 function AxesChips({ axes }: { axes: AxesSummary }) {
   return (

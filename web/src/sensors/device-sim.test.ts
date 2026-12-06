@@ -25,9 +25,24 @@ afterEach(() => {
   delete process.env.REVOKED_DEVICES
 })
 
+/** A verdict as the browser forwards it to the server. */
+const signature = (v: DeviceVerdict) => ({ deviceId: v.deviceId, pass: v.pass, score: v.score, axes: v.axes, sig: v.sig })
+
+/** The strong check's first step: a simulated phone held by a living hand, on the same challenge. */
+async function phoneStep(challenge: { nonce: string; ctx: string }, profile: SimProfile = 'living'): Promise<DeviceVerdict> {
+  const phone = simulatedDevice({ profile, caps: DEFAULT_SIM_CAPS, phone: true })
+  let done: (v: DeviceVerdict) => void
+  const signed = new Promise<DeviceVerdict>((resolve) => (done = resolve))
+  phone.handlers = { onVerdict: (v) => done(v) }
+  phone.start(challenge.nonce, challenge.ctx)
+  await vi.advanceTimersByTimeAsync(40_000)
+  return signed
+}
+
 async function check(profile: SimProfile, caps: Partial<SimCaps> = {}) {
   const device = simulatedDevice({ profile, caps: { ...DEFAULT_SIM_CAPS, ...caps } })
   const challenge = newChallenge({ siteKey: 'meridian-bank', ctx: CTX }, NOW)
+  const phone = await phoneStep(challenge)
   const samples = { t: [] as number[], p: [] as number[], m: [] as number[] }
   const stimuli: number[] = []
   const reactions: number[] = []
@@ -46,20 +61,9 @@ async function check(profile: SimProfile, caps: Partial<SimCaps> = {}) {
   device.start(challenge.nonce, challenge.ctx)
   await vi.advanceTimersByTimeAsync(40_000)
   const verdict = await signed
-  const answer = verify(
-    {
-      challenge,
-      level: 'strong',
-      deviceId: verdict.deviceId,
-      pass: verdict.pass,
-      score: verdict.score,
-      axes: verdict.axes,
-      sig: verdict.sig,
-    },
-    NOW + 11,
-  )
+  const answer = verify({ challenge, level: 'strong', devices: [signature(phone), signature(verdict)] }, NOW + 11)
   expect(vi.getTimerCount()).toBe(0)
-  return { device, challenge, verdict, answer, samples, stimuli, reactions }
+  return { device, challenge, phone, verdict, answer, samples, stimuli, reactions }
 }
 
 describe('Virtual Hardware Enclave', () => {
@@ -79,7 +83,7 @@ describe('Virtual Hardware Enclave', () => {
     expect(r.answer.ok).toBe(true)
     if (!r.answer.ok) return
     const site = siteVerify({ token: r.answer.token, expectedSiteKey: 'meridian-bank', expectedCtx: CTX }, NOW + 12)
-    expect(site).toMatchObject({ success: true, human: true, deviceId: 'pulse-sim-pi-01' })
+    expect(site).toMatchObject({ success: true, human: true, devices: ['pulse-sim-phone-01', 'pulse-sim-pi-01'] })
   })
 
   it('living: streams a readable pulse, a faster heart after the first stimulus and a flinch', async () => {
@@ -137,11 +141,8 @@ describe('Virtual Hardware Enclave', () => {
   })
 
   it('cannot be turned into a pass in the browser', async () => {
-    const { verdict, challenge } = await check('deepfake')
-    const forged = verify(
-      { challenge, level: 'strong', deviceId: verdict.deviceId, pass: true, score: 99, sig: verdict.sig },
-      NOW + 11,
-    )
+    const { phone, verdict, challenge } = await check('deepfake')
+    const forged = verify({ challenge, level: 'strong', devices: [signature(phone), { ...signature(verdict), pass: true, score: 99 }] }, NOW + 11)
     expect(forged).toEqual({ ok: false, error: 'bad-signature' })
   })
 
@@ -186,6 +187,19 @@ describe('Virtual Hardware Enclave', () => {
     const replay = await run('replay')
     expect(replay.pass).toBe(false)
     expect(replay.tasks?.some((t) => t.done)).toBe(false)
+  })
+
+  it('as the phone of step 1: no pulse sensor, passes on the hand reflex and the body in the hand; on a table it fails', async () => {
+    const phone = simulatedDevice({ profile: 'living', caps: DEFAULT_SIM_CAPS, phone: true })
+    expect(phone.hello).toMatchObject({ id: 'pulse-sim-phone-01', pulse: false, camera: false, gyro: true, sim: true })
+    expect(phone.hello.fw.startsWith('android-')).toBe(true)
+    const challenge = newChallenge({ siteKey: 'meridian-bank', ctx: CTX }, NOW)
+    const held = await phoneStep(challenge)
+    expect(held).toMatchObject({ deviceId: 'pulse-sim-phone-01', pass: true, bpm: 0 })
+    expect(held.axes).toMatchObject({ cardio: 'na', reflex: 'pass', physical: 'pass' })
+    const onTable = await phoneStep(challenge, 'deepfake')
+    expect(onTable.pass).toBe(false)
+    expect(onTable.axes?.physical).toBe('fail')
   })
 
   it('close() stops every timer and sends nothing more', async () => {

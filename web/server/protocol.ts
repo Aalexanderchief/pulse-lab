@@ -1,10 +1,10 @@
-// The protocol between the browser, the server and the devices (v0.2), shared by /api, /server and
+// The protocol between the browser, the server and the devices (v0.3), shared by /api, /server and
 // /src. No imports, so both TypeScript setups (the browser's and the functions') can use it as it is.
 // The device half is written down in device/PROTOCOL.md; change both together.
 
 /**
  * fast: one surprise flash, about 3 s, a reflex only. quick: the browser alone, instructions and
- * flashes with the pulse from the camera. strong: a device signs the verdict.
+ * flashes with the pulse from the camera. strong: two devices, the phone then the Pulse sensor, each sign.
  */
 export type Level = 'fast' | 'quick' | 'strong'
 
@@ -62,19 +62,27 @@ export interface Evidence {
   taskCount: number
 }
 
+/** One device's signed verdict, as the browser forwards it. */
+export interface DeviceSignature {
+  deviceId: string
+  pass: boolean
+  score: number
+  /** The device's signature over deviceMessage(). */
+  sig: string
+  /** As the device reported them. Not covered by the signature: they explain, pass and score decide. */
+  axes?: AxesSummary
+}
+
+/**
+ * A strong check is two steps on two devices, both on the same challenge (v0.3): first the phone
+ * (metal near the hand, and how it shakes in a hand when it vibrates), then the Pulse sensor (the
+ * pulse, and the gyroscope's tremor of a hand). Each signs with its own key; both must pass.
+ */
+export const STRONG_DEVICES = 2
+
 export type VerifyRequest =
   | { challenge: Challenge; level: 'fast' | 'quick'; evidence: Evidence }
-  | {
-      challenge: Challenge
-      level: 'strong'
-      deviceId: string
-      pass: boolean
-      score: number
-      /** The device's signature over deviceMessage(). */
-      sig: string
-      /** As the device reported them. Not covered by the signature: they explain, pass and score decide. */
-      axes?: AxesSummary
-    }
+  | { challenge: Challenge; level: 'strong'; devices: DeviceSignature[] }
 
 export type VerifyResult = { ok: true; token: string } | { ok: false; error: string }
 
@@ -85,7 +93,8 @@ export interface TokenPayload {
   nonce: string
   siteKey: string
   ctx: string
-  deviceId: string | null
+  /** Strong level: the devices that signed, in the order of the steps. Null for a browser check. */
+  devices: string[] | null
   axes: AxesSummary | null
   iat: number
   exp: number
@@ -106,6 +115,18 @@ export type SiteVerifyResult = ({ success: true; human: boolean } & Omit<TokenPa
 /** The exact text a device signs. The ESP32, the Raspberry Pi, the Android app and the simulated device build the same one. */
 export function deviceMessage(nonce: string, ctx: string, deviceId: string, pass: boolean, score: number): string {
   return `${nonce}|${ctx}|${deviceId}|${pass ? 1 : 0}|${score}`
+}
+
+const AXIS_RANK: Record<AxisState, number> = { pass: 3, warn: 2, fail: 1, na: 0 }
+
+/**
+ * The evidence of several devices together: each axis as the device that measured it best saw it
+ * (the phone has no pulse sensor, so the heart comes from the Pulse sensor). Notes are left out.
+ */
+export function mergeAxes(list: readonly AxesSummary[]): AxesSummary {
+  const best = <K extends 'cardio' | 'reflex' | 'physical'>(k: K): AxesSummary[K] =>
+    list.map((a) => a[k]).reduce((x, y) => (AXIS_RANK[y] > AXIS_RANK[x] ? y : x), 'na' as AxesSummary[K])
+  return { cardio: best('cardio'), reflex: best('reflex'), physical: best('physical'), stimulusLocked: list.some((a) => a.stimulusLocked) }
 }
 
 /** Flashes that must get a reaction at the quick level. */

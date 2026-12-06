@@ -111,4 +111,9 @@ export interface SimulatedDeviceOptions {
   caps: SimCaps
   /** Gives two face tasks itself, as the Raspberry Pi does. */
   tasks?: boolean
+  /**
+   * The phone of the strong check's first step, as the Android app: no pulse sensor and no camera; its
+   * motion sensor feels the hand, its magnetometer finds metal near it, its vibrator shakes it.
+   */
+  phone?: boolean
 }

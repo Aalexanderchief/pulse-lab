@@ -32,9 +32,11 @@ adb forward tcp:8765 tcp:8765      # again after every replug
 
 The server listens on the phone's loopback only, so nothing on the Wi-Fi can reach it.
 
-Then run the web app on the laptop (`cd web && npm run dev`), open its `http://localhost` address,
-choose the Strong check and connect to `ws://localhost:8765` ("Connect over the network", or the
-Android OS-Enclave button if your web build has it). An `https` page cannot use this link.
+Then run the web app on the laptop (`cd web && npm run dev`), open its `http://localhost` address
+and choose the Strong check: the phone connects by itself (the dev server forwards the port). The
+phone is the strong check's **step 1**; step 2 is the Pulse sensor (ESP32 or Pi), and the check
+starts only with both connected. Both sign the same challenge, each with its own key. An `https`
+page cannot use this link.
 
 Keep the app in the foreground with the screen on while you connect. The screen is held awake
 only while a check runs.

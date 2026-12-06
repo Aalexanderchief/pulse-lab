@@ -1,4 +1,4 @@
-import type { AxesSummary, Challenge, Level } from '../../server/protocol'
+import type { AxesSummary, Challenge, DeviceSignature, Level } from '../../server/protocol'
 import type { DeviceVerdict, PulseDevice } from '../sensors/device-types'
 import type { FaceTracker } from '../sensors/face'
 import type { Series } from '../sensors/series'
@@ -7,17 +7,13 @@ import type { Side } from '../signal/reactions'
 import type { TaskKind, TaskResult } from '../signal/tasks'
 import type { StimulusEvidence, Verdict } from '../signal/verdict'
 
-export type { AxesSummary, Challenge, Level } from '../../server/protocol'
+export type { AxesSummary, Challenge, DeviceSignature, Level } from '../../server/protocol'
 
 /** 'photo' is a still picture of whoever sits at the camera: a face with no pulse that never blinks. */
 export type Contestant = 'human' | 'fake' | 'replay' | 'photo'
 
-/** What a device signed in an earlier check: enough to try sending it again. */
-export interface SignedVerdict {
-  pass: boolean
-  score: number
-  sig: string
-}
+/** What both devices signed in an earlier check: enough to try sending it again. */
+export type SignedVerdict = DeviceSignature[]
 export type PulseSourceKind = 'face' | 'phone' | 'device'
 export type Phase = 'idle' | 'starting' | 'running' | 'deciding' | 'done' | 'error'
 
@@ -83,7 +79,11 @@ export interface Snapshot {
   /** Quick and fast levels, before a flash: look at the dot under the camera. */
   lookHere: boolean
   verdict: Verdict | null
-  /** Strong level: what the device signed, before anything in the browser touched it. */
+  /** Strong level: the step running now (0 the phone, 1 the Pulse sensor), or null outside one. */
+  strongStep: number | null
+  /** Strong level: what each device signed so far, in the order of the steps, before anything in the browser touched it. */
+  stepVerdicts: DeviceVerdict[]
+  /** Strong level: what the Pulse sensor (the last step) signed. */
   deviceVerdict: DeviceVerdict | null
   challenge: Challenge | null
   server: ServerAnswer | null
@@ -125,12 +125,13 @@ export interface SessionOptions {
   tracker: FaceTracker
   /** Filled by the phone link when pulseSource is 'phone'. */
   phoneSeries: Series | null
-  device: PulseDevice | null
-  /** Strong level demo: edit the device's verdict in the browser before sending it. */
+  /** Strong level: the devices of its steps, in order: the phone, then the Pulse sensor. Empty otherwise. */
+  devices: PulseDevice[]
+  /** Strong level demo: edit the devices' verdicts in the browser before sending them. */
   forge: boolean
   /**
-   * Strong level demo: an attacker who recorded an earlier accepted verdict sends it again in place
-   * of this check's. Its signature was made over the earlier check's one-time code, so it cannot fit.
+   * Strong level demo: an attacker who recorded an earlier accepted check sends its verdicts again in
+   * place of this one's. Their signatures were made over the earlier check's one-time code, so they cannot fit.
    */
   oldVerdict?: SignedVerdict | null
   replay: ReplayData | null
@@ -145,7 +146,7 @@ export function initialPipeline(): PipelineStep[] {
   return [
     { stage: 'challenge', label: '1. Challenge', status: 'idle', detail: 'nonce, site, context' },
     { stage: 'sensors', label: '2. Sensors', status: 'idle', detail: 'measured here' },
-    { stage: 'sign', label: '3. Device signs', status: 'idle', detail: 'its own key' },
+    { stage: 'sign', label: '3. Device signs', status: 'idle', detail: 'each with its own key' },
     { stage: 'verify', label: '4. Server', status: 'idle', detail: 'challenge, timing, signature' },
     { stage: 'siteverify', label: '5. Site', status: 'idle', detail: 'token, site, context' },
   ]
@@ -168,6 +169,8 @@ export const IDLE: Snapshot = {
   countdown: null,
   lookHere: false,
   verdict: null,
+  strongStep: null,
+  stepVerdicts: [],
   deviceVerdict: null,
   challenge: null,
   server: null,

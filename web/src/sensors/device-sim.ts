@@ -1,4 +1,4 @@
-// The simulated device: a stand-in for the Pi or the ESP32 with a scripted body in front of it.
+// The simulated device: a stand-in for the Pi, the ESP32 or the Android phone with a scripted body in front of it.
 // It streams the same messages, times the same 3 stimuli and signs the same HMAC as the hardware,
 // so the whole flow runs with no components on the desk. Only reachable in `npm run dev`, and
 // always labelled as simulated on screen. It signs with the dev key from .env.local, which the
@@ -55,10 +55,13 @@ async function sign(deviceId: string, message: string): Promise<string> {
 }
 
 export function simulatedDevice(options: SimulatedDeviceOptions): PulseDevice {
-  const { profile, tasks: withTasks = false } = options
-  const caps = { ...options.caps }
+  const { profile, phone = false } = options
+  const withTasks = !phone && !!options.tasks
+  // The phone has a motion sensor and nothing else that this simulation plays (its magnetometer and
+  // vibrator are the "body" below).
+  const caps = phone ? { camera: false, ir: false, pulse: false, gyro: true, leds: false } : { ...options.caps }
   const body = BODIES[profile]
-  const deviceId = profile === 'revoked' ? 'pulse-revoked-01' : 'pulse-sim-pi-01'
+  const deviceId = profile === 'revoked' ? 'pulse-revoked-01' : phone ? 'pulse-sim-phone-01' : 'pulse-sim-pi-01'
   const timers: ReturnType<typeof setTimeout>[] = []
   let sampler: ReturnType<typeof setInterval> | undefined
   /** Raised by every start and close, so a verdict still being signed for an old run is dropped. */
@@ -76,7 +79,8 @@ export function simulatedDevice(options: SimulatedDeviceOptions): PulseDevice {
   const device: PulseDevice = {
     hello: {
       id: deviceId,
-      fw: 'sim-0.2',
+      // "android-" is how the screen tells the phone: it then speaks of the phone in the hand.
+      fw: phone ? 'android-sim-0.3' : 'sim-0.2',
       pulse: caps.pulse,
       gyro: caps.gyro,
       touch: false,
@@ -184,11 +188,17 @@ export function simulatedDevice(options: SimulatedDeviceOptions): PulseDevice {
             reflex: !canSeeReaction
               ? 'No sensor that can see a reaction'
               : `Simulated: ${reactions} of ${stimuli.length} stimuli reacted${profile === 'replay' ? ' (blinks at the wrong moments)' : ''}`,
-            physical: {
-              pass: 'Simulated: living skin and micro-motion',
-              fail: 'Simulated: flat screen, no micro-motion',
-              na: 'No infrared or motion sensor attached',
-            }[physical],
+            physical: phone
+              ? {
+                  pass: 'Simulated: no metal near the hand, and the phone shook as it does in a hand when it vibrated',
+                  fail: 'Simulated: the phone lay still on a table when it vibrated',
+                  na: 'No motion sensor',
+                }[physical]
+              : {
+                  pass: 'Simulated: living skin and micro-motion',
+                  fail: 'Simulated: flat screen, no micro-motion',
+                  na: 'No infrared or motion sensor attached',
+                }[physical],
           },
         }
       }
@@ -212,15 +222,18 @@ export function simulatedDevice(options: SimulatedDeviceOptions): PulseDevice {
           const final = axes()
           const pass = quorum('strong', final, given.filter((t) => t.done).length, given.length)
           const startled = body.reacts && body.pulse === 'natural' && caps.pulse
-          const score = Math.round(
-            Math.min(
-              100,
-              (final.cardio === 'pass' ? 45 : final.cardio === 'warn' ? 15 : 0) +
-                (given.length ? (20 * reactions) / stimuli.length + (15 * given.filter((t) => t.done).length) / given.length : (35 * reactions) / stimuli.length) +
-                (final.physical === 'pass' ? 15 : 0) +
-                (startled ? 5 : 0),
-            ),
-          )
+          // The phone has no pulse to score: its points are the hand's reflex and the body in the hand.
+          const score = phone
+            ? Math.round(Math.min(100, (55 * reactions) / stimuli.length + (final.physical === 'pass' ? 40 : 0)))
+            : Math.round(
+                Math.min(
+                  100,
+                  (final.cardio === 'pass' ? 45 : final.cardio === 'warn' ? 15 : 0) +
+                    (given.length ? (20 * reactions) / stimuli.length + (15 * given.filter((t) => t.done).length) / given.length : (35 * reactions) / stimuli.length) +
+                    (final.physical === 'pass' ? 15 : 0) +
+                    (startled ? 5 : 0),
+                ),
+              )
           const bpm = !caps.pulse || body.pulse === 'none' ? 0 : body.pulse === 'paced' ? 60_000 / PACED_BEAT_MS : (60 * cycles) / (sampleAt / 1000)
           const sig = await sign(deviceId, deviceMessage(nonce, ctx, deviceId, pass, score))
           if (thisRun !== run) return

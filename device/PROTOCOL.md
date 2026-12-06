@@ -15,6 +15,17 @@ browser asks. The verdict also names the device and the transaction and reports 
 device on 0.1 is refused with `bad-signature`. The Android app (branch `v0.2-android-enclave`)
 speaks this version too.
 
+**Version 0.3 (2026-12-06) makes the strong check two steps on two devices.** Nothing changes on
+the devices: each still runs one check and signs it as below. The browser runs the phone first
+(step 1: metal near the hand on its magnetometer, and how it shakes in a hand when it vibrates),
+then the Pulse sensor (step 2, the ESP32 or the Pi: the pulse, and the gyroscope's tremor of a
+hand), both on the **same** `nonce` and `ctx`, and sends both verdicts to the server together:
+`{"challenge":{...},"level":"strong","devices":[<phone>,<sensor>]}`, each entry
+`{"deviceId","pass","score","sig","axes"}`. The server checks each signature with that device's
+own key and accepts only exactly two different devices; the check passes only when both signed a
+pass, its score is the lower of the two, and the token names both (`"devices":[...]`). One
+device alone is refused with `bad-devices`, the same device twice with `same-device-twice`.
+
 ## Browser to device
 
 | Message | Meaning |
@@ -68,7 +79,8 @@ speaks this version too.
      device (the setup before 0.2), and each device holds that same key.
    - The server refuses a device listed in `REVOKED_DEVICES`, and a verdict that comes back less
      than 10 s after its challenge was issued.
-4. The verdict must arrive within 60 s of `start`, or the browser gives up.
+4. The verdict must arrive within 60 s of `start`, or the browser gives up. In a strong check each
+   of the two steps gets its own 60 s; the challenge lives 120 s, enough for both.
 5. Lines that do not start with `{` are ignored by the browser, so boot messages are harmless.
 
 ## What "pass" means on the device

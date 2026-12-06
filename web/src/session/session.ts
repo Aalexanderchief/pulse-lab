@@ -1,6 +1,6 @@
 // One run of the check, from "Start" to the server's answer. Knows nothing about React:
 // the screen passes in its sensors and redraws whenever onChange fires.
-import type { AxesSummary, Challenge } from '../../server/protocol'
+import { mergeAxes, type AxesSummary, type Challenge, type DeviceSignature } from '../../server/protocol'
 import { API_BASE } from '../api'
 import { shortHash } from '../lib/ctx'
 import { CONFIG, LEVEL_STIMULI } from '../signal/config'
@@ -10,7 +10,7 @@ import { blinkOnsetsEyes, gazeShift, latencyAfter, outside, type Side } from '..
 import { skinPulse } from '../signal/skin'
 import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
 import { decide, pupilMeasured, pupilReason, quickEvidence, reacted, type StimulusEvidence } from '../signal/verdict'
-import type { DeviceHello, DeviceVerdict } from '../sensors/device-types'
+import type { DeviceHello, DeviceVerdict, PulseDevice } from '../sensors/device-types'
 import { EYE_PATCH_PX } from '../sensors/face'
 import { ClockMap, Series } from '../sensors/series'
 import { IDLE, initialPipeline, type ActiveTask, type NetEntry, type PipelineStage, type PipelineStep, type ReplayData, type ServerAnswer, type SessionOptions, type Snapshot } from './types'
@@ -21,6 +21,7 @@ export type {
   AxesSummary,
   Challenge,
   Contestant,
+  DeviceSignature,
   Level,
   NetEntry,
   Phase,
@@ -34,15 +35,28 @@ export type {
   Snapshot,
 } from './types'
 
-/** A strong check ends by itself when the device has not signed a verdict by then. */
+/** A strong check ends by itself when a step's device has not signed a verdict by then. */
 const DEVICE_TIMEOUT_MS = 60_000
-/** About how long the device takes to sign, for the progress ring only. */
+/** About how long one step's device takes to sign, for the progress ring only. */
 const STRONG_EXPECTED_MS = 24_000
+
+/** What the person is told for each step of a strong check, and what its reasons are headed with. */
+const STEP_NAME = ['Phone', 'Pulse sensor']
 const REQUEST_TIMEOUT_MS = 10_000
 
 /** The Android phone app: a phone held in the hand, with no pulse sensor. */
 export function isAndroidEnclave(hello: DeviceHello): boolean {
   return hello.fw?.startsWith('android-') === true
+}
+
+/** One step of a strong check once its device has signed: what it signed and what the screen made of it. */
+interface StepResult {
+  verdict: DeviceVerdict
+  deviceId: string
+  axes: AxesSummary
+  stimuli: StimulusEvidence[]
+  tasks: TaskResult[]
+  reasons: string[]
 }
 
 function randomBetween(min: number, max: number): number {
@@ -154,6 +168,9 @@ export class CheckSession {
   private frameCount = 0
   private lastFaceAt = 0
   private deviceDeadline = Infinity
+  /** Strong level: which device's step runs now, and what the finished steps signed. */
+  private stepIndex = 0
+  private steps: StepResult[] = []
   private raf = 0
   private stopped = false
   private audio: AudioContext | null = null
@@ -184,19 +201,24 @@ export class CheckSession {
     return this.o.pulseSource === 'phone' && this.o.phoneSeries ? this.o.phoneSeries : this.ownPulse
   }
 
+  /** Strong level: the device of the step running now. */
+  private get device(): PulseDevice | undefined {
+    return this.o.level === 'strong' ? this.o.devices[this.stepIndex] : undefined
+  }
+
   /** Strong level with a device that gives and judges the face tasks itself (the Raspberry Pi). */
   private get deviceGivesTasks(): boolean {
-    return this.o.level === 'strong' && !!this.o.device?.hello.tasks
+    return !!this.device?.hello.tasks
   }
 
   /** Strong level with a device that has its own camera: the laptop's camera is not the one that counts. */
   private get deviceSeesFace(): boolean {
-    return this.o.level === 'strong' && !!this.o.device?.hello.camera
+    return !!this.device?.hello.camera
   }
 
   /** Strong level on the Android phone: the check happens in the hand, and the prompts speak about the phone. */
   private get onPhone(): boolean {
-    return this.o.level === 'strong' && !!this.o.device && isAndroidEnclave(this.o.device.hello)
+    return !!this.device && isAndroidEnclave(this.device.hello)
   }
 
   /**
@@ -213,7 +235,9 @@ export class CheckSession {
       this.audio = new AudioContext()
       this.set({ phase: 'starting', message: 'Asking the server for a challenge' })
       await this.requestChallenge()
-      if (this.usesTracker) {
+      if (this.o.level === 'strong' && this.o.devices.length === 0) throw new Error('No Pulse device is connected')
+      // In a strong check the camera may be needed by a later step only.
+      if (this.usesTracker || (this.o.level === 'strong' && this.o.devices.some((d) => !d.hello.camera))) {
         this.set({ message: 'Loading the face tracker' })
         try {
           await this.o.tracker.init()
@@ -231,27 +255,63 @@ export class CheckSession {
         if (this.stopped) return
       }
       this.set({ countdown: null })
+      if (this.o.level === 'strong') return this.beginStep(0)
 
       this.startMs = performance.now()
       this.lastFaceAt = this.startMs
-      // When the device gives the tasks, the browser plans none and only shows what the device sends.
-      // The fast level is one flash and nothing else; the phone gives its own prompts.
-      // A device that sees the face but gives no tasks leaves the laptop nothing to judge them with.
-      if (!this.deviceGivesTasks && this.o.level !== 'fast' && this.usesTracker && !this.onPhone) this.planTasks()
-      const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
-      this.step('sensors', 'active', this.o.level === 'strong' ? 'the device is measuring' : 'camera and pulse, analysed here')
-      if (this.o.level === 'strong') this.startDevice()
-      else {
-        this.step('sign', 'skipped', 'no device: counts only')
-        this.planStimuli()
-      }
-      const message =
-        this.o.level === 'fast' ? 'Look at the dot' : this.onPhone ? 'Hold the phone still in your hand' : 'Reading your pulse'
-      this.set({ phase: 'running', message, taskTotal, lookHere: this.o.level === 'fast' })
+      // The fast level is one flash and nothing else.
+      if (this.o.level !== 'fast') this.planTasks()
+      this.step('sensors', 'active', 'camera and pulse, analysed here')
+      this.step('sign', 'skipped', 'no device: counts only')
+      this.planStimuli()
+      const message = this.o.level === 'fast' ? 'Look at the dot' : 'Reading your pulse'
+      this.set({ phase: 'running', message, taskTotal: this.taskPlan.length, lookHere: this.o.level === 'fast' })
       this.raf = requestAnimationFrame(this.loop)
     } catch (e) {
       this.fail(e)
     }
+  }
+
+  /**
+   * Strong level: starts step i on its device, with nothing carried over from the step before but the
+   * challenge (both devices sign the same one) and the camera's frames.
+   */
+  private beginStep(i: number): void {
+    this.stepIndex = i
+    this.startMs = performance.now()
+    this.lastFaceAt = this.startMs
+    this.taskPlan = []
+    this.nextTask = 0
+    this.judged = []
+    this.deviceTaskKinds = new Map()
+    this.ownPulse = new Series()
+    this.deviceClock = new ClockMap()
+    this.deviceReactions = new Map()
+    this.stimulusTimes = []
+    this.flashUntil = 0
+    // When the device gives the tasks, the browser plans none and only shows what the device sends.
+    // The phone gives its own prompts. A device that sees the face but gives no tasks leaves the laptop
+    // nothing to judge them with.
+    if (!this.deviceGivesTasks && this.usesTracker && !this.onPhone) this.planTasks()
+    const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
+    const total = this.o.devices.length
+    this.step('sensors', 'active', `step ${i + 1} of ${total}: the ${STEP_NAME[i]?.toLowerCase() ?? 'device'} is measuring`)
+    this.startDevice()
+    const message = this.onPhone ? 'Hold the phone still in your hand' : 'Rest a fingertip on the Pulse sensor'
+    this.set({
+      phase: 'running',
+      message,
+      strongStep: i,
+      taskTotal,
+      task: null,
+      tasks: [],
+      stimuli: [],
+      axes: null,
+      pulse: null,
+      flash: null,
+      lookHere: false,
+    })
+    this.raf = requestAnimationFrame(this.loop)
   }
 
   private async requestChallenge(): Promise<void> {
@@ -273,7 +333,7 @@ export class CheckSession {
     this.stopped = true
     cancelAnimationFrame(this.raf)
     if (this.audio && this.audio.state !== 'closed') void this.audio.close().catch(() => {})
-    if (this.o.device) this.o.device.handlers = {}
+    for (const d of this.o.devices) d.handlers = {}
   }
 
   /** The run as a file the replay attacker can play back. */
@@ -330,7 +390,7 @@ export class CheckSession {
   }
 
   private startDevice(): void {
-    const device = this.o.device
+    const device = this.device
     if (!device) throw new Error('No Pulse device is connected')
     device.handlers = {
       onSample: (deviceMs, pulse) => {
@@ -356,11 +416,11 @@ export class CheckSession {
       },
       onVerdict: (v) => {
         // A late verdict from an earlier check carries an earlier nonce.
-        if (v.nonce === this.challenge!.nonce) void this.finishStrong(v)
+        if (v.nonce === this.challenge!.nonce) void this.stepDone(v)
       },
-      onLost: () => this.fail(new Error('The Pulse device was unplugged')),
+      onLost: () => this.fail(new Error(`The ${STEP_NAME[this.stepIndex]?.toLowerCase() ?? 'Pulse device'} was unplugged`)),
     }
-    this.step('sign', 'active', `waiting for ${device.hello.id}`)
+    this.step('sign', 'active', `waiting for ${device.hello.id} (${this.stepIndex + 1} of ${this.o.devices.length})`)
     device.start(this.challenge!.nonce, this.challenge!.ctx)
     this.deviceDeadline = this.startMs + DEVICE_TIMEOUT_MS
   }
@@ -374,7 +434,7 @@ export class CheckSession {
     this.step('sensors', 'active', `flash ${count} of ${Math.max(count, this.o.level === 'strong' ? LEVEL_STIMULI.strong : this.plan.length)}`)
     // A device with its own side lamps is the flash. A white screen on top would light both sides
     // at once and leave nothing for the eyes to turn toward.
-    const ownLamps = !!this.o.device?.hello.lamps
+    const ownLamps = !!this.device?.hello.lamps
     this.set({
       flash: ownLamps ? null : side,
       message: this.onPhone ? 'Keep holding the phone' : ownLamps ? 'Keep looking at the camera' : 'Keep looking at the dot',
@@ -478,8 +538,11 @@ export class CheckSession {
     if (now - this.lastPulseAt > 400) {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
-      const total = this.o.level !== 'strong' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
-      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
+      const progress =
+        this.o.level !== 'strong'
+          ? Math.min(1, elapsed / (this.endMs - this.startMs))
+          : (this.stepIndex + Math.min(1, elapsed / STRONG_EXPECTED_MS)) / Math.max(1, this.o.devices.length)
+      this.set({ pulse: analysePulse(w.t, w.v), progress, framesAnalysed: this.frameCount })
     }
 
     if (this.o.level !== 'strong' && now >= this.endMs) {
@@ -487,7 +550,7 @@ export class CheckSession {
       return
     }
     if (now > this.deviceDeadline) {
-      this.fail(new Error('The Pulse device did not send a verdict'))
+      this.fail(new Error(`The ${STEP_NAME[this.stepIndex]?.toLowerCase() ?? 'device'} did not send a verdict`))
       return
     }
     this.raf = requestAnimationFrame(this.loop)
@@ -651,62 +714,23 @@ export class CheckSession {
     }
   }
 
-  private async finishStrong(v: DeviceVerdict): Promise<void> {
-    if (this.stopped || this.s.deviceVerdict) return
+  /**
+   * Strong level: the device of this step has signed. Its evidence is put aside, then the next step
+   * begins after a short "3, 2, 1" to change hands; after the last one both verdicts go to the server.
+   */
+  private async stepDone(v: DeviceVerdict): Promise<void> {
+    const i = this.stepIndex
+    if (this.stopped || this.steps[i]) return
     try {
       cancelAnimationFrame(this.raf)
-      if (this.o.device) this.o.device.handlers = {}
-      this.set({ phase: 'deciding', message: 'The device has signed its verdict', flash: null, progress: 1 })
+      this.deviceDeadline = Infinity
+      const device = this.device
+      if (device) device.handlers = {}
       const { reading, beats } = this.finalPulse()
-      const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
+      const stimuli = this.stimulusTimes.map((_, k) => this.evidenceFor(k, beats))
       const tasks = this.deviceTasks(v)
-      const done = tasks.filter((t) => t.done).length
       // A device before v0.2 sends no id in its verdict; its hello names it.
-      const deviceId = v.deviceId || this.o.device?.hello.id || 'unknown'
-      // "na" is not "no pulse": the phone never looks for a heartbeat.
-      const withoutPulse = v.pass && v.axes?.reflex === 'pass' && v.axes.physical === 'pass'
-      const reasons = [
-        v.axes?.cardio === 'na'
-          ? `Pulse: not measured by this device${withoutPulse ? ' (passed on reflex and the body in the hand)' : ''}`
-          : v.bpm > 0
-            ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute`
-            : 'Device found no pulse',
-        `Device saw ${v.reactions} of ${stimuli.length} reactions`,
-        `Signed by ${deviceId}`,
-      ]
-      if (v.axes?.physical === 'pass' && v.axes.notes?.physical) reasons.splice(2, 0, `Body: ${v.axes.notes.physical}`)
-      if (this.deviceGivesTasks) {
-        // The device judged them, and its signed pass and score include them.
-        if (tasks.length > 0) reasons.splice(2, 0, `Device saw ${done} of ${tasks.length} instructions followed`)
-      } else if (tasks.length > 0) {
-        // A device without a camera gives no tasks: they are checked here and are not part of the signature.
-        reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
-      }
-      if (v.held === false) {
-        reasons.unshift(
-          `The hand unit lay still (${v.tremor ?? 0} degrees a second in its stillest second), as on a table: no hand held it, so the pulse does not count`,
-        )
-      } else if (v.held === true) {
-        reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
-      }
-      if (v.looked !== undefined) {
-        reasons.push(
-          `Eyes turned toward the lit lamp on ${v.looked} flash${v.looked === 1 ? '' : 'es'} and away from it on ${v.lookedAway ?? 0} ` +
-            (v.gazeRequired ? '(required for a pass)' : '(reported; the eye direction is not required yet)'),
-        )
-      }
-      if (v.buzz !== undefined) {
-        reasons.push(
-          v.vibration
-            ? `Vibration test: the held unit shook at ${v.buzz} mg, as it does in a hand (low-trust evidence, 10 of the 100 points)`
-            : v.held === false
-              ? `Vibration test: ${v.buzz} mg, not counted because no hand held the unit`
-              : `Vibration test: the unit shook at only ${v.buzz} mg, less than it does in a hand (low-trust evidence, no points)`,
-        )
-      }
-      // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.
-      const pupil = pupilReason(stimuli)
-      if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)
+      const deviceId = v.deviceId || device?.hello.id || 'unknown'
       // A device before v0.2 reports no axes: they are read off its verdict.
       const axes: AxesSummary = v.axes ?? {
         cardio: v.bpm > 0 ? 'pass' : 'fail',
@@ -714,32 +738,126 @@ export class CheckSession {
         physical: v.held === true ? 'pass' : v.held === false ? 'fail' : 'na',
         stimulusLocked: v.reactions > 0,
       }
-      this.set({
-        pulse: reading,
-        stimuli,
-        tasks,
-        axes,
-        deviceVerdict: v,
-        verdict: { level: 'strong', pass: v.pass, score: v.score, reactions: v.reactions, axes, reasons },
-      })
-      this.step('sensors', 'done', `heart ${axes.cardio}, reflex ${axes.reflex}, body ${axes.physical}`)
-      this.step('sign', 'done', `${deviceId} signed ${v.pass ? 'pass' : 'fail'} ${v.score}, sig ${shortHash(v.sig, 8)}`)
-      // The forge switch plays an attacker who controls the browser: it rewrites the verdict
-      // but cannot produce the device's signature for the new one.
-      const old = this.o.oldVerdict
-      const sent = old ? { pass: old.pass, score: old.score } : this.o.forge ? { pass: true, score: 99 } : { pass: v.pass, score: v.score }
-      const answer = await this.submit({
-        challenge: this.challenge,
-        level: 'strong',
-        deviceId,
-        ...sent,
-        sig: old ? old.sig : v.sig,
-        ...(v.axes ? { axes: v.axes } : {}),
-      })
-      this.finish(answer)
+      this.steps[i] = { verdict: v, deviceId, axes, stimuli, tasks, reasons: this.stepReasons(v, deviceId, stimuli, tasks) }
+      const total = this.o.devices.length
+      const name = STEP_NAME[i] ?? 'Device'
+      this.step('sign', i + 1 < total ? 'active' : 'done', this.steps.map((st) => `${st.deviceId} signed ${st.verdict.pass ? 'pass' : 'fail'} ${st.verdict.score}, sig ${shortHash(st.verdict.sig, 8)}`).join('; '))
+      this.set({ pulse: reading, stimuli, tasks, axes, stepVerdicts: this.steps.map((st) => st.verdict), flash: null, task: null })
+      if (i + 1 < total) {
+        // Time to put the phone down and rest a fingertip on the Pulse sensor.
+        this.set({ message: `${name} signed. Next: rest a fingertip on the Pulse sensor` })
+        for (let n = CONFIG.countdownS; n > 0; n--) {
+          this.set({ countdown: n })
+          await new Promise((done) => setTimeout(done, 1_000))
+          if (this.stopped) return
+        }
+        this.set({ countdown: null })
+        this.beginStep(i + 1)
+        return
+      }
+      await this.finishStrong()
     } catch (e) {
       this.fail(e)
     }
+  }
+
+  /** One step's lines for the result, headed with its device ("Phone: ...", "Pulse sensor: ..."). */
+  private stepReasons(v: DeviceVerdict, deviceId: string, stimuli: StimulusEvidence[], tasks: TaskResult[]): string[] {
+    const done = tasks.filter((t) => t.done).length
+    // "na" is not "no pulse": the phone never looks for a heartbeat.
+    const withoutPulse = v.pass && v.axes?.reflex === 'pass' && v.axes.physical === 'pass'
+    const reasons = [
+      v.axes?.cardio === 'na'
+        ? `Pulse: not measured by this device${withoutPulse ? ' (passed on reflex and the body in the hand)' : ''}`
+        : v.bpm > 0
+          ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute`
+          : 'Device found no pulse',
+      `Device saw ${v.reactions} of ${stimuli.length} reactions`,
+      `Signed ${v.pass ? 'pass' : 'fail'}, score ${v.score}, by ${deviceId}`,
+    ]
+    if (v.axes?.physical === 'pass' && v.axes.notes?.physical) reasons.splice(2, 0, `Body: ${v.axes.notes.physical}`)
+    else if (v.axes?.physical === 'fail' && v.axes.notes?.physical) reasons.splice(2, 0, `No body: ${v.axes.notes.physical}`)
+    if (this.deviceGivesTasks) {
+      // The device judged them, and its signed pass and score include them.
+      if (tasks.length > 0) reasons.splice(2, 0, `Device saw ${done} of ${tasks.length} instructions followed`)
+    } else if (tasks.length > 0) {
+      // A device without a camera gives no tasks: they are checked here and are not part of the signature.
+      reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
+    }
+    if (v.held === false) {
+      reasons.unshift(
+        `The hand unit lay still (${v.tremor ?? 0} degrees a second in its stillest second), as on a table: no hand held it, so the pulse does not count`,
+      )
+    } else if (v.held === true) {
+      reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
+    }
+    if (v.looked !== undefined) {
+      reasons.push(
+        `Eyes turned toward the lit lamp on ${v.looked} flash${v.looked === 1 ? '' : 'es'} and away from it on ${v.lookedAway ?? 0} ` +
+          (v.gazeRequired ? '(required for a pass)' : '(reported; the eye direction is not required yet)'),
+      )
+    }
+    if (v.buzz !== undefined) {
+      reasons.push(
+        v.vibration
+          ? `Vibration test: the held unit shook at ${v.buzz} mg, as it does in a hand (low-trust evidence, 10 of the 100 points)`
+          : v.held === false
+            ? `Vibration test: ${v.buzz} mg, not counted because no hand held the unit`
+            : `Vibration test: the unit shook at only ${v.buzz} mg, less than it does in a hand (low-trust evidence, no points)`,
+      )
+    }
+    // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.
+    const pupil = pupilReason(stimuli)
+    if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)
+    const name = STEP_NAME[this.stepIndex]
+    return name && this.o.devices.length > 1 ? reasons.map((r) => `${name}: ${r}`) : reasons
+  }
+
+  /** Strong level: every step signed. Both verdicts go to the server together; it accepts only if both pass. */
+  private async finishStrong(): Promise<void> {
+    const steps = this.steps
+    const last = steps[steps.length - 1]
+    const pass = steps.every((st) => st.verdict.pass)
+    // The weaker step is what the check is worth, as the server counts it.
+    const score = Math.min(...steps.map((st) => st.verdict.score))
+    const axes = mergeAxes(steps.map((st) => st.axes))
+    const failed = steps.flatMap((st, k) => (st.verdict.pass ? [] : [STEP_NAME[k] ?? `Step ${k + 1}`]))
+    const headline =
+      steps.length > 1
+        ? failed.length
+          ? `Not passed: ${failed.join(' and ').toLowerCase()} step${failed.length > 1 ? 's' : ''} signed "fail"`
+          : `Both steps passed: ${steps.map((st) => st.deviceId).join(' and ')} each signed with its own key`
+        : null
+    this.set({
+      phase: 'deciding',
+      message: steps.length > 1 ? 'Both devices have signed' : 'The device has signed its verdict',
+      flash: null,
+      progress: 1,
+      strongStep: null,
+      stimuli: steps.flatMap((st) => st.stimuli),
+      tasks: steps.flatMap((st) => st.tasks),
+      axes,
+      deviceVerdict: last.verdict,
+      verdict: {
+        level: 'strong',
+        pass,
+        score,
+        reactions: steps.reduce((n, st) => n + st.verdict.reactions, 0),
+        axes,
+        reasons: [...(headline ? [headline] : []), ...steps.flatMap((st) => st.reasons)],
+      },
+    })
+    this.step('sensors', 'done', `heart ${axes.cardio}, reflex ${axes.reflex}, body ${axes.physical}`)
+    // The forge switch plays an attacker who controls the browser: it rewrites the verdicts but cannot
+    // produce the devices' signatures for the new ones. The resend switch sends an earlier check's.
+    const fresh: DeviceSignature[] = steps.map((st) => ({
+      deviceId: st.deviceId,
+      ...(this.o.forge ? { pass: true, score: 99 } : { pass: st.verdict.pass, score: st.verdict.score }),
+      sig: st.verdict.sig,
+      ...(st.verdict.axes ? { axes: st.verdict.axes } : {}),
+    }))
+    const answer = await this.submit({ challenge: this.challenge, level: 'strong', devices: this.o.oldVerdict ?? fresh })
+    this.finish(answer)
   }
 
   /** Strong level: the instructions as the device judged them, or as this browser judged them. */
@@ -814,7 +932,8 @@ export class CheckSession {
   private log(direction: NetEntry['direction'], url: string, body: string, data?: any): void {
     const fields: NonNullable<NetEntry['fields']> = {}
     for (const key of ['siteKey', 'ctx', 'deviceId', 'sig'] as const) {
-      const value = data?.[key] ?? data?.challenge?.[key]
+      const devices: { deviceId?: unknown; sig?: unknown }[] = Array.isArray(data?.devices) ? data.devices : []
+      const value = data?.[key] ?? data?.challenge?.[key] ?? (key === 'deviceId' || key === 'sig' ? devices.map((d) => d[key]).filter((x) => typeof x === 'string').join(', ') || undefined : undefined)
       if (typeof value === 'string') fields[key] = value
     }
     const entry: NetEntry = { direction, what: url.split('?')[0], url, body, bytes: new TextEncoder().encode(body).length }

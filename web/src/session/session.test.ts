@@ -12,7 +12,7 @@
 // crypto.getRandomValues (the session's draws) and Math.random (the simulated device) are seeded, so
 // every run is the same each time the suite runs.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { deviceMessage, quickDecision, type Evidence } from '../../server/protocol'
+import { deviceMessage, quickDecision, type DeviceSignature, type Evidence } from '../../server/protocol'
 import { CONFIG } from '../signal/config'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { TASK_NAME, type TaskKind } from '../signal/tasks'
@@ -24,6 +24,8 @@ import { Series } from '../sensors/series'
 /** Like the ESP32 (no camera of its own), or with tasks like the Pi. Sensor empty: no body at all. */
 const simulatedDevice = (alive: boolean, tasks = false) =>
   simulated({ profile: alive ? 'living' : 'deepfake', caps: { ...DEFAULT_SIM_CAPS, camera: false, ir: false }, tasks })
+/** The phone of the strong check's first step, held in a hand (or lying on a table). */
+const simulatedPhone = (held = true) => simulated({ profile: held ? 'living' : 'deepfake', caps: DEFAULT_SIM_CAPS, phone: true })
 
 import { CheckSession, type ActiveTask, type Level, type PulseSourceKind, type ReplayData, type SignedVerdict, type Snapshot } from './session'
 
@@ -277,7 +279,9 @@ interface RunOptions {
   pulseSource?: PulseSourceKind
   /** Default: a fresh Series fed with a live pulse when pulseSource is 'phone'. */
   phoneSeries?: Series | null
+  /** Strong level: the Pulse sensor of step 2. Step 1's phone is a simulated one held in a hand unless `phone` is given. */
   device?: PulseDevice | null
+  phone?: PulseDevice
   forge?: boolean
   oldVerdict?: SignedVerdict | null
   replay?: ReplayData | null
@@ -293,6 +297,8 @@ interface RunResult {
   shown: ActiveTask[]
   runningAt: number
   decidingAt: number
+  /** Strong level: when each step began running. */
+  stepAt: number[]
   /** When the "look at the dot" first showed. */
   lookHereAt: number
   /** How many times the screen flashed white. */
@@ -327,6 +333,8 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
   }
 
   const shown: ActiveTask[] = []
+  const stepAt: number[] = []
+  const phone = o.device && (o.level ?? 'quick') === 'strong' ? (o.phone ?? simulatedPhone()) : null
   let runningAt = NaN
   let decidingAt = NaN
   let lookHereAt = NaN
@@ -344,13 +352,14 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
     video: {} as HTMLVideoElement,
     tracker,
     phoneSeries,
-    device: o.device ?? null,
+    devices: phone && o.device ? [phone, o.device] : [],
     forge: o.forge ?? false,
     oldVerdict: o.oldVerdict ?? null,
     replay: o.replay ?? null,
     onChange: (s) => {
       const now = performance.now()
       if (s.phase === 'running' && Number.isNaN(runningAt)) runningAt = now
+      if (s.phase === 'running' && s.strongStep !== null && stepAt[s.strongStep] === undefined) stepAt[s.strongStep] = now
       if (s.phase === 'deciding' && Number.isNaN(decidingAt)) decidingAt = now
       if (s.lookHere && Number.isNaN(lookHereAt)) lookHereAt = now
       if (s.flash && !flashing) flashes++
@@ -368,8 +377,9 @@ async function runCheck(o: RunOptions): Promise<RunResult> {
     await started
   } finally {
     stopPulse()
+    await phone?.close()
   }
-  return { session, final: session.snapshot, shown, runningAt, decidingAt, lookHereAt, flashes, posts: server.posts, gets: server.gets(), beeps, face }
+  return { session, final: session.snapshot, shown, runningAt, decidingAt, stepAt, lookHereAt, flashes, posts: server.posts, gets: server.gets(), beeps, face }
 }
 
 async function hmacHex(key: string, message: string): Promise<string> {
@@ -598,121 +608,123 @@ describe('CheckSession, quick level', () => {
   })
 })
 
-// Real time passes too (the device signs with Web Crypto), and the countdown adds three seconds.
-describe('CheckSession, strong level with the simulated device', { timeout: 40_000 }, () => {
-  // The simulated device's own key, as the server derives it (server/core.ts deriveDeviceKey).
-  const key = async () =>
-    import.meta.env.VITE_DEV_DEVICE_MASTER_KEY ? hmacHex(import.meta.env.VITE_DEV_DEVICE_MASTER_KEY, 'pulse-sim-pi-01') : import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
-  const signed = async (pass: boolean, score: number) => hmacHex(await key(), deviceMessage(CHALLENGE.nonce, CHALLENGE.ctx, 'pulse-sim-pi-01', pass, score))
+// Real time passes too (the devices sign with Web Crypto), and each step has its "3, 2, 1".
+describe('CheckSession, strong level: the simulated phone, then the simulated Pulse sensor', { timeout: 90_000 }, () => {
+  // Each simulated device's own key, as the server derives it (server/core.ts deriveDeviceKey).
+  const key = async (id: string) =>
+    import.meta.env.VITE_DEV_DEVICE_MASTER_KEY ? hmacHex(import.meta.env.VITE_DEV_DEVICE_MASTER_KEY, id) : import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
+  const signed = async (id: string, pass: boolean, score: number) => hmacHex(await key(id), deviceMessage(CHALLENGE.nonce, CHALLENGE.ctx, id, pass, score))
+  const STRONG_MS = 75_000
+  /** The devices' signed verdicts in a strong check's request, as it was sent. */
+  const sent = (r: RunResult): DeviceSignature[] => r.posts[0].body.devices as DeviceSignature[]
+  const KEYS = ['axes', 'deviceId', 'pass', 'score', 'sig']
 
-  it("forwards the device's signed verdict unchanged", async () => {
+  it("runs the phone, then the Pulse sensor, and forwards both devices' signed verdicts unchanged", async () => {
     const device = simulatedDevice(true)
-    const r = await runCheck({ seed: 4, level: 'strong', device, pulseSource: 'device', realYield: true, maxMs: 45_000 })
+    const r = await runCheck({ seed: 4, level: 'strong', device, pulseSource: 'device', realYield: true, maxMs: STRONG_MS })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
-    expect(s.deviceVerdict).not.toBeNull()
-    expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
-    expect(r.beeps).toBe(CONFIG.stimulusCount)
+    expect(s.stepVerdicts.map((v) => v.deviceId)).toEqual(['pulse-sim-phone-01', 'pulse-sim-pi-01'])
+    expect(s.deviceVerdict).toBe(s.stepVerdicts[1])
+    // Three surprises in each step; the instructions in the Pulse sensor's step only (the phone gives its own prompts).
+    expect(s.stimuli).toHaveLength(2 * CONFIG.stimulusCount)
+    expect(r.beeps).toBe(2 * CONFIG.stimulusCount)
     expect(s.tasks).toHaveLength(CONFIG.taskCount)
     expect(s.tasks.every((t) => t.done)).toBe(true)
     expect(s.verdict?.pass).toBe(true)
-    expect(s.verdict?.score).toBe(s.deviceVerdict!.score)
+    expect(s.verdict?.score).toBe(Math.min(...s.stepVerdicts.map((v) => v.score)))
+    // The heart from the Pulse sensor, though the phone has none.
+    expect(s.verdict?.axes).toMatchObject({ cardio: 'pass', reflex: 'pass', physical: 'pass' })
+    const reasons = s.verdict!.reasons.join(' | ')
+    expect(reasons).toContain('Both steps passed')
+    expect(reasons).toContain('Phone: Pulse: not measured by this device')
+    expect(reasons).toContain('Pulse sensor: Device read a pulse')
+
+    // The sensor's step began after the phone signed, and after its own "3, 2, 1".
+    expect(r.stepAt[1] - r.stepAt[0]).toBeGreaterThanOrEqual(CONFIG.baselineMs + CONFIG.tailMs + CONFIG.countdownS * 1_000)
 
     expect(r.posts).toHaveLength(1)
     const { body } = r.posts[0]
-    expect(Object.keys(body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
-    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', deviceId: 'pulse-sim-pi-01', pass: true, score: s.deviceVerdict!.score, sig: s.deviceVerdict!.sig })
-    expect(body.sig).toBe(await signed(true, s.deviceVerdict!.score))
-    // The check ended when the device signed: baseline + tail after the start.
-    expect(r.decidingAt - r.runningAt).toBeGreaterThanOrEqual(CONFIG.baselineMs + CONFIG.tailMs)
+    expect(Object.keys(body).sort()).toEqual(['challenge', 'devices', 'level'])
+    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong' })
+    expect(sent(r)).toHaveLength(2)
+    for (const [i, v] of s.stepVerdicts.entries()) {
+      expect(Object.keys(sent(r)[i]).sort()).toEqual(KEYS)
+      expect(sent(r)[i]).toMatchObject({ deviceId: v.deviceId, pass: v.pass, score: v.score, sig: v.sig })
+      expect(sent(r)[i].sig).toBe(await signed(v.deviceId, v.pass, v.score))
+    }
     expect(device.handlers).toEqual({})
     await device.close()
   })
 
-  it('with forge on, sends pass true and score 99 under the signature of what the device really signed', async () => {
+  it('is not human when the phone lay on a table, though the Pulse sensor passed', async () => {
+    const device = simulatedDevice(true)
+    const r = await runCheck({ seed: 5, level: 'strong', device, phone: simulatedPhone(false), pulseSource: 'device', realYield: true, maxMs: STRONG_MS })
+    const s = r.final
+    expect(s.phase, s.message).toBe('done')
+    expect(s.stepVerdicts.map((v) => v.pass)).toEqual([false, true])
+    expect(s.verdict?.pass).toBe(false)
+    expect(s.verdict?.reasons[0]).toContain('phone step')
+    expect(sent(r).map((d) => d.pass)).toEqual([false, true])
+    await device.close()
+  })
+
+  it('with forge on, sends pass true and score 99 for both under the signatures of what they really signed', async () => {
     const device = simulatedDevice(false) // sensor empty: the device signs a failed verdict
-    const r = await runCheck({
-      seed: 6,
-      level: 'strong',
-      device,
-      pulseSource: 'device',
-      forge: true,
-      realYield: true,
-      maxMs: 45_000,
-    })
+    const r = await runCheck({ seed: 6, level: 'strong', device, pulseSource: 'device', forge: true, realYield: true, maxMs: STRONG_MS })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
     expect(s.deviceVerdict).toMatchObject({ nonce: CHALLENGE.nonce, pass: false, score: 0 })
-    // The screen still shows what the device decided ...
+    // The screen still shows what the devices decided ...
     expect(s.verdict?.pass).toBe(false)
-    // ... while the browser sends the forged one with the device's real signature.
-    const { body } = r.posts[0]
-    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', pass: true, score: 99, sig: s.deviceVerdict!.sig })
-    expect(body.sig).toBe(await signed(false, 0))
-    expect(body.sig).not.toBe(await signed(true, 99))
+    // ... while the browser sends the forged ones with the devices' real signatures.
+    const sensor = sent(r)[1]
+    expect(sensor).toMatchObject({ deviceId: 'pulse-sim-pi-01', pass: true, score: 99, sig: s.deviceVerdict!.sig })
+    expect(sensor.sig).toBe(await signed('pulse-sim-pi-01', false, 0))
+    expect(sensor.sig).not.toBe(await signed('pulse-sim-pi-01', true, 99))
+    expect(sent(r)[0]).toMatchObject({ pass: true, score: 99 })
     await device.close()
   })
 
-  it('ignores instructions for the verdict: the device decides alone (tasks are not signed)', async () => {
+  it('ignores instructions for the verdict: the devices decide alone (tasks are not signed)', async () => {
     const device = simulatedDevice(true)
-    const r = await runCheck({
-      seed: 8,
-      level: 'strong',
-      device,
-      pulseSource: 'device',
-      behaviour: person({ ignore: [0, 1] }),
-      realYield: true,
-      maxMs: 45_000,
-    })
+    const r = await runCheck({ seed: 8, level: 'strong', device, pulseSource: 'device', behaviour: person({ ignore: [0, 1] }), realYield: true, maxMs: STRONG_MS })
     expect(r.final.tasks.every((t) => !t.done)).toBe(true)
     expect(r.final.verdict?.pass).toBe(true)
     expect(r.final.verdict?.reasons.join(' ')).toContain('Followed 0 of 2 instructions (checked on this laptop, not signed)')
-    expect(r.posts[0].body.pass).toBe(true)
+    expect(sent(r).every((d) => d.pass)).toBe(true)
     await device.close()
   })
 
-  it("with an old verdict to send again, posts that one under this check's challenge (the server refuses it: core.test.ts)", async () => {
+  it("with an old check's verdicts to send again, posts those under this check's challenge (the server refuses them: core.test.ts)", async () => {
     const device = simulatedDevice(true)
-    const old = { pass: true, score: 97, sig: 'ab'.repeat(32) } // signed for some earlier check's code
-    const r = await runCheck({
-      seed: 12,
-      level: 'strong',
-      device,
-      pulseSource: 'device',
-      oldVerdict: old,
-      realYield: true,
-      maxMs: 30_000,
-    })
+    const old: SignedVerdict = [
+      { deviceId: 'pulse-sim-phone-01', pass: true, score: 95, sig: 'cd'.repeat(32) },
+      { deviceId: 'pulse-sim-pi-01', pass: true, score: 97, sig: 'ab'.repeat(32) },
+    ] // signed for some earlier check's code
+    const r = await runCheck({ seed: 12, level: 'strong', device, pulseSource: 'device', oldVerdict: old, realYield: true, maxMs: STRONG_MS })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
     const { body } = r.posts[0]
-    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', pass: true, score: 97, sig: old.sig })
-    expect(body.sig).not.toBe(s.deviceVerdict!.sig)
-    expect(Object.keys(body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
+    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', devices: old })
+    expect(sent(r)[1].sig).not.toBe(s.deviceVerdict!.sig)
     await device.close()
   })
 
-  it('with a device that has its own side lamps, never flashes the screen but still records and beeps', async () => {
+  it('with a Pulse sensor that has its own side lamps, never flashes the screen in its step but still records and beeps', async () => {
     const device = simulatedDevice(true, true)
     device.hello.lamps = true
-    const r = await runCheck({
-      seed: 11,
-      level: 'strong',
-      device,
-      pulseSource: 'device',
-      behaviour: person(),
-      realYield: true,
-      maxMs: 30_000,
-    })
+    const r = await runCheck({ seed: 11, level: 'strong', device, pulseSource: 'device', behaviour: person(), realYield: true, maxMs: STRONG_MS })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
-    expect(r.flashes).toBe(0)
-    expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
-    expect(r.beeps).toBeGreaterThanOrEqual(CONFIG.stimulusCount)
+    // The phone has no lamps: the screen is the flash in its step only.
+    expect(r.flashes).toBe(CONFIG.stimulusCount)
+    expect(s.stimuli).toHaveLength(2 * CONFIG.stimulusCount)
+    expect(r.beeps).toBeGreaterThanOrEqual(2 * CONFIG.stimulusCount)
     await device.close()
   })
 
-  it('with a device that gives the tasks (the Pi), shows its tasks and judges none here', async () => {
+  it('with a Pulse sensor that gives the tasks (the Pi), shows its tasks and judges none here', async () => {
     const device = simulatedDevice(true, true)
     const r = await runCheck({
       seed: 9,
@@ -721,7 +733,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 40_0
       pulseSource: 'device',
       behaviour: person({ ignore: [0, 1] }), // the device judges, so what this face does not matter
       realYield: true,
-      maxMs: 45_000,
+      maxMs: STRONG_MS,
     })
     const s = r.final
     expect(s.phase, s.message).toBe('done')
@@ -731,12 +743,11 @@ describe('CheckSession, strong level with the simulated device', { timeout: 40_0
     expect(s.tasks.every((t) => t.done)).toBe(true)
     expect(s.verdict?.reasons.join(' ')).toContain('Device saw 2 of 2 instructions followed')
     expect(s.verdict?.reasons.join(' ')).not.toContain('checked on this laptop')
-    expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
-    expect(r.flashes).toBe(CONFIG.stimulusCount) // no lamps of its own, so the screen is the flash
-    // The surprise came after the last task window, as on the Pi.
+    expect(s.stimuli).toHaveLength(2 * CONFIG.stimulusCount)
+    expect(r.flashes).toBe(2 * CONFIG.stimulusCount) // no lamps of its own, so the screen is the flash
+    // The sensor's first surprise came after its last task window, as on the Pi.
     const lastTaskEnd = CONFIG.taskFirstMs + CONFIG.taskCount * (CONFIG.taskWindowMs + CONFIG.taskGapMs) - CONFIG.taskGapMs
-    expect(s.stimuli[0].atMs - r.runningAt).toBeGreaterThanOrEqual(lastTaskEnd + CONFIG.flashAfterTasksMinMs - 50)
-    expect(Object.keys(r.posts[0].body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
+    expect(s.stimuli[CONFIG.stimulusCount].atMs - r.stepAt[1]).toBeGreaterThanOrEqual(lastTaskEnd + CONFIG.flashAfterTasksMinMs - 50)
     await device.close()
   })
 })

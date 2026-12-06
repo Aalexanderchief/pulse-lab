@@ -3,11 +3,14 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   deviceMessage,
+  mergeAxes,
   QUICK_MIN_STIMULI,
   QUICK_MIN_TASKS,
   quickDecision,
+  STRONG_DEVICES,
   type AxesSummary,
   type Challenge,
+  type DeviceSignature,
   type Evidence,
   type Level,
   type SiteVerifyRequest,
@@ -18,9 +21,9 @@ import {
 } from './protocol.js'
 
 export { deviceMessage } from './protocol.js'
-export type { AxesSummary, Challenge, Evidence, Level, SiteVerifyRequest, SiteVerifyResult, TokenPayload, VerifyRequest, VerifyResult } from './protocol.js'
+export type { AxesSummary, Challenge, DeviceSignature, Evidence, Level, SiteVerifyRequest, SiteVerifyResult, TokenPayload, VerifyRequest, VerifyResult } from './protocol.js'
 
-// A strong check waits up to 60 s for the device, after the challenge and the countdown.
+// A strong check waits up to 60 s for each of its two devices, after the challenge and the countdown.
 export const CHALLENGE_TTL_S = 120
 export const TOKEN_TTL_S = 60
 /** No real check is shorter than this (fast takes about 3 s, quick about 20 s, strong longer): a script answering at once is refused. */
@@ -136,6 +139,17 @@ function validEvidence(e: unknown, level: 'fast' | 'quick'): Evidence | null {
   }
 }
 
+/** What is wrong with one device's signed verdict for this challenge, or null. */
+function deviceProblem(d: DeviceSignature, c: Challenge): string | null {
+  if (!d || typeof d !== 'object' || !isSafeId(d.deviceId)) return 'bad-device-id'
+  if (isDeviceRevoked(d.deviceId)) return 'device-revoked'
+  if (typeof d.pass !== 'boolean' || !Number.isInteger(d.score) || d.score < 0 || d.score > 100) return 'bad-verdict'
+  if (d.axes !== undefined && !validAxes(d.axes)) return 'bad-axes'
+  const expected = hmacHex(deriveDeviceKey(d.deviceId), deviceMessage(c.nonce, c.ctx, d.deviceId, d.pass, d.score))
+  if (typeof d.sig !== 'string' || !same(d.sig.toLowerCase(), expected)) return 'bad-signature'
+  return null
+}
+
 export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
   const problem = challengeProblem(body?.challenge, now)
   if (problem) return { ok: false, error: problem }
@@ -145,21 +159,27 @@ export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
 
   let pass: boolean
   let score: number
-  let deviceId: string | null = null
+  let devices: string[] | null = null
   let axes: AxesSummary | null = null
 
   if (body.level === 'strong') {
-    if (!isSafeId(body.deviceId)) return { ok: false, error: 'bad-device-id' }
-    if (isDeviceRevoked(body.deviceId)) return { ok: false, error: 'device-revoked' }
-    if (typeof body.pass !== 'boolean' || !Number.isInteger(body.score) || body.score < 0 || body.score > 100) {
-      return { ok: false, error: 'bad-verdict' }
+    // Two steps, two devices, one challenge: the phone, then the Pulse sensor. Both must sign it.
+    const list: unknown = (body as { devices?: unknown }).devices
+    if (!Array.isArray(list) || list.length !== STRONG_DEVICES) return { ok: false, error: 'bad-devices' }
+    const ids = new Set<string>()
+    for (const d of list as DeviceSignature[]) {
+      const problem = deviceProblem(d, body.challenge)
+      if (problem) return { ok: false, error: problem }
+      if (ids.has(d.deviceId)) return { ok: false, error: 'same-device-twice' }
+      ids.add(d.deviceId)
     }
-    if (body.axes !== undefined && !validAxes(body.axes)) return { ok: false, error: 'bad-axes' }
-    const expected = hmacHex(deriveDeviceKey(body.deviceId), deviceMessage(body.challenge.nonce, body.challenge.ctx, body.deviceId, body.pass, body.score))
-    if (typeof body.sig !== 'string' || !same(body.sig.toLowerCase(), expected)) return { ok: false, error: 'bad-signature' }
-    ;({ pass, score } = body)
-    deviceId = body.deviceId
-    axes = body.axes ?? null
+    const signed = list as DeviceSignature[]
+    pass = signed.every((d) => d.pass)
+    // The weaker step is what the check is worth.
+    score = Math.min(...signed.map((d) => d.score))
+    devices = signed.map((d) => d.deviceId)
+    const reported = signed.map((d) => d.axes).filter((a): a is AxesSummary => !!a)
+    axes = reported.length ? mergeAxes(reported) : null
   } else {
     const evidence = validEvidence(body.evidence, body.level)
     if (!evidence) return { ok: false, error: 'bad-evidence' }
@@ -174,7 +194,7 @@ export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
     nonce: body.challenge.nonce,
     siteKey: body.challenge.siteKey,
     ctx: body.challenge.ctx,
-    deviceId,
+    devices,
     axes,
     iat: now,
     exp: now + TOKEN_TTL_S,
