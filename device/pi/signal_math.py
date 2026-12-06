@@ -166,6 +166,12 @@ CONTACT_MIN_BEATS = 6
 CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
 CONTACT_MIN_WAVE = 4.0  # sensor counts; a smaller wave is the sensor's own noise
 CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
+# How fast the sensor's resting level is followed, per step: in about a third of a second. At 0.01
+# (a full second) a level that drifts, as it does for a while after the finger settles, left the
+# wave riding above zero, the detector never re-armed, and beats were missed: on a clean pulse at
+# 5 V it found 25 beats of 39. Over the 23 recordings of 2026-12-06, 0.03 reads a pulse in 144 of
+# 148 windows that have one (125 before) and still in none of the 16 recordings that do not.
+CONTACT_BASELINE = 0.03
 CONTACT_MIN_REPEAT = 0.4  # how alike the wave must be to itself one beat later (1 = the same)
 CONTACT_SHORT_RUN_REPEAT = 0.6  # a run of only six beats is little to go on, so it must be cleaner
 
@@ -193,7 +199,7 @@ def _contact_detect(t_ms, v) -> tuple[list[float], list[float]]:
         for _ in range(steps):
             if slow == 0.0:
                 slow = raw
-            slow += 0.01 * (raw - slow)
+            slow += CONTACT_BASELINE * (raw - slow)
             smooth += 0.12 * ((raw - slow) - smooth)
             size = max(size * 0.995, abs(smooth))
             if not above and smooth > max(0.4 * size, CONTACT_MIN_WAVE) and t - last > 330:

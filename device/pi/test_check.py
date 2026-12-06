@@ -457,15 +457,21 @@ def test_noise_that_fires_the_detector_at_an_even_pace_is_not_a_pulse():
         assert reading.present is False, (end_ms, reading.bpm)
         reasons.add(reading.reason)
     assert "The wave does not repeat from beat to beat" in reasons
-    # Made-up noise of the same kind is refused as well, and a real pulse repeats and says how well.
-    for seed in range(12):
+    # Made-up noise several times stronger than the sensor's own. Noise through any filter looks a
+    # little periodic, so this cannot be "never": measured over 1500 windows it was about 1 in 1000.
+    # Here: at most 2 of 260 windows.
+    accepted = 0
+    for seed in range(20):
         rand = random.Random(seed)
         level, noisy = 0.0, []
         for _ in range(1200):
             level += 0.25 * (rand.gauss(0, 30) - level)
             noisy.append(1840 + level + rand.gauss(0, 5))
-        assert sm.contact_pulse([20.0 * i for i in range(1200)], noisy).present is False, seed
-    assert sm.contact_pulse(*contact_wave()).snr > 0.6
+        times = [20.0 * i for i in range(1200)]
+        for end in range(600, 1201, 50):  # every second from 12 s to 24 s
+            accepted += sm.contact_pulse(times[:end], noisy[:end]).present
+    assert accepted <= 2, accepted
+    assert sm.contact_pulse(*contact_wave()).snr > 0.6  # a real pulse repeats, and says how well
 
 
 def test_with_a_hand_unit_the_screen_is_sent_the_sensors_wave_not_the_faces_colour():
