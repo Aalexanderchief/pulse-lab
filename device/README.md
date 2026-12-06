@@ -228,8 +228,10 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   - **With a hand unit the screen is sent the sensor's wave**, during a check and between checks,
     so the wave, the number and the "Pulse sensor ready" chip are the real sensor. Before, the
     Pi sent the face's colour from a camera at 8 frames a second, and the screen showed "159".
-  - **Each flash is two short blinks of the lamp** (0.15 s on, 0.2 s off, 0.15 s on): one alone was
-    easy to miss. The reaction is still timed from the first.
+  - **Every flash lights both lamps together**, once, for 0.18 s (the team's choice: one small lamp
+    was easy to miss). With both lit there is no side to look toward, so the eye-direction rule
+    is off and a reaction is a blink or a hand flinch. `--one-side` brings back the single lamp on
+    a random side, with the eyes turning toward it counted (and `--require-gaze` to demand it).
   - Not yet seen: a clean pulse through the Pi (every recording there was irregular or flat), a
     check through the browser against the Pi, and a pass.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors

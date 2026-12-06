@@ -199,8 +199,12 @@ class SensorHub(threading.Thread):
 class Lights:
     """Optional: the device's own left and right lamps and a buzzer on GPIO pins (--gpio)."""
 
-    def __init__(self, left: int, right: int, buzzer: int):
+    def __init__(self, left: int, right: int, buzzer: int, both: bool = True):
         from gpiozero import LED, Buzzer  # only on the Pi
+
+        # both: every flash lights the two lamps together (the team's choice on 2026-12-06: one
+        # small lamp was easy to miss). Otherwise only the lamp on the side the check picked.
+        self.both = both
 
         # One pin for both sides (--gpio 17,17,22) is the build with a single transistor: both
         # lamps hang on it and flash together. A pin can only be claimed once, so it is shared.
@@ -209,10 +213,11 @@ class Lights:
         self.buzzer = Buzzer(buzzer)
 
     def fire(self, side: str) -> None:
-        lamp = self.left if side == "L" else self.right
-        # Two short blinks, half a second in all: one alone is easy to miss in a lit room. Two
-        # flashes and then nothing is far from a strobe; never make it more or faster.
-        lamp.blink(on_time=0.15, off_time=0.2, n=2)
+        lamps = [self.left, self.right] if self.both else [self.left if side == "L" else self.right]
+        if lamps[0] is lamps[-1]:
+            lamps = lamps[:1]  # one pin drives both lamps
+        for lamp in lamps:
+            lamp.blink(on_time=0.18, off_time=0, n=1)  # one flash; never a strobe
         self.buzzer.blink(on_time=0.15, off_time=0, n=1)
 
 
@@ -248,6 +253,12 @@ async def main() -> None:
     parser.add_argument("--sensor", help="serial port of an ESP32 with a contact pulse sensor")
     parser.add_argument("--gpio", help="pins of the left lamp, right lamp and buzzer, e.g. 17,27,22; give the same pin twice when one transistor drives both lamps (17,17,22)")
     parser.add_argument(
+        "--one-side",
+        action="store_true",
+        help="with --gpio: flash only the lamp on the side the check picked, and count the eyes turning "
+        "toward it as a reaction. Without this, every flash lights both lamps and the side means nothing.",
+    )
+    parser.add_argument(
         "--require-gaze",
         action="store_true",
         help="with --gpio: no pass unless the eyes turned toward the lit lamp more often than away. "
@@ -266,7 +277,7 @@ async def main() -> None:
     hub = SensorHub(args.sensor) if args.sensor else None
     if hub:
         hub.start()
-    lights = Lights(*(int(p) for p in args.gpio.split(","))) if args.gpio else None
+    lights = Lights(*(int(p) for p in args.gpio.split(",")), both=not args.one_side) if args.gpio else None
     body = DeviceBody(eyes, hub, lights)
     busy = asyncio.Lock()
 
@@ -334,8 +345,8 @@ async def main() -> None:
                             sleep=asyncio.sleep,
                             require_pulse=not args.pulse_optional,
                             face_tasks=True,
-                            side_lamps=bool(lights),
-                            require_gaze=args.require_gaze,
+                            side_lamps=bool(lights) and args.one_side,  # both lamps together: no side to look toward
+                            require_gaze=args.require_gaze and args.one_side,
                         )
                         await send(await check.run(m["nonce"], int(m.get("n", 3))))
         finally:
