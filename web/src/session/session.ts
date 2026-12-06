@@ -1,139 +1,47 @@
 // One run of the check, from "Start" to the server's answer. Knows nothing about React:
 // the screen passes in its sensors and redraws whenever onChange fires.
-import type { Challenge } from '../../server/protocol'
+import type { AxesSummary, Challenge } from '../../server/protocol'
 import { API_BASE } from '../api'
-import { CONFIG } from '../signal/config'
+import { shortHash } from '../lib/ctx'
+import { CONFIG, LEVEL_STIMULI } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
 import { flashStrength, framePupilSize, pupilPhases, REACTION_WINDOW_MS } from '../signal/pupil'
 import { blinkOnsetsEyes, gazeShift, latencyAfter, outside, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
 import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
-import { decide, pupilMeasured, pupilReason, quickEvidence, reacted, type StimulusEvidence, type Verdict } from '../signal/verdict'
-import type { DeviceVerdict, PulseDevice } from '../sensors/device'
-import { EYE_PATCH_PX, type FaceTracker } from '../sensors/face'
+import { decide, pupilMeasured, pupilReason, quickEvidence, reacted, type StimulusEvidence } from '../signal/verdict'
+import type { DeviceHello, DeviceVerdict } from '../sensors/device-types'
+import { EYE_PATCH_PX } from '../sensors/face'
 import { ClockMap, Series } from '../sensors/series'
+import { IDLE, initialPipeline, type ActiveTask, type NetEntry, type PipelineStage, type PipelineStep, type ReplayData, type ServerAnswer, type SessionOptions, type Snapshot } from './types'
 
-export type Level = 'quick' | 'strong'
-export type Contestant = 'human' | 'fake' | 'replay'
-export type PulseSourceKind = 'face' | 'phone' | 'device'
-export type Phase = 'idle' | 'starting' | 'running' | 'deciding' | 'done' | 'error'
-
-export interface NetEntry {
-  direction: 'sent' | 'received'
-  what: string
-  body: string
-  bytes: number
-}
-
-export interface ServerAnswer {
-  ok: boolean
-  error?: string
-  token?: string
-}
-
-export interface Snapshot {
-  phase: Phase
-  message: string
-  /** 0 to 1 through the run. */
-  progress: number
-  faceFound: boolean
-  /** Whether a finger is on the device's pulse sensor; null when the device cannot tell. */
-  fingerOn: boolean | null
-  framesAnalysed: number
-  pulse: PulseReading | null
-  stimuli: StimulusEvidence[]
-  /** The instruction on screen now, if any. */
-  task: ActiveTask | null
-  /** Instructions already judged, in order. */
-  tasks: TaskResult[]
-  /** How many instructions this run will give. */
-  taskTotal: number
-  flash: Side | null
-  /** Before the check begins: 3, 2, 1, then null. */
-  countdown: number | null
-  /** Quick level, after the instructions: the flashes are coming, look at the dot under the camera. */
-  lookHere: boolean
-  verdict: Verdict | null
-  /** Strong level: what the device signed, before anything in the browser touched it. */
-  deviceVerdict: DeviceVerdict | null
-  server: ServerAnswer | null
-  net: NetEntry[]
-}
-
-export interface ActiveTask {
-  kind: TaskKind
-  index: number
-  atMs: number
-  untilMs: number
-}
-
-/** A recorded run, replayed by the "replay" attacker. Times are ms from the start of that run. */
-export interface ReplayData {
-  durationMs: number
-  source: PulseSourceKind
-  frames: {
-    t: number[]
-    blink: number[]
-    /** Each eye's closure; missing in older recordings. */
-    blinkR?: number[]
-    blinkL?: number[]
-    gazeX: number[]
-    red: number[]
-    green: number[]
-    blue: number[]
-    /** Head pose; missing in recordings made before face tasks existed. */
-    yaw?: number[]
-    pitch?: number[]
-    roll?: number[]
-    /** Pupil size per frame, NaN when not measured; missing in older recordings. */
-    pupil?: number[]
-  }
-  pulse: { t: number[]; v: number[] }
-}
-
-export interface SessionOptions {
-  level: Level
-  contestant: Contestant
-  pulseSource: PulseSourceKind
-  video: HTMLVideoElement
-  tracker: FaceTracker
-  /** Filled by the phone link when pulseSource is 'phone'. */
-  phoneSeries: Series | null
-  device: PulseDevice | null
-  /** Strong level demo: edit the device's verdict in the browser before sending it. */
-  forge: boolean
-  replay: ReplayData | null
-  /** Which site asked for the check; the server uses "pulse-demo" when absent. */
-  siteKey?: string
-  /** What the person is approving: empty, or the SHA-256 of it as 64 hex. The device signs it with its verdict. */
-  ctx?: string
-  onChange(s: Snapshot): void
-}
+export { IDLE, initialPipeline } from './types'
+export type {
+  ActiveTask,
+  AxesSummary,
+  Challenge,
+  Contestant,
+  Level,
+  NetEntry,
+  Phase,
+  PipelineStage,
+  PipelineStep,
+  PulseSourceKind,
+  ReplayData,
+  ServerAnswer,
+  SessionOptions,
+  Snapshot,
+} from './types'
 
 /** A strong check ends by itself when the device has not signed a verdict by then. */
 const DEVICE_TIMEOUT_MS = 60_000
 /** About how long the device takes to sign, for the progress ring only. */
 const STRONG_EXPECTED_MS = 24_000
+const REQUEST_TIMEOUT_MS = 10_000
 
-export const IDLE: Snapshot = {
-  phase: 'idle',
-  message: '',
-  progress: 0,
-  faceFound: false,
-  fingerOn: null,
-  framesAnalysed: 0,
-  pulse: null,
-  stimuli: [],
-  task: null,
-  tasks: [],
-  taskTotal: 0,
-  flash: null,
-  countdown: null,
-  lookHere: false,
-  verdict: null,
-  deviceVerdict: null,
-  server: null,
-  net: [],
+/** The Android phone app: a phone held in the hand, with no pulse sensor. */
+export function isAndroidEnclave(hello: DeviceHello): boolean {
+  return hello.fw?.startsWith('android-') === true
 }
 
 function randomBetween(min: number, max: number): number {
@@ -208,7 +116,7 @@ export function extraFlashReason(
 }
 
 export class CheckSession {
-  private s: Snapshot = { ...IDLE, net: [], stimuli: [], tasks: [] }
+  private s: Snapshot = { ...IDLE, net: [], stimuli: [], tasks: [], pipeline: initialPipeline() }
   private frames = {
     t: [] as number[],
     blink: [] as number[],
@@ -254,6 +162,7 @@ export class CheckSession {
 
   constructor(options: SessionOptions) {
     this.o = options
+    this.s = { ...this.s, level: options.level }
   }
 
   get snapshot(): Snapshot {
@@ -263,6 +172,10 @@ export class CheckSession {
   private set(patch: Partial<Snapshot>): void {
     this.s = { ...this.s, ...patch }
     this.o.onChange(this.s)
+  }
+
+  private step(stage: PipelineStage, status: PipelineStep['status'], detail?: string): void {
+    this.set({ pipeline: this.s.pipeline.map((p) => (p.stage === stage ? { ...p, status, detail: detail ?? p.detail } : p)) })
   }
 
   private get pulseSeries(): Series {
@@ -281,21 +194,35 @@ export class CheckSession {
     return this.o.level === 'strong' && !!this.o.device?.hello.camera
   }
 
+  /** Strong level on the Android phone: the check happens in the hand, and the prompts speak about the phone. */
+  private get onPhone(): boolean {
+    return this.o.level === 'strong' && !!this.o.device && isAndroidEnclave(this.o.device.hello)
+  }
+
+  /** The laptop's face tracker matters, unless the device sees the face itself or the phone does the check. */
+  private get usesTracker(): boolean {
+    return !this.deviceSeesFace && !this.onPhone
+  }
+
   /** Must be called from a click, so the browser lets the page make sound. */
   async start(): Promise<void> {
     try {
       this.audio = new AudioContext()
       this.set({ phase: 'starting', message: 'Asking the server for a challenge' })
-      const query = new URLSearchParams()
-      if (this.o.siteKey) query.set('siteKey', this.o.siteKey)
-      if (this.o.ctx) query.set('ctx', this.o.ctx)
-      this.challenge = await this.call('GET', `/api/challenge${query.size ? `?${query}` : ''}`)
-      if (!this.challenge?.nonce) throw new Error('The server gave no challenge')
-      this.set({ message: 'Loading the face tracker' })
-      await this.o.tracker.init()
+      await this.requestChallenge()
+      if (this.usesTracker) {
+        this.set({ message: 'Loading the face tracker' })
+        try {
+          await this.o.tracker.init()
+        } catch (e) {
+          // In a strong check the device judges; the laptop's own view is only extra.
+          if (this.o.level !== 'strong') throw e
+        }
+      }
       if (this.stopped) return
       // A moment to settle and look at the screen. The flashes still come at moments nobody knows.
-      for (let n = CONFIG.countdownS; n > 0; n--) {
+      // The fast level is a few seconds in all, so it has none.
+      for (let n = this.o.level === 'fast' ? 0 : CONFIG.countdownS; n > 0; n--) {
         this.set({ countdown: n, message: `Starting in ${n}` })
         await new Promise((done) => setTimeout(done, 1_000))
         if (this.stopped) return
@@ -305,15 +232,38 @@ export class CheckSession {
       this.startMs = performance.now()
       this.lastFaceAt = this.startMs
       // When the device gives the tasks, the browser plans none and only shows what the device sends.
-      if (!this.deviceGivesTasks) this.planTasks()
+      // The fast level is one flash and nothing else; the phone gives its own prompts.
+      // A device that sees the face but gives no tasks leaves the laptop nothing to judge them with.
+      if (!this.deviceGivesTasks && this.o.level !== 'fast' && this.usesTracker) this.planTasks()
       const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
+      this.step('sensors', 'active', this.o.level === 'strong' ? 'the device is measuring' : 'camera and pulse, analysed here')
       if (this.o.level === 'strong') this.startDevice()
-      else this.planStimuli()
-      this.set({ phase: 'running', message: 'Reading your pulse', taskTotal })
+      else {
+        this.step('sign', 'skipped', 'no device: counts only')
+        this.planStimuli()
+      }
+      const message =
+        this.o.level === 'fast' ? 'Look at the dot' : this.onPhone ? 'Hold the phone still in your hand' : 'Reading your pulse'
+      this.set({ phase: 'running', message, taskTotal, lookHere: this.o.level === 'fast' })
       this.raf = requestAnimationFrame(this.loop)
     } catch (e) {
       this.fail(e)
     }
+  }
+
+  private async requestChallenge(): Promise<void> {
+    this.step('challenge', 'active', 'requesting')
+    const query = new URLSearchParams()
+    if (this.o.siteKey) query.set('siteKey', this.o.siteKey)
+    if (this.o.ctx) query.set('ctx', this.o.ctx)
+    const body = await this.call('GET', `/api/challenge${query.size ? `?${query}` : ''}`)
+    if (!body?.nonce) {
+      this.step('challenge', 'fail', body?.error ?? 'no challenge')
+      throw new Error('The server gave no challenge')
+    }
+    this.challenge = body as Challenge
+    this.set({ challenge: this.challenge })
+    this.step('challenge', 'done', `nonce ${shortHash(this.challenge.nonce, 8)}, ctx ${shortHash(this.challenge.ctx, 8)}`)
   }
 
   stop(): void {
@@ -337,7 +287,14 @@ export class CheckSession {
 
   private fail(e: unknown): void {
     this.stop()
-    this.set({ phase: 'error', message: e instanceof Error ? e.message : String(e), flash: null, lookHere: false })
+    const message = e instanceof Error ? e.message : String(e)
+    this.set({
+      phase: 'error',
+      message,
+      flash: null,
+      lookHere: false,
+      pipeline: this.s.pipeline.map((p) => (p.status === 'active' ? { ...p, status: 'fail', detail: message } : p)),
+    })
   }
 
   /** The instructions and their moments, in any order. Both levels give them; the screen shows each in turn. */
@@ -352,6 +309,12 @@ export class CheckSession {
    * ready (see eyesReady), and the ones after it move back by as long as it waited.
    */
   private planStimuli(): void {
+    if (this.o.level === 'fast') {
+      // One flash at a moment nobody knows, a second or so in; then only the reflex is judged.
+      this.plan.push({ offsetMs: randomBetween(CONFIG.fastFirstFlashMinMs, CONFIG.fastFirstFlashMaxMs), side: 'L' })
+      this.endMs = this.startMs + this.plan[0].offsetMs + CONFIG.fastTailMs
+      return
+    }
     const last = this.taskPlan[this.taskPlan.length - 1]
     let at = last
       ? last.offsetMs + CONFIG.taskWindowMs + randomBetween(CONFIG.flashAfterTasksQuickMinMs, CONFIG.flashAfterTasksQuickMaxMs)
@@ -374,6 +337,7 @@ export class CheckSession {
       // The device picks the moment and the side; the screen only obeys.
       onStimulus: (_i, side) => this.fire(side),
       onReaction: (i, ms) => this.deviceReactions.set(i, ms),
+      onAxes: (axes) => this.set({ axes }),
       onTask: (i, kind, windowMs) => {
         const now = performance.now()
         const total = Math.max(this.s.taskTotal, i + 1)
@@ -388,9 +352,13 @@ export class CheckSession {
         this.judged[i] = { kind, atMs, done, latencyMs: ms, detail: detail || (done ? 'followed' : 'not followed') }
         this.set({ task: this.s.task?.index === i ? null : this.s.task, tasks: this.judged.filter(Boolean) })
       },
-      onVerdict: (v) => void this.finishStrong(v),
+      onVerdict: (v) => {
+        // A late verdict from an earlier check carries an earlier nonce.
+        if (v.nonce === this.challenge!.nonce) void this.finishStrong(v)
+      },
       onLost: () => this.fail(new Error('The Pulse device was unplugged')),
     }
+    this.step('sign', 'active', `waiting for ${device.hello.id}`)
     device.start(this.challenge!.nonce, this.challenge!.ctx)
     this.deviceDeadline = this.startMs + DEVICE_TIMEOUT_MS
   }
@@ -400,9 +368,11 @@ export class CheckSession {
     this.stimulusTimes.push({ atMs: now, side, settled: false })
     this.flashUntil = now + CONFIG.flashMs
     this.beep()
+    const count = this.stimulusTimes.length
+    this.step('sensors', 'active', `flash ${count} of ${Math.max(count, this.o.level === 'strong' ? LEVEL_STIMULI.strong : this.plan.length)}`)
     this.set({
       flash: side,
-      message: 'Keep looking at the dot',
+      message: this.onPhone ? 'Keep holding the phone' : 'Keep looking at the dot',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
     })
   }
@@ -444,7 +414,7 @@ export class CheckSession {
     const elapsed = now - this.startMs
 
     if (this.o.replay) this.feedReplay(elapsed)
-    else {
+    else if (this.usesTracker) {
       const frame = this.o.tracker.read(this.o.video, now)
       if (frame) {
         if (frame.found) {
@@ -476,7 +446,7 @@ export class CheckSession {
 
     this.runTasks(now, elapsed)
 
-    if (this.o.level === 'quick' && this.nextPlanned < this.plan.length) {
+    if (this.o.level !== 'strong' && this.nextPlanned < this.plan.length) {
       const due = this.plan[this.nextPlanned].offsetMs
       // Due, and the eyes are ready (or it has waited long enough): fire, and move the rest back by the wait.
       if (elapsed >= due && (elapsed - due >= CONFIG.flashReadyMaxWaitMs || eyesReady(this.frames, now))) {
@@ -503,12 +473,12 @@ export class CheckSession {
     if (now - this.lastPulseAt > 400) {
       this.lastPulseAt = now
       const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
-      const total = this.o.level === 'quick' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
+      const total = this.o.level !== 'strong' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
       this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount, fingerOn: this.fingerNow })
     }
 
-    if (this.o.level === 'quick' && now >= this.endMs) {
-      void this.finishQuick()
+    if (this.o.level !== 'strong' && now >= this.endMs) {
+      void this.finishLocal()
       return
     }
     if (now > this.deviceDeadline) {
@@ -597,7 +567,7 @@ export class CheckSession {
 
   private evidenceFor(i: number, beats: number[] | null): StimulusEvidence {
     const st = this.stimulusTimes[i]
-    const gaze = gazeShift(this.frames.t, this.frames.gazeX, st.atMs, st.side)
+    const gaze = gazeShift(this.frames.t, this.frames.gazeX, st.atMs, st.side, this.frames.blink)
     let heartRateDelta: number | null = null
     if (beats) {
       const before = heartRateBetween(beats, st.atMs - CONFIG.heartRateWindowMs, st.atMs)
@@ -655,20 +625,20 @@ export class CheckSession {
     return { reading, beats: reading.present ? analysePulse(whole.t, whole.v).beatTimesMs : null }
   }
 
-  private async finishQuick(): Promise<void> {
+  /** Fast and quick levels: the browser measures, the server decides from the counts. */
+  private async finishLocal(): Promise<void> {
     try {
+      cancelAnimationFrame(this.raf)
       this.set({ phase: 'deciding', message: 'Deciding', flash: null, lookHere: false, progress: 1 })
+      const level = this.o.level === 'fast' ? 'fast' : 'quick'
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
       const tasks = this.settleTasks()
-      const verdict = decide(reading, stimuli, tasks)
-      this.set({ pulse: reading, stimuli, tasks, verdict })
+      const verdict = decide(reading, stimuli, tasks, { level })
+      this.set({ pulse: reading, stimuli, tasks, verdict, axes: verdict.axes })
+      this.step('sensors', 'done', `heart ${verdict.axes.cardio}, reflex ${verdict.axes.reflex} (${verdict.reactions} of ${stimuli.length})`)
       // Counts only: the server decides pass and score from them by the same rule as decide().
-      const answer: ServerAnswer = await this.call('POST', '/api/verify', {
-        challenge: this.challenge,
-        level: 'quick',
-        evidence: quickEvidence(reading, stimuli, tasks),
-      })
+      const answer = await this.submit({ challenge: this.challenge, level, evidence: quickEvidence(reading, stimuli, tasks) })
       this.finish(answer)
     } catch (e) {
       this.fail(e)
@@ -676,18 +646,29 @@ export class CheckSession {
   }
 
   private async finishStrong(v: DeviceVerdict): Promise<void> {
+    if (this.stopped || this.s.deviceVerdict) return
     try {
       cancelAnimationFrame(this.raf)
+      if (this.o.device) this.o.device.handlers = {}
       this.set({ phase: 'deciding', message: 'The device has signed its verdict', flash: null, progress: 1 })
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
       const tasks = this.deviceTasks(v)
       const done = tasks.filter((t) => t.done).length
+      // A device before v0.2 sends no id in its verdict; its hello names it.
+      const deviceId = v.deviceId || this.o.device?.hello.id || 'unknown'
+      // "na" is not "no pulse": the phone never looks for a heartbeat.
+      const withoutPulse = v.pass && v.axes?.reflex === 'pass' && v.axes.physical === 'pass'
       const reasons = [
-        v.bpm > 0 ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute` : 'Device found no pulse',
+        v.axes?.cardio === 'na'
+          ? `Pulse: not measured by this device${withoutPulse ? ' (passed on reflex and the body in the hand)' : ''}`
+          : v.bpm > 0
+            ? `Device read a pulse: ${Math.round(v.bpm)} beats per minute`
+            : 'Device found no pulse',
         `Device saw ${v.reactions} of ${stimuli.length} reactions`,
-        `Signed by ${this.o.device?.hello.id ?? 'the device'}`,
+        `Signed by ${deviceId}`,
       ]
+      if (v.axes?.physical === 'pass' && v.axes.notes?.physical) reasons.splice(2, 0, `Body: ${v.axes.notes.physical}`)
       if (this.deviceGivesTasks) {
         // The device judged them, and its signed pass and score include them.
         if (tasks.length > 0) reasons.splice(2, 0, `Device saw ${done} of ${tasks.length} instructions followed`)
@@ -715,21 +696,30 @@ export class CheckSession {
       const pupil = pupilReason(stimuli)
       if (pupil) reasons.push(`${pupil} (checked on this laptop, not signed)`)
       if (v.finger === false) reasons.unshift('The finger left the sensor during the check, so the pulse does not count')
+      // A device before v0.2 reports no axes: they are read off its verdict.
+      const axes: AxesSummary = v.axes ?? {
+        cardio: v.bpm > 0 ? 'pass' : 'fail',
+        reflex: v.reactions >= 2 ? 'pass' : 'fail',
+        physical: v.finger === true || v.agree === true ? 'pass' : 'na',
+        stimulusLocked: v.reactions > 0,
+      }
       this.set({
         pulse: reading,
         stimuli,
         tasks,
+        axes,
         deviceVerdict: v,
-        verdict: { pass: v.pass, score: v.score, reactions: v.reactions, reasons },
+        verdict: { level: 'strong', pass: v.pass, score: v.score, reactions: v.reactions, axes, reasons },
       })
+      this.step('sensors', 'done', `heart ${axes.cardio}, reflex ${axes.reflex}, body ${axes.physical}`)
+      this.step('sign', 'done', `${deviceId} signed ${v.pass ? 'pass' : 'fail'} ${v.score}, sig ${shortHash(v.sig, 8)}`)
       // The forge switch plays an attacker who controls the browser: it rewrites the verdict
       // but cannot produce the device's signature for the new one.
       const sent = this.o.forge ? { pass: true, score: 99 } : { pass: v.pass, score: v.score }
-      const answer: ServerAnswer = await this.call('POST', '/api/verify', {
+      const answer = await this.submit({
         challenge: this.challenge,
         level: 'strong',
-        // A device before v0.2 sends no id in its verdict; its hello names it.
-        deviceId: v.deviceId ?? this.o.device?.hello.id,
+        deviceId,
         ...sent,
         sig: v.sig,
         ...(v.axes ? { axes: v.axes } : {}),
@@ -752,6 +742,36 @@ export class CheckSession {
     )
   }
 
+  /** Sends the result to the server, then asks what a site would make of the token. */
+  private async submit(body: unknown): Promise<ServerAnswer> {
+    if (this.stopped) return { ok: false, error: 'cancelled' }
+    this.step('verify', 'active', 'checking challenge, timing and signature')
+    const answer: ServerAnswer = await this.call('POST', '/api/verify', body)
+    if (!answer?.ok || !answer.token) {
+      this.step('verify', 'fail', answer?.error ?? 'rejected')
+      this.step('siteverify', 'skipped', 'no token')
+      return answer
+    }
+    this.step('verify', 'done', 'token issued')
+    await this.siteCheck(answer.token)
+    return answer
+  }
+
+  /** What the site's own server does with the token (here from the browser, to show it). */
+  private async siteCheck(token: string): Promise<void> {
+    if (this.stopped) return
+    this.step('siteverify', 'active', 'checking token, site and context')
+    try {
+      const body = await this.call('POST', '/api/siteverify', { token, expectedSiteKey: this.o.siteKey, expectedCtx: this.o.ctx })
+      if (!body?.success) this.step('siteverify', 'fail', body?.error ?? 'rejected')
+      else if (!body.human) this.step('siteverify', 'fail', 'valid token, verdict: not human')
+      else this.step('siteverify', 'done', 'human, site and context match')
+    } catch {
+      // The check itself is over; the site asks again with its own request.
+      this.step('siteverify', 'skipped', 'not reached')
+    }
+  }
+
   private finish(answer: ServerAnswer): void {
     this.stop()
     this.set({ phase: 'done', message: '', server: answer, framesAnalysed: this.frameCount })
@@ -760,22 +780,33 @@ export class CheckSession {
   /** Every request the check makes goes through here, so the data panel shows all of them. */
   private async call(method: 'GET' | 'POST', url: string, body?: unknown): Promise<any> {
     const text = body === undefined ? '' : JSON.stringify(body)
-    if (method === 'POST') this.log('sent', url, text)
+    if (method === 'POST') this.log('sent', url, text, body)
     const response = await fetch(API_BASE + url, {
       method,
       headers: method === 'POST' ? { 'content-type': 'application/json' } : undefined,
       body: method === 'POST' ? text : undefined,
+      signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
     })
     const answer = await response.text()
-    this.log('received', url, answer)
+    let parsed: any
     try {
-      return JSON.parse(answer)
+      parsed = JSON.parse(answer)
     } catch {
+      this.log('received', url, answer)
       throw new Error(`The server at ${url} did not answer (${response.status})`)
     }
+    this.log('received', url, answer, parsed)
+    return parsed
   }
 
-  private log(direction: NetEntry['direction'], what: string, body: string): void {
-    this.set({ net: [...this.s.net, { direction, what, body, bytes: new TextEncoder().encode(body).length }] })
+  private log(direction: NetEntry['direction'], url: string, body: string, data?: any): void {
+    const fields: NonNullable<NetEntry['fields']> = {}
+    for (const key of ['siteKey', 'ctx', 'deviceId', 'sig'] as const) {
+      const value = data?.[key] ?? data?.challenge?.[key]
+      if (typeof value === 'string') fields[key] = value
+    }
+    const entry: NetEntry = { direction, what: url.split('?')[0], url, body, bytes: new TextEncoder().encode(body).length }
+    if (Object.keys(fields).length > 0) entry.fields = fields
+    this.set({ net: [...this.s.net, entry] })
   }
 }

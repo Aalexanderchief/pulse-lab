@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CONFIG } from './config'
-import { analysePulse, heartRateBetween, intervalStats } from './peaks'
+import { resample } from './filters'
+import { analysePulse, heartRateBetween, intervalStats, spectrum } from './peaks'
 import { blinkOnsets, blinkOnsetsEyes, gazeShift, latencyAfter, outside } from './reactions'
 import { decide, type StimulusEvidence } from './verdict'
 
@@ -80,6 +81,43 @@ describe('analysePulse', () => {
     }
   })
 
+  it('rejects noise on the short windows a check actually analyses', () => {
+    for (const seconds of [5.6, 7, 10]) {
+      for (let seed = 1; seed <= 20; seed++) {
+        const { t, v } = recording({ seconds, bpm: 72, jitterMs: 0, noise: 1, amplitude: 0, seed })
+        const r = analysePulse(t, v)
+        expect(r.present, `${seconds} s, seed ${seed}`).toBe(false)
+        expect(r.rhythm).toBe('none')
+      }
+    }
+  })
+
+  it('labels the rhythm', () => {
+    const live = recording({ seconds: 14, bpm: 72, jitterMs: 25, noise: 0.3, amplitude: 1, seed: 1 })
+    expect(analysePulse(live.t, live.v).rhythm).toBe('variable')
+    const t = Array.from({ length: 450 }, (_, i) => i * 33.3)
+    const v = t.map((ms) => 100 + Math.sin((2 * Math.PI * 1.2 * ms) / 1000))
+    expect(analysePulse(t, v).rhythm).toBe('regular')
+  })
+
+  it('reads a noisy 7 s recording of a live pulse', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const { t, v } = recording({ seconds: 7, bpm: 72, jitterMs: 25, noise: 0.5, amplitude: 1, seed })
+      const r = analysePulse(t, v)
+      expect(r.present, `seed ${seed}: ${r.reason}`).toBe(true)
+      expect(Math.abs(r.bpm - 72)).toBeLessThan(6)
+    }
+  })
+
+  it('calls a paced beat regular wherever the recording happens to end', () => {
+    for (let end = 9_800; end <= 12_000; end += 20) {
+      const t = Array.from({ length: end / 20 + 1 }, (_, i) => i * 20)
+      const v = t.map((ms) => Math.cos((2 * Math.PI * ms) / 900) + 0.3 * Math.cos((4 * Math.PI * ms) / 900))
+      const r = analysePulse(t, v)
+      expect(r.rhythm, `${end} ms: rmssd ${r.rmssdMs.toFixed(1)}`).toBe('regular')
+    }
+  })
+
   it('rejects a perfect sine: no heart is that regular', () => {
     const t = Array.from({ length: 450 }, (_, i) => i * 33.3)
     const v = t.map((ms) => 100 + Math.sin((2 * Math.PI * 1.2 * ms) / 1000))
@@ -100,6 +138,34 @@ describe('beat helpers', () => {
     expect(s.bpm).toBeGreaterThan(73)
     expect(s.bpm).toBeLessThan(75)
     expect(s.rmssdMs).toBeGreaterThan(20)
+  })
+
+  it('sets aside a missed beat and an invented one', () => {
+    const steady = [0, 800, 1620, 2400, 3230, 4040, 4830, 5650, 6430, 7240]
+    const missed = steady.filter((_, i) => i !== 4)
+    const doubled = [...steady, 3635].sort((a, b) => a - b)
+    for (const beats of [missed, doubled]) {
+      const s = intervalStats(beats)
+      expect(s.cv).toBeLessThan(CONFIG.maxIntervalCv)
+      expect(s.rmssdMs).toBeLessThan(80)
+      expect(s.bpm).toBeGreaterThan(71)
+      expect(s.bpm).toBeLessThan(78)
+      expect(s.outlierShare).toBeGreaterThan(0)
+    }
+    expect(heartRateBetween(missed, 0, 8000)).toBeCloseTo(heartRateBetween(steady, 0, 8000)!, 0)
+  })
+
+  it('leaves an evenly sampled series alone and keeps its last sample', () => {
+    const t = Array.from({ length: 300 }, (_, i) => 1234.5 + (i * 1000) / 30)
+    const v = t.map((_, i) => i)
+    expect(resample(t, v, 30)).toHaveLength(300)
+  })
+
+  it('keeps most of the power of a short clean rhythm in one place', () => {
+    const wave = Array.from({ length: 180 }, (_, i) => Math.sin((2 * Math.PI * 1.23 * i) / 30))
+    const s = spectrum(wave, 30, CONFIG.bandLowHz, CONFIG.bandHighHz)
+    expect(Math.abs(s.peakHz - 1.23)).toBeLessThan(0.03)
+    expect(s.snr).toBeGreaterThan(0.85)
   })
 
   it('reads the heart rate inside a window', () => {
@@ -180,6 +246,21 @@ describe('reactions', () => {
     expect(right.toward).toBe(true)
     expect(right.latencyMs).toBeGreaterThanOrEqual(240)
     expect(gazeShift(t, y, 2000, 'L').toward).toBe(false)
+  })
+
+  it('ignores a single noisy frame', () => {
+    const { t, y } = frames((ms) => (ms >= 2250 && ms < 2280 ? 0.4 : 0.02))
+    expect(gazeShift(t, y, 2000, 'R').latencyMs).toBeNull()
+  })
+
+  it('does not read the gaze while the eyes are closing', () => {
+    // The tracker throws the gaze to the wrong side during a blink, then the eyes really move right.
+    const { t, y } = frames((ms) => (ms >= 2150 && ms < 2300 ? -0.4 : ms >= 2400 ? 0.3 : 0.02))
+    const blink = t.map((ms) => (ms >= 2150 && ms < 2300 ? 0.8 : 0.05))
+    expect(gazeShift(t, y, 2000, 'R').toward).toBe(false)
+    const masked = gazeShift(t, y, 2000, 'R', blink)
+    expect(masked.toward).toBe(true)
+    expect(masked.latencyMs).toBeGreaterThanOrEqual(400)
   })
 
   it('reports no shift when the eyes stay still', () => {
@@ -270,20 +351,20 @@ describe('decide', () => {
 
 describe('skinPulse', () => {
   /** Skin colour over time: a weak pulse in blood's colour proportions under strong lighting flicker. */
-  function face(seed: number, withPulse: boolean) {
+  function face(seed: number, withPulse: boolean, noise = 0.05, seconds = 14) {
     const rand = rng(seed)
     const t: number[] = []
     const r: number[] = []
     const g: number[] = []
     const b: number[] = []
     let light = 1
-    for (let ms = 0; ms < 14_000; ms += 33.3 + (rand() - 0.5) * 6) {
+    for (let ms = 0; ms < seconds * 1000; ms += 33.3 + (rand() - 0.5) * 6) {
       light += 0.004 * gauss(rand) - 0.02 * (light - 1) // lighting and head movement wander together
       const beat = withPulse ? Math.sin((2 * Math.PI * 1.2 * ms) / 1000 + 0.4 * Math.sin(ms / 1500)) : 0
       t.push(ms)
-      r.push(light * 150 * (1 + 0.0010 * beat) + 0.05 * gauss(rand))
-      g.push(light * 110 * (1 + 0.0023 * beat) + 0.05 * gauss(rand))
-      b.push(light * 90 * (1 + 0.0016 * beat) + 0.05 * gauss(rand))
+      r.push(light * 150 * (1 + 0.0010 * beat) + noise * gauss(rand))
+      g.push(light * 110 * (1 + 0.0023 * beat) + noise * gauss(rand))
+      b.push(light * 90 * (1 + 0.0016 * beat) + noise * gauss(rand))
     }
     return { t, r, g, b }
   }
@@ -303,6 +384,30 @@ describe('skinPulse', () => {
     expect(greenFound).toBeLessThan(found)
   })
 
+  it('reads noisy 7 s faces near the limit of the detector', async () => {
+    const { skinPulse } = await import('./skin')
+    // Four times the usual sensor noise. Not every such recording is readable: these three are
+    // ones a stricter noise gate (snr - spread >= 0.45) threw away.
+    for (const seed of [13, 32, 37]) {
+      const f = face(seed, true, 0.2, 7)
+      const s = skinPulse(f.t, f.r, f.g, f.b)
+      const reading = analysePulse(s.t, s.v)
+      expect(reading.present, `seed ${seed}: ${reading.reason}, snr ${reading.snr.toFixed(2)}`).toBe(true)
+      expect(Math.abs(reading.bpm - 72)).toBeLessThan(5)
+    }
+  })
+
+  it('does not invent a pulse from flicker in short windows', async () => {
+    const { skinPulse } = await import('./skin')
+    for (const seconds of [5.6, 7, 10]) {
+      for (let seed = 1; seed <= 20; seed++) {
+        const f = face(seed, false, 0.05, seconds)
+        const s = skinPulse(f.t, f.r, f.g, f.b)
+        expect(analysePulse(s.t, s.v).present, `${seconds} s, seed ${seed}`).toBe(false)
+      }
+    }
+  })
+
   it('does not invent a pulse from lighting flicker alone', async () => {
     const { skinPulse } = await import('./skin')
     let invented = 0
@@ -312,5 +417,23 @@ describe('skinPulse', () => {
       if (analysePulse(s.t, s.v).present) invented++
     }
     expect(invented).toBe(0)
+  })
+})
+
+describe('skinPulse overlap-add', () => {
+  it('is as strong at both ends as in the middle', async () => {
+    const { skinPulse } = await import('./skin')
+    const t = Array.from({ length: 300 }, (_, i) => (i * 1000) / 30)
+    const beat = t.map((ms) => Math.sin((2 * Math.PI * 1.5 * ms) / 1000))
+    const s = skinPulse(
+      t,
+      beat.map((b) => 150 * (1 + 0.001 * b)),
+      beat.map((b) => 110 * (1 + 0.0023 * b)),
+      beat.map((b) => 90 * (1 + 0.0016 * b)),
+    )
+    const size = (a: number, b: number) => Math.max(...s.v.slice(a, b).map(Math.abs))
+    const middle = size(135, 165)
+    expect(size(0, 30)).toBeGreaterThan(0.8 * middle)
+    expect(size(270, 300)).toBeGreaterThan(0.8 * middle)
   })
 })

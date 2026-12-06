@@ -126,9 +126,50 @@ describe('quick level', () => {
     expect(bad({ ...ALIVE, pass: true, score: 100, pulsePresent: 'yes' })).toEqual({ ok: false, error: 'bad-evidence' })
   })
 
+  it('refuses a pulse outside a human range and an even rhythm, whatever the browser says', () => {
+    const challenge = newChallenge({}, T0)
+    const site = (evidence: Evidence) => {
+      const r = verify({ challenge, level: 'quick', evidence }, LATER)
+      if (!r.ok) throw new Error(r.error)
+      return siteVerify(r.token, LATER)
+    }
+    expect(site({ ...ALIVE, bpm: 10 })).toMatchObject({ success: true, human: false, axes: { cardio: 'fail' } })
+    // Beats too even for a heart: a warning, and the quick level needs a real pulse.
+    expect(site({ ...ALIVE, pulsePresent: false, rhythm: 'regular' })).toMatchObject({ success: true, human: false, axes: { cardio: 'warn' } })
+    expect(verify({ challenge, level: 'quick', evidence: { ...ALIVE, rhythm: 'flat' as never } }, LATER)).toEqual({ ok: false, error: 'bad-evidence' })
+  })
+
   it('refuses malformed bodies without throwing', () => {
     expect(verify(undefined as never, LATER).ok).toBe(false)
     expect(verify({ challenge: newChallenge({}, T0), level: 'root' } as never, LATER).ok).toBe(false)
+  })
+})
+
+describe('fast level', () => {
+  it('passes on one reflex to one flash, a few seconds after the challenge', () => {
+    const challenge = newChallenge({ siteKey: 'blog.example' }, T0)
+    const evidence: Evidence = { pulsePresent: false, bpm: null, rhythm: 'none', reactions: 1, stimulusCount: 1, hrJumps: 0, tasksDone: 0, taskCount: 0 }
+    expect(verify({ challenge, level: 'fast', evidence }, T0)).toEqual({ ok: false, error: 'too-fast' })
+    const r = verify({ challenge, level: 'fast', evidence }, T0 + 3)
+    if (!r.ok) throw new Error(r.error)
+    expect(siteVerify({ token: r.token, expectedSiteKey: 'blog.example' }, T0 + 3)).toMatchObject({ success: true, human: true, level: 'fast', score: 65 })
+    const none = verify({ challenge, level: 'fast', evidence: { ...evidence, reactions: 0 } }, T0 + 3)
+    if (!none.ok) throw new Error(none.error)
+    expect(siteVerify(none.token, T0 + 3)).toMatchObject({ success: true, human: false })
+    expect(verify({ challenge, level: 'fast', evidence: { ...evidence, stimulusCount: 0, reactions: 0 } }, T0 + 3)).toEqual({ ok: false, error: 'bad-evidence' })
+  })
+})
+
+describe('Android phone', () => {
+  it("signs with its own key and passes on reflex and the phone's proof of a body, with no pulse sensor", () => {
+    const deviceId = 'pulse-phone-01'
+    const axes = { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } as const
+    const body = { ...strong({ deviceId, score: 88 }), axes }
+    const r = verify(body, LATER)
+    if (!r.ok) throw new Error(r.error)
+    expect(siteVerify(r.token, LATER)).toMatchObject({ success: true, human: true, deviceId, axes })
+    const other = sign(body.challenge.nonce, body.challenge.ctx, deviceId, true, 88, deriveDeviceKey('pulse-pi-01'))
+    expect(verify({ ...body, sig: other }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
   })
 })
 

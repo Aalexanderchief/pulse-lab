@@ -23,6 +23,8 @@ export function skinPulse(
   const n = R.length
   const win = Math.round(fs * 1.6)
   const out = new Array<number>(n).fill(0)
+  /** How many windows covered each sample: fewer at both ends. */
+  const cover = new Array<number>(n).fill(0)
   if (n < win) return { t: [], v: [] }
 
   for (let start = 0; start + win <= n; start++) {
@@ -42,8 +44,13 @@ export function skinPulse(
     const alpha = sd2 > 0 ? std(s1) / sd2 : 0
     const h = s1.map((v, i) => v + alpha * s2[i])
     const mh = mean(h)
-    for (let i = 0; i < win; i++) out[start + i] += h[i] - mh
+    for (let i = 0; i < win; i++) {
+      out[start + i] += h[i] - mh
+      cover[start + i]++
+    }
   }
+  // Without this the first and last window would be quieter than the middle.
+  for (let i = 0; i < n; i++) out[i] /= cover[i] || 1
   const times = out.map((_, i) => t[0] + (i * 1000) / fs)
   return { t: times, v: out }
 }

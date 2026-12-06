@@ -17,9 +17,14 @@ import { CONFIG } from '../signal/config'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { TASK_NAME, type TaskKind } from '../signal/tasks'
 import type { PulseDevice } from '../sensors/device'
-import { simulatedDevice } from '../sensors/device-sim'
+import { simulatedDevice as simulated } from '../sensors/device-sim'
+import { DEFAULT_SIM_CAPS } from '../sensors/device-types'
 import type { FaceFrame, FaceTracker } from '../sensors/face'
 import { Series } from '../sensors/series'
+/** Like the ESP32 (no camera of its own), or with tasks like the Pi. Sensor empty: no body at all. */
+const simulatedDevice = (alive: boolean, tasks = false) =>
+  simulated({ profile: alive ? 'living' : 'deepfake', caps: { ...DEFAULT_SIM_CAPS, camera: false, ir: false }, tasks })
+
 import { CheckSession, type ActiveTask, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from './session'
 
 const FRAME_MS = 16
@@ -404,12 +409,12 @@ describe('CheckSession, quick level', () => {
     expect(Object.keys(body).sort()).toEqual(['challenge', 'evidence', 'level'])
     expect(body.challenge).toEqual(CHALLENGE)
     expect(body.level).toBe('quick')
-    expect(Object.keys(body.evidence as Evidence).sort()).toEqual(['bpm', 'hrJumps', 'pulsePresent', 'reactions', 'stimulusCount', 'taskCount', 'tasksDone'])
+    expect(Object.keys(body.evidence as Evidence).sort()).toEqual(['bpm', 'hrJumps', 'pulsePresent', 'reactions', 'rhythm', 'stimulusCount', 'taskCount', 'tasksDone'])
     expect(quickDecision(body.evidence as Evidence)).toMatchObject({ pass: true, score: s.verdict?.score })
     expect(raw.length).toBeLessThan(400)
     expect(raw).not.toMatch(/frames|blink|gaze|yaw|red|green|samples|\[/)
     // The data panel shows the same bytes that were sent.
-    expect(s.net.filter((n) => n.direction === 'sent').map((n) => n.body)).toEqual([raw])
+    expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify').map((n) => n.body)).toEqual([raw])
   })
 
   it('passes the same person on many draws of instructions', async () => {
@@ -589,8 +594,8 @@ describe('CheckSession, quick level', () => {
 describe('CheckSession, strong level with the simulated device', { timeout: 40_000 }, () => {
   // The simulated device's own key, as the server derives it (server/core.ts deriveDeviceKey).
   const key = async () =>
-    import.meta.env.VITE_DEV_DEVICE_MASTER_KEY ? hmacHex(import.meta.env.VITE_DEV_DEVICE_MASTER_KEY, 'sim-01') : import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
-  const signed = async (pass: boolean, score: number) => hmacHex(await key(), deviceMessage(CHALLENGE.nonce, CHALLENGE.ctx, 'sim-01', pass, score))
+    import.meta.env.VITE_DEV_DEVICE_MASTER_KEY ? hmacHex(import.meta.env.VITE_DEV_DEVICE_MASTER_KEY, 'pulse-sim-pi-01') : import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
+  const signed = async (pass: boolean, score: number) => hmacHex(await key(), deviceMessage(CHALLENGE.nonce, CHALLENGE.ctx, 'pulse-sim-pi-01', pass, score))
 
   it("forwards the device's signed verdict unchanged", async () => {
     const device = simulatedDevice(true)
@@ -603,13 +608,13 @@ describe('CheckSession, strong level with the simulated device', { timeout: 40_0
     expect(s.tasks).toHaveLength(CONFIG.taskCount)
     expect(s.tasks.every((t) => t.done)).toBe(true)
     expect(s.verdict?.pass).toBe(true)
-    expect(s.verdict?.score).toBe(92)
+    expect(s.verdict?.score).toBe(s.deviceVerdict!.score)
 
     expect(r.posts).toHaveLength(1)
     const { body } = r.posts[0]
     expect(Object.keys(body).sort()).toEqual(['axes', 'challenge', 'deviceId', 'level', 'pass', 'score', 'sig'])
-    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', deviceId: 'sim-01', pass: true, score: 92, sig: s.deviceVerdict!.sig })
-    expect(body.sig).toBe(await signed(true, 92))
+    expect(body).toMatchObject({ challenge: CHALLENGE, level: 'strong', deviceId: 'pulse-sim-pi-01', pass: true, score: s.deviceVerdict!.score, sig: s.deviceVerdict!.sig })
+    expect(body.sig).toBe(await signed(true, s.deviceVerdict!.score))
     // The check ended when the device signed: baseline + tail after the start.
     expect(r.decidingAt - r.runningAt).toBeGreaterThanOrEqual(CONFIG.baselineMs + CONFIG.tailMs)
     expect(device.handlers).toEqual({})

@@ -23,8 +23,8 @@ export type { AxesSummary, Challenge, Evidence, Level, SiteVerifyRequest, SiteVe
 // A strong check waits up to 60 s for the device, after the challenge and the countdown.
 export const CHALLENGE_TTL_S = 120
 export const TOKEN_TTL_S = 60
-/** No real check is shorter than this (the quick one takes about 20 s, the strong one longer): a script answering at once is refused. */
-export const MIN_DURATION_S: Record<Level, number> = { quick: 10, strong: 10 }
+/** No real check is shorter than this (fast takes about 3 s, quick about 20 s, strong longer): a script answering at once is refused. */
+export const MIN_DURATION_S: Record<Level, number> = { fast: 1, quick: 10, strong: 10 }
 
 const HEX32 = /^[0-9a-f]{32}$/
 const HEX64_OR_EMPTY = /^([0-9a-f]{64})?$/
@@ -113,18 +113,21 @@ function validAxes(a: unknown): a is AxesSummary {
 
 const count = (v: unknown, max: number): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= max
 
-/** The quick level's counts, in shapes a real check can give; null when not. */
-function validEvidence(e: unknown): Evidence | null {
+/** A browser check's counts, in shapes a real check at that level can give; null when not. */
+function validEvidence(e: unknown, level: 'fast' | 'quick'): Evidence | null {
   if (!e || typeof e !== 'object') return null
   const x = e as Record<string, unknown>
   if (typeof x.pulsePresent !== 'boolean') return null
   if (x.bpm !== null && (typeof x.bpm !== 'number' || !Number.isFinite(x.bpm) || x.bpm < 0 || x.bpm > 260)) return null
   if (!count(x.stimulusCount, 10) || !count(x.reactions, x.stimulusCount) || !count(x.hrJumps, x.stimulusCount)) return null
   if (!count(x.taskCount, 10) || !count(x.tasksDone, x.taskCount)) return null
-  if (x.stimulusCount < QUICK_MIN_STIMULI || x.taskCount < QUICK_MIN_TASKS) return null
+  if (x.rhythm !== undefined && x.rhythm !== 'variable' && x.rhythm !== 'regular' && x.rhythm !== 'none') return null
+  // A fast check is one flash and nothing else; a quick one always gives at least these.
+  if (level === 'fast' ? x.stimulusCount < 1 : x.stimulusCount < QUICK_MIN_STIMULI || x.taskCount < QUICK_MIN_TASKS) return null
   return {
     pulsePresent: x.pulsePresent,
     bpm: x.bpm as number | null,
+    ...(x.rhythm !== undefined ? { rhythm: x.rhythm } : {}),
     reactions: x.reactions,
     stimulusCount: x.stimulusCount,
     hrJumps: x.hrJumps,
@@ -137,7 +140,7 @@ export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
   const problem = challengeProblem(body?.challenge, now)
   if (problem) return { ok: false, error: problem }
   const level = body.level
-  if (level !== 'quick' && level !== 'strong') return { ok: false, error: 'bad-level' }
+  if (level !== 'fast' && level !== 'quick' && level !== 'strong') return { ok: false, error: 'bad-level' }
   if (now - body.challenge.iat < MIN_DURATION_S[level]) return { ok: false, error: 'too-fast' }
 
   let pass: boolean
@@ -158,9 +161,10 @@ export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
     deviceId = body.deviceId
     axes = body.axes ?? null
   } else {
-    const evidence = validEvidence(body.evidence)
+    const evidence = validEvidence(body.evidence, body.level)
     if (!evidence) return { ok: false, error: 'bad-evidence' }
-    ;({ pass, score, axes } = quickDecision(evidence))
+    // Whatever the browser claims about pass, score or axes is ignored: they are worked out here.
+    ;({ pass, score, axes } = quickDecision(evidence, body.level))
   }
 
   const payload: TokenPayload = {

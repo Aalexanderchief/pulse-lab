@@ -1298,14 +1298,176 @@ input.address {
   gap: 10px;
 }
 
+/* One message on the wire: what way it went, to where, how big, then its body. */
 .net {
-  font: 0.8rem/1.5 var(--mono);
   background: var(--bg);
   border-radius: 12px;
-  padding: 12px 14px;
-  margin: 0;
+  padding: 10px 14px;
+  font-size: 0.85rem;
+}
+
+.net summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.net summary::-webkit-details-marker {
+  display: none;
+}
+
+.net-dir {
+  font-weight: 800;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.net-sent {
+  color: var(--pulse-ink);
+}
+
+.net-received {
+  color: var(--good-ink);
+}
+
+.net-what {
+  font: 0.8rem var(--mono);
+  margin-right: auto;
+  word-break: break-all;
+}
+
+.net pre {
+  font: 0.78rem/1.5 var(--mono);
+  margin: 10px 0 0;
   white-space: pre-wrap;
   word-break: break-all;
+  color: var(--ink-2);
+}
+
+.net mark {
+  background: var(--pulse-soft);
+  color: var(--ink);
+  border-radius: 4px;
+}
+
+/* Named fields (site, action, device, signature) as small labelled chips. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+
+.chips > div {
+  display: inline-flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  font-size: 0.75rem;
+  max-width: 100%;
+}
+
+.chips dt {
+  font-weight: 800;
+  color: var(--text-muted);
+}
+
+.chips dd {
+  margin: 0;
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.privacy-raw strong {
+  color: var(--good-ink);
+}
+
+/* The five steps of a check, from challenge to site. */
+.pipeline {
+  display: grid;
+  gap: 10px;
+  padding-bottom: 6px;
+}
+
+.pipeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pipeline-head h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.pipeline .chip {
+  box-shadow: none;
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.pipe {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.pipe-step {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg);
+  font-size: 0.82rem;
+}
+
+.pipe-mark {
+  grid-row: span 3;
+  font-weight: 800;
+  color: var(--faint);
+}
+
+.pipe-status,
+.pipe-detail {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.pipe-active .pipe-mark {
+  color: var(--pulse);
+}
+
+.pipe-done .pipe-mark {
+  color: var(--good);
+}
+
+.pipe-fail {
+  background: var(--pulse-soft);
+}
+
+.pipe-fail .pipe-mark,
+.pipe-fail .pipe-status {
+  color: var(--pulse-ink);
+}
+
+.pipe-skipped {
+  opacity: 0.55;
 }
 
 /* Demo controls drawer */
@@ -2280,5 +2442,387 @@ input.address {
 
   .verify .actions .primary.big {
     padding-block: clamp(0.6rem, 2vh, 1rem);
+  }
+}
+
+/* The three kinds of evidence: chips on the verdict, and the full panel under the check. */
+
+.axes-chips {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.axis-chip {
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.axis-chip strong {
+  color: var(--ink);
+}
+
+.axis-chip.axis-pass {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.axis-chip.axis-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.axis-chip.axis-fail {
+  background: var(--pulse-soft);
+  color: var(--pulse-ink);
+}
+
+.chip-bad {
+  background: var(--pulse-soft);
+  color: var(--pulse-ink);
+}
+
+.axes-panel .chip {
+  box-shadow: none;
+}
+
+.axes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.axis {
+  background: var(--bg);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  font-size: 0.85rem;
+  border-top: 3px solid var(--line);
+}
+
+.axis header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.axis h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.axis p {
+  margin: 0;
+}
+
+.axis-state {
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.axis-reading {
+  font-size: 1.3rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.axis-pass {
+  border-top-color: var(--good);
+}
+
+.axis-pass .axis-state {
+  color: var(--good-ink);
+}
+
+.axis-warn {
+  border-top-color: #f0a028;
+}
+
+.axis-warn .axis-state {
+  color: var(--warn);
+}
+
+.axis-fail {
+  border-top-color: var(--pulse);
+}
+
+.axis-fail .axis-state {
+  color: var(--pulse-ink);
+}
+
+.axis .evidence li {
+  background: var(--card);
+}
+
+.ev-name {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.callout {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  font-size: 0.88rem;
+}
+
+.callout-warn {
+  background: var(--warn-soft);
+  color: var(--ink-2);
+}
+
+/* Demo controls: the simulated device */
+
+.sim-box {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--bg);
+}
+
+.sim-box select {
+  font: inherit;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+.caps {
+  display: grid;
+  gap: 8px;
+}
+
+.seg button small {
+  font-weight: 600;
+  opacity: 0.6;
+}
+
+/* Phone: the hand and metal lab */
+
+.phone-tabs {
+  margin: 0 16px 8px;
+  align-self: center;
+}
+
+.phone-lab {
+  display: grid;
+  gap: 12px;
+}
+
+.phone-lab .phone-card {
+  justify-items: stretch;
+}
+
+.phone-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.small-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 0.8rem;
+}
+
+.compass-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+}
+
+.compass-readout {
+  display: grid;
+  gap: 4px;
+}
+
+.compass-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.compass-line .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.dot-gyro {
+  background: #1f9d63;
+}
+
+.dot-mag {
+  background: #f2b84b;
+}
+
+.dot-bad {
+  background: #ff3b4e;
+}
+
+.txt-ok {
+  color: var(--good-ink);
+}
+
+.txt-bad {
+  color: var(--pulse-ink);
+}
+
+.mono {
+  font-family: var(--mono);
+}
+
+.unit {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.phone-mag-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.bpm-warn {
+  color: var(--warn);
+}
+
+.notice,
+.ok {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 0.85rem;
+}
+
+.notice {
+  background: var(--warn-soft);
+  color: var(--ink-2);
+}
+
+.ok {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.phone-result {
+  display: grid;
+  gap: 12px;
+}
+
+.phone-result .verdict {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+
+.verdict-warn {
+  background: var(--warn-soft);
+}
+
+.phone-metrics {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  margin: 0;
+}
+
+.phone-metrics dt {
+  color: var(--text-muted);
+}
+
+.phone-metrics dd {
+  margin: 0;
+}
+
+.phone-history ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.verdict .axes-chips,
+.verify .verdict .axes-chips {
+  grid-column: 1 / -1;
+  display: flex;
+  margin: 10px 0 0;
+  padding: 0;
+  border-top: 0;
+  font-size: 0.8rem;
+}
+
+.verdict .axes-chips li::before {
+  content: none;
+}
+
+/* Under the check: the evidence and what left the device, side by side. Opening one closes the other,
+   and its body opens upward over the stage, so the screen still fits the window. */
+.foot-panels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: calc(100% - 56px);
+  max-width: 1184px;
+  margin: 24px auto 0;
+  position: relative;
+}
+
+.foot-panels .privacy {
+  flex: 1 1 300px;
+  width: auto;
+  max-width: none;
+  margin: 0;
+}
+
+.verify .foot-panels {
+  flex: none;
+  width: 92vw;
+  max-width: 92vw;
+  margin: clamp(0.5rem, 1.6vh, 1rem) auto;
+  gap: clamp(0.5rem, 1vw, 0.8rem);
+}
+
+.verify .foot-panels .privacy {
+  position: static;
+  width: auto;
+  max-width: none;
+  margin: 0;
+}
+
+@media (min-aspect-ratio: 16 / 10) and (min-width: 1400px) {
+  .verify .foot-panels {
+    width: min(92vw, 150vh);
+    max-width: min(92vw, 150vh);
+  }
+}
+
+.axes-panel summary .chip {
+  font-size: 0.75rem;
+}
+
+@media (max-width: 760px) {
+  .seg button small {
+    display: none;
   }
 }

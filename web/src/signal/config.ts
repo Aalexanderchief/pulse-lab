@@ -1,5 +1,5 @@
 // Every threshold the verdict depends on lives here, so the team tunes one file at the venue.
-import { QUICK_MIN_REACTIONS } from '../../server/protocol'
+import { QUICK_MIN_REACTIONS, type Level } from '../../server/protocol'
 
 export const CONFIG = {
   // Pulse
@@ -9,9 +9,9 @@ export const CONFIG = {
   minBpm: 45,
   maxBpm: 180,
   minBeats: 6,
-  minSnr: 0.4, // share of band power at the heartbeat frequency and its second harmonic
+  minSnr: 0.32, // share of band power at heartbeat frequency and its 2nd harmonic (tuned with Hann window in Task 1)
   maxIntervalCv: 0.25, // beat intervals that vary more than this are noise, not a heart
-  minRmssdMs: 2, // a perfectly regular beat is a generated one
+  minRmssdMs: 2, // a perfectly regular beat is either synthetic or a pacemaker
   maxBpmDisagreement: 0.15, // beats counted against the spectrum's peak
   pulseWindowMs: 12_000,
 
@@ -126,5 +126,12 @@ export const CONFIG = {
   // Quick level: flashes that must get a reaction (a pupil reflex or a blink). Set in server/protocol.ts,
   // because the server decides by the same rule.
   minReactions: QUICK_MIN_REACTIONS,
+  // Fast level: one flash at a random moment, no instructions, the reflex alone (a blink or the pupil).
+  fastFirstFlashMinMs: 800,
+  fastFirstFlashMaxMs: 1_500,
+  fastTailMs: 2_500, // the blink comes within 700 ms; the pupil needs the flash plus its first widening
   heartRateWindowMs: 6_000,
 } as const
+
+/** Flashes each level plans (the quick one may add one, up to quickFlashMax; a device always fires 3). */
+export const LEVEL_STIMULI: Record<Level, number> = { fast: 1, quick: CONFIG.quickFlashCount, strong: CONFIG.stimulusCount }

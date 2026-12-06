@@ -17,8 +17,6 @@ import json
 import os
 import time
 
-from websockets.asyncio.server import serve
-
 from check import Check, parse_start
 from test_check import ScriptedBody
 
@@ -32,19 +30,20 @@ class RealClock:
         return (time.monotonic() - self.start) * 1000
 
 
-async def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--dead", action="store_true")
-    args = parser.parse_args()
-    key = os.environ.get("DEVICE_KEY") or "dev-device-key-change-me"
+def make_handler(key: str, dead: bool, new_clock=RealClock):
+    """The WebSocket handler, apart from the server so the tests can drive it."""
 
     async def handler(ws) -> None:
         async def send(message: dict) -> None:
             await ws.send(json.dumps(message))
 
         async for raw in ws:
-            m = json.loads(raw)
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue  # not JSON: ignored, like any message the device does not know
+            if not isinstance(m, dict):
+                continue
             if m.get("cmd") == "hello":
                 await send({"type": "hello", "id": "pulse-fake", "fw": "fake", "pulse": True, "gyro": False,
                             "touch": False, "camera": False, "tasks": True, "sim": True})
@@ -52,13 +51,26 @@ async def main() -> None:
                 started = parse_start(m)
                 if started is None:
                     continue  # a nonce or ctx in the wrong shape is never signed
-                clock = RealClock()
-                body = ScriptedBody(clock, pulse=not args.dead, reacts=not args.dead)
-                check = Check(key=key, device_id="pulse-fake", body=body, send=send, now_ms=lambda: clock.t, sleep=asyncio.sleep, face_tasks=True)
+                clock = new_clock()
+                body = ScriptedBody(clock, pulse=not dead, reacts=not dead)
+                sleep = getattr(clock, "sleep", asyncio.sleep)
+                check = Check(key=key, device_id="pulse-fake", body=body, send=send, now_ms=lambda: clock.t, sleep=sleep, face_tasks=True)
                 await send(await check.run(*started))
 
-    print(f"Fake Pulse device on ws://localhost:{args.port} ({'dead' if args.dead else 'alive'})")
-    async with serve(handler, "0.0.0.0", args.port):
+    return handler
+
+
+async def main() -> None:
+    from websockets.asyncio.server import serve  # not needed by the tests
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--dead", action="store_true")
+    args = parser.parse_args()
+    key = os.environ.get("DEVICE_KEY") or "dev-device-key-change-me"
+    # Only this computer may connect: a stand-in has no business on the network.
+    print(f"Fake Pulse device on ws://127.0.0.1:{args.port} ({'dead' if args.dead else 'alive'})")
+    async with serve(make_handler(key, args.dead), "127.0.0.1", args.port):
         await asyncio.Future()
 
 

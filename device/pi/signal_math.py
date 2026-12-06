@@ -18,7 +18,7 @@ BAND_HIGH_HZ = 3.0
 MIN_BPM = 45
 MAX_BPM = 180
 MIN_BEATS = 6
-MIN_SNR = 0.4
+MIN_SNR = 0.32
 MAX_INTERVAL_CV = 0.25
 MIN_RMSSD_MS = 2.0
 MAX_BPM_DISAGREEMENT = 0.15
@@ -64,6 +64,7 @@ class PulseReading:
     cv: float = 0.0
     snr: float = 0.0
     beat_times_ms: list[float] = field(default_factory=list)
+    rhythm: str = "none"  # "variable", "regular" (synthetic or pacemaker) or "none"
 
 
 def resample(t_ms, v, fs: float = FS) -> np.ndarray:
@@ -84,7 +85,8 @@ def _spectrum(x: np.ndarray, fs: float) -> tuple[float, float]:
     """The strongest frequency in the band, and the share of band power near it and its second harmonic."""
     freqs = np.arange(BAND_LOW_HZ, BAND_HIGH_HZ + 1e-9, 0.02)
     n = np.arange(x.size)
-    power = np.abs(np.exp(-2j * np.pi * np.outer(freqs, n) / fs) @ x) ** 2
+    # A Hann window keeps one strong rhythm from leaking across the whole band.
+    power = np.abs(np.exp(-2j * np.pi * np.outer(freqs, n) / fs) @ (x * np.hanning(x.size))) ** 2
     peak = float(freqs[int(np.argmax(power))])
     near = (np.abs(freqs - peak) <= 0.15) | (np.abs(freqs - 2 * peak) <= 0.15)
     total = float(power.sum())
@@ -118,7 +120,7 @@ def analyse_pulse(t_ms, v) -> PulseReading:
     cv = float(np.std(intervals, ddof=1) / mean_iv) if intervals.size > 1 and mean_iv > 0 else 0.0
     r = PulseReading(False, "", bpm, rmssd, cv, snr, beats)
 
-    if snr < MIN_SNR:
+    if snr < MIN_SNR or snr - cv < 0.35:
         r.reason = "No steady rhythm in the signal"
     elif len(beats) < MIN_BEATS:
         r.reason = "Too few beats"
@@ -130,8 +132,10 @@ def analyse_pulse(t_ms, v) -> PulseReading:
         r.reason = "Beat intervals too irregular"
     elif rmssd < MIN_RMSSD_MS:
         r.reason = "Rhythm too perfect to be a heart"
+        r.rhythm = "regular"
     else:
         r.present = True
+        r.rhythm = "variable"
     return r
 
 
@@ -143,6 +147,7 @@ def skin_pulse(t_ms, r, g, b) -> tuple[list[float], list[float]]:
     if n < win:
         return [], []
     out = np.zeros(n)
+    overlaps = np.zeros(n)
     for start in range(0, n - win + 1):
         seg = slice(start, start + win)
         rn = R[seg] / (R[seg].mean() or 1.0)
@@ -154,6 +159,8 @@ def skin_pulse(t_ms, r, g, b) -> tuple[list[float], list[float]]:
         alpha = float(np.std(s1, ddof=1)) / sd2 if sd2 > 0 else 0.0
         h = s1 + alpha * s2
         out[seg] += h - h.mean()
+        overlaps[seg] += 1
+    out /= np.maximum(overlaps, 1)  # the ends are covered by fewer windows than the middle
     times = [float(t_ms[0]) + i * 1000.0 / FS for i in range(n)]
     return times, out.tolist()
 

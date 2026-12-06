@@ -1,9 +1,12 @@
-import { quickDecision, type Evidence } from '../../server/protocol'
+import { quickDecision, type AxesSummary, type AxisState, type Evidence, type Level } from '../../server/protocol'
 import { CONFIG } from './config'
 import type { PulseReading } from './peaks'
 import type { PupilPhases } from './pupil'
 import type { Side } from './reactions'
 import { TASK_NAME, type TaskResult } from './tasks'
+
+export type { AxesSummary, AxisState, Level } from '../../server/protocol'
+export { quorum } from '../../server/protocol'
 
 export interface StimulusEvidence {
   atMs: number
@@ -40,10 +43,20 @@ export function pupilMeasured(s: StimulusEvidence): boolean {
 }
 
 export interface Verdict {
+  level: Level
   pass: boolean
   score: number // 0 to 100
   reactions: number
+  /** The three kinds of evidence, each with one line for the screen. */
+  axes: AxesSummary
   reasons: string[]
+}
+
+export interface DecideOptions {
+  level?: Level
+  /** The device's own proof of a body (finger contact, a hand holding it); "na" with no device. */
+  physical?: Exclude<AxisState, 'warn'>
+  physicalNote?: string
 }
 
 /**
@@ -76,7 +89,9 @@ export function pupilReason(stimuli: readonly StimulusEvidence[]): string | null
 export function quickEvidence(pulse: PulseReading, stimuli: readonly StimulusEvidence[], tasks: readonly TaskResult[] = []): Evidence {
   return {
     pulsePresent: pulse.present,
-    bpm: pulse.present ? Math.round(pulse.bpm) : null,
+    // An even rhythm still has a rate: the server counts it as a warning, not as no pulse at all.
+    bpm: pulse.present || pulse.rhythm === 'regular' ? Math.round(pulse.bpm) : null,
+    rhythm: pulse.rhythm,
     reactions: stimuli.filter(reacted).length,
     stimulusCount: stimuli.length,
     hrJumps: stimuli.filter((s) => s.heartRateDelta !== null && s.heartRateDelta >= 2).length,
@@ -87,15 +102,26 @@ export function quickEvidence(pulse: PulseReading, stimuli: readonly StimulusEvi
 
 /**
  * The verdict. With face tasks, every task must be followed as well; without them (older callers,
- * the tests) it is pulse plus reactions only. Pass and score come from quickDecision, as on the server.
+ * the tests, the fast level) it is pulse plus reactions only. Pass, score and axes come from
+ * quickDecision, as on the server: fast needs the reflex alone, quick and strong two passing axes.
  */
-export function decide(pulse: PulseReading, stimuli: readonly StimulusEvidence[], tasks: readonly TaskResult[] = []): Verdict {
+export function decide(
+  pulse: PulseReading,
+  stimuli: readonly StimulusEvidence[],
+  tasks: readonly TaskResult[] = [],
+  options: DecideOptions = {},
+): Verdict {
+  const level = options.level ?? 'quick'
+  const physical = options.physical ?? 'na'
   const evidence = quickEvidence(pulse, stimuli, tasks)
-  const { pass, score } = quickDecision(evidence)
+  const { pass, score, axes } = quickDecision(evidence, level, physical)
   const reasons: string[] = []
   const { reactions, hrJumps: jumps } = evidence
+  const bpm = Math.round(pulse.bpm)
 
-  if (pulse.present) reasons.push(`Pulse found: ${Math.round(pulse.bpm)} beats per minute`)
+  if (axes.cardio === 'pass') reasons.push(`Pulse found: ${bpm} beats per minute`)
+  else if (axes.cardio === 'warn') reasons.push(`Heartbeat too regular (${bpm} beats per minute): a pacemaker, or a generated signal`)
+  else if (pulse.present) reasons.push(`Pulse of ${bpm} beats per minute is outside a human range`)
   else reasons.push(`No pulse: ${pulse.reason.toLowerCase()}`)
 
   if (reactions >= Math.min(CONFIG.minReactions, stimuli.length)) reasons.push(`Reacted to ${reactions} of ${stimuli.length} stimuli`)
@@ -113,5 +139,18 @@ export function decide(pulse: PulseReading, stimuli: readonly StimulusEvidence[]
       reasons.push(`Missed ${missed.join(', ')}`)
     }
   }
-  return { pass, score, reactions, reasons }
+  const physicalNote =
+    options.physicalNote ??
+    (physical === 'pass' ? 'The device felt a living body' : physical === 'fail' ? 'The device felt no living body' : 'No device attached')
+  if (physical === 'pass') reasons.push(`Body confirmed: ${physicalNote}`)
+  else if (physical === 'fail') reasons.push(`No body: ${physicalNote}`)
+
+  const cardioNote =
+    axes.cardio === 'pass'
+      ? `${bpm} BPM, a living rhythm${jumps > 0 ? ', rose after a flash' : ''}`
+      : axes.cardio === 'warn'
+        ? `${bpm} BPM, too regular (pacemaker or generated)`
+        : pulse.reason || 'No pulse'
+  axes.notes = { cardio: cardioNote, reflex: `${reactions} of ${stimuli.length} flashes got a reaction`, physical: physicalNote }
+  return { level, pass, score, reactions, axes, reasons }
 }

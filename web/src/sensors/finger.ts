@@ -32,7 +32,12 @@ export async function startFinger(video: HTMLVideoElement, onSample: (s: FingerS
   video.srcObject = stream
   video.muted = true
   video.playsInline = true
-  await video.play()
+  try {
+    await video.play()
+  } catch (e) {
+    for (const t of stream.getTracks()) t.stop() // do not leave the camera and flash on
+    throw e
+  }
 
   const canvas = document.createElement('canvas')
   canvas.width = 40

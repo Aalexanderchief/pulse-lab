@@ -1,17 +1,20 @@
 import QRCode from 'qrcode'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
+import type { AxesSummary, AxisState } from '../../server/protocol'
+import { AxesPanel } from '../components/AxesPanel'
 import { DataPanel } from '../components/DataPanel'
 import { Intro } from '../components/Intro'
 import { Wave } from '../components/Wave'
 import { Wordmark } from '../components/Wordmark'
-import { connectDevice, connectDeviceOverNetwork, serialSupported, type PulseDevice } from '../sensors/device'
+import { connectDevice, connectDeviceOverNetwork, serialSupported, type DeviceHandlers, type PulseDevice } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
+import { DEFAULT_SIM_CAPS, type DeviceHello, type SimCaps, type SimProfile } from '../sensors/device-types'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
 import { Series } from '../sensors/series'
-import { CheckSession, IDLE, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
-import { CONFIG } from '../signal/config'
+import { CheckSession, IDLE, isAndroidEnclave, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
+import { CONFIG, LEVEL_STIMULI } from '../signal/config'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
@@ -19,6 +22,75 @@ import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../
 const FAKE_VIDEO = '/attackers/fake.mp4'
 const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
+/** The Android app listens on the phone itself; adb forwards this laptop's port to it over USB. */
+const ANDROID_URL = 'ws://localhost:8765'
+const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
+
+const LEVELS: { level: Level; name: string; time: string }[] = [
+  { level: 'fast', name: 'Fast', time: '5 s' },
+  { level: 'quick', name: 'Quick', time: '20 s' },
+  { level: 'strong', name: 'Strong', time: '25 s' },
+]
+
+/** The simulated device's scripted bodies. Every one is labelled as simulated on screen. */
+const PROFILES: { id: SimProfile; name: string; note: string }[] = [
+  { id: 'living', name: 'Living person', note: 'Pulse, a faster heart after a flash and reflexes on time. Every axis passes.' },
+  { id: 'augmented', name: 'Person with a pacemaker', note: 'A rhythm too even for a heart: the pulse only warns, reflex and body carry it.' },
+  { id: 'deepfake', name: 'Simulated attacker: generated face', note: 'A screen showing a made-up face: no pulse, no reflex, no body.' },
+  { id: 'replay', name: 'Simulated attacker: replay', note: 'A recording of a real person: a pulse, but reactions at the wrong moments.' },
+  { id: 'revoked', name: 'Simulated stolen device', note: "A good check from a device on the server's revoked list: the server refuses it." },
+]
+
+const CAPS: { key: keyof SimCaps; name: string }[] = [
+  { key: 'camera', name: 'Camera' },
+  { key: 'ir', name: 'Infrared camera' },
+  { key: 'pulse', name: 'Pulse sensor' },
+  { key: 'gyro', name: 'Motion sensor' },
+  { key: 'leds', name: 'Lamps' },
+]
+
+/** What the server's refusals mean, in plain words. */
+const SERVER_ERRORS: Record<string, string> = {
+  'device-revoked': "This device is on the server's list of lost or stolen devices.",
+  'bad-signature': "The signature does not match this device's key: the verdict was changed after the device signed it.",
+  'too-fast': 'The answer came back faster than any real check can.',
+  'challenge-expired': 'The challenge expired before the verdict arrived.',
+  'bad-evidence': 'The counts sent are not ones a real check can give.',
+}
+
+const AXIS_NAME: { key: 'cardio' | 'reflex' | 'physical'; name: string }[] = [
+  { key: 'cardio', name: 'Heart' },
+  { key: 'reflex', name: 'Reflex' },
+  { key: 'physical', name: 'Body' },
+]
+const AXIS_TEXT: Record<AxisState, string> = { pass: 'pass', warn: 'warning', fail: 'fail', na: 'not measured' }
+
+/** Calls `lost` when the device drops, whether or not a check has its own handlers attached. */
+function watchForLoss(device: PulseDevice, lost: () => void): void {
+  const wrap = (h: DeviceHandlers): DeviceHandlers => ({
+    ...h,
+    onLost: () => {
+      lost()
+      h.onLost?.()
+    },
+  })
+  let current = wrap(device.handlers)
+  Object.defineProperty(device, 'handlers', {
+    configurable: true,
+    get: () => current,
+    set: (h: DeviceHandlers) => {
+      current = wrap(h)
+    },
+  })
+}
+
+/** The sensors a device says it has. The Android phone's hello has no field for its magnetometer or vibrator; it always has both. */
+function sensorNames(h: DeviceHello): string {
+  if (isAndroidEnclave(h) && !h.sim) return [h.gyro && 'motion', h.touch && 'touch', 'magnetometer', 'vibration'].filter(Boolean).join(', ')
+  return [h.camera && 'camera', h.ir && 'infrared', h.pulse && 'pulse', h.gyro && 'motion', h.touch && 'button', h.leds && 'lamps']
+    .filter(Boolean)
+    .join(', ')
+}
 
 const PHONE_TEXT: Record<PhoneStatus, string> = {
   waiting: 'Scan the code with the phone',
@@ -48,7 +120,16 @@ function download(name: string, blob: Blob) {
 
 export function Verify() {
   const [params, setParams] = useSearchParams()
-  const [level, setLevel] = useState<Level>(params.get('level') === 'strong' ? 'strong' : 'quick')
+  const [level, setLevel] = useState<Level>(() => {
+    const wanted = params.get('level')
+    return wanted === 'fast' || wanted === 'strong' ? wanted : 'quick'
+  })
+  // A site that embeds the check names itself and what is being approved (64 hex), as with reCAPTCHA.
+  const siteKey = params.get('siteKey') ?? undefined
+  const ctx = params.get('ctx') ?? undefined
+  const [simProfile, setSimProfile] = useState<SimProfile>('living')
+  const [simCaps, setSimCaps] = useState<SimCaps>({ ...DEFAULT_SIM_CAPS, camera: false })
+  const [simTasks, setSimTasks] = useState(false)
   const [contestant, setContestant] = useState<Contestant>('human')
   const [pulseSource, setPulseSource] = useState<PulseSourceKind>('face')
   const [forge, setForge] = useState(false)
@@ -80,6 +161,7 @@ export function Verify() {
   const phoneSeries = useRef(new Series())
   const phoneHost = useRef<PhoneHost | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
+  const mounted = useRef(true)
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
 
@@ -163,10 +245,25 @@ export function Verify() {
     }
   }, [pulseSource])
 
-  useEffect(() => () => session.current?.stop(), [])
+  // Leaving the screen ends the run and lets go of the device.
+  const deviceRef = useRef<PulseDevice | null>(null)
+  useEffect(() => {
+    deviceRef.current = device
+  }, [device])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      session.current?.stop()
+      void deviceRef.current?.close()
+    }
+  }, [])
+
+  // The Android phone does the check in the hand: no face, no camera on this laptop.
+  const onPhone = level === 'strong' && !!device && isAndroidEnclave(device.hello)
 
   // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
-  const needsFace = contestant === 'human' && !(level === 'strong' && device?.hello.camera)
+  const needsFace = contestant === 'human' && !(level === 'strong' && (device?.hello.camera || onPhone))
   useEffect(() => {
     const el = video.current
     if (!needsFace || running || cameraError || !el) return
@@ -239,6 +336,8 @@ export function Verify() {
       device,
       forge,
       replay: contestant === 'replay' ? replay : null,
+      siteKey,
+      ctx,
       onChange: (snapshot) => {
         setS(snapshot)
         if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
@@ -248,19 +347,32 @@ export function Verify() {
     })
     session.current = run
     await run.start()
-  }, [contestant, device, forge, level, pulseSource, replay])
+  }, [contestant, device, forge, level, pulseSource, replay, siteKey, ctx])
 
-  const plugIn = async (overNetwork = false) => {
+  const dropDevice = (gone: PulseDevice) => {
+    setDevice((d) => (d === gone ? null : d))
+    setPreview('')
+    setDeviceError('The Pulse device disconnected.')
+    void gone.close()
+  }
+
+  const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
     setDeviceError('')
     try {
-      const found = overNetwork ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
-      if (overNetwork) localStorage.setItem('pulse-device-url', deviceUrl)
+      const found =
+        link === 'android' ? await connectDeviceOverNetwork(ANDROID_URL) : link === 'network' ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
+      if (!mounted.current) return void found.close()
+      if (link === 'network') localStorage.setItem('pulse-device-url', deviceUrl)
+      watchForLoss(found, () => dropDevice(found))
       found.onPreview = setPreview
       setDevice(found)
     } catch (e) {
-      setDeviceError(e instanceof Error ? e.message : String(e))
+      const message = e instanceof Error ? e.message : String(e)
+      setDeviceError(link === 'android' ? `${message} Open the Pulse app on the phone, plug it in by USB, then run: ${ANDROID_FORWARD}` : message)
     }
   }
+
+  const useSimulated = () => setDevice(simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks }))
 
   const saveReplay = () => {
     if (!session.current) return
@@ -278,17 +390,21 @@ export function Verify() {
       ? 'Connect the Pulse device first'
       : contestant === 'replay' && !replay
         ? 'No replay recorded yet'
-        : contestant === 'human' && cameraError && !device?.hello.camera
+        : contestant === 'human' && cameraError && !device?.hello.camera && !onPhone
           ? cameraError
           : ''
 
   // Nothing else in the way: the face must be ready before the check can start.
   const faceHint = !blocked && !running && needsFace && !face.ready ? FACE_HINT[face.state] : ''
 
+  // A device with no pulse sensor (the phone) must not borrow this camera's reading.
+  const pulseUnmeasured = s.deviceVerdict ? s.deviceVerdict.axes?.cardio === 'na' : onPhone && !device?.hello.pulse
   // Once the device has decided, its own reading is the one that counts.
-  const shownBpm = s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
+  const shownBpm = pulseUnmeasured ? 0 : s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
 
   const rejected = s.phase === 'done' && s.server !== null && !s.server.ok
+  const siteStep = s.pipeline.find((p) => p.stage === 'siteverify')
+  const siteRefused = s.phase === 'done' && !rejected && siteStep?.status === 'fail' && /mismatch/.test(siteStep.detail ?? '')
   const banner =
     s.phase !== 'done' || !s.verdict
       ? null
@@ -296,9 +412,18 @@ export function Verify() {
         ? {
             tone: 'bad',
             title: 'Rejected by the server',
-            sub: s.server?.error === 'bad-signature' ? 'The verdict was changed after the device signed it.' : `The server said: ${s.server?.error}`,
+            sub: SERVER_ERRORS[s.server?.error ?? ''] ?? `The server said: ${s.server?.error}`,
           }
-        : s.verdict.pass
+        : siteRefused
+          ? {
+              tone: 'bad',
+              title: 'Refused by the site',
+              sub:
+                siteStep?.detail === 'context-mismatch'
+                  ? 'The signature is real, but it was for a different action than the one being approved.'
+                  : 'The token was issued for a different site.',
+            }
+          : s.verdict.pass
           ? {
               tone: 'good',
               title: level === 'strong' ? "You're human. Signed." : "You're human.",
@@ -364,12 +489,12 @@ export function Verify() {
           <Wordmark />
         </Link>
         <div className="seg" role="group" aria-label="Check level">
-          <button className={level === 'quick' ? 'on' : ''} disabled={running} onClick={() => setLevel('quick')}>
-            Quick
-          </button>
-          <button className={level === 'strong' ? 'on' : ''} disabled={running} onClick={() => setLevel('strong')}>
-            Strong
-          </button>
+          {LEVELS.map((l) => (
+            <button key={l.level} className={level === l.level ? 'on' : ''} aria-pressed={level === l.level} disabled={running} onClick={() => setLevel(l.level)}>
+              {l.name}
+              <small> {l.time}</small>
+            </button>
+          ))}
         </div>
         <button className="ghost demo-toggle" onClick={() => setDrawer(true)} aria-expanded={drawer} aria-controls="demo-drawer" aria-label="Demo controls">
           <SlidersIcon />
@@ -397,7 +522,10 @@ export function Verify() {
               </span>
             )}
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
-            {device?.simulated && <span className="chip chip-warn">Simulated device</span>}
+            {level === 'strong' && device?.simulated && (
+              <span className="chip chip-warn">Simulated device{device.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}</span>
+            )}
+            {onPhone && <span className="chip chip-ok">Android phone · {sensorNames(device!.hello)}</span>}
             {level === 'strong' && s.fingerOn !== null && (
               <span className={`chip ${s.fingerOn ? 'chip-ok' : 'chip-warn'}`}>{s.fingerOn ? 'Finger on the sensor' : 'Place a finger on the sensor'}</span>
             )}
@@ -489,6 +617,7 @@ export function Verify() {
                 <p>{banner.sub}</p>
                 <p className="verdict-score">Score {s.verdict!.score} of 100</p>
               </div>
+              <AxesChips axes={s.verdict!.axes} />
               <ul>
                 {s.verdict!.reasons.map((r) => (
                   <li key={r}>{r}</li>
@@ -504,7 +633,17 @@ export function Verify() {
           ) : (
             <div className="headline">
               <h1>
-                {s.task ? TASK_TEXT[s.task.kind] : s.lookHere ? 'Look at the dot' : s.phase === 'idle' && level === 'strong' ? 'Strong check' : head.title}
+                {s.task
+                  ? TASK_TEXT[s.task.kind]
+                  : s.lookHere
+                    ? 'Look at the dot'
+                    : s.phase === 'idle' && level === 'strong'
+                      ? 'Strong check'
+                      : s.phase === 'idle' && level === 'fast'
+                        ? 'Fast check'
+                        : onPhone && running
+                          ? 'Hold the phone'
+                          : head.title}
               </h1>
               <p>
                 {s.task
@@ -515,9 +654,15 @@ export function Verify() {
                     ? s.message
                     : s.phase === 'idle'
                       ? level === 'strong'
-                        ? STRONG_INTRO
-                        : QUICK_INTRO
-                      : head.sub}
+                        ? onPhone
+                          ? PHONE_INTRO
+                          : STRONG_INTRO
+                        : level === 'fast'
+                          ? FAST_INTRO
+                          : QUICK_INTRO
+                      : onPhone && running
+                        ? s.message
+                        : head.sub}
               </p>
             </div>
           )}
@@ -543,7 +688,9 @@ export function Verify() {
             </div>
             {!showEvidence && <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />}
             <p className="caption">
-              {s.deviceVerdict
+              {pulseUnmeasured
+                ? 'This device does not read a pulse'
+                : s.deviceVerdict
                 ? s.deviceVerdict.bpm
                   ? 'Pulse read and signed by the device'
                   : 'The device found no pulse'
@@ -557,7 +704,7 @@ export function Verify() {
 
           {!showEvidence && (
             <ol className="checks" aria-label="Checks">
-              {Array.from({ length: s.taskTotal || CONFIG.taskCount }, (_, i) => {
+              {Array.from({ length: level === 'fast' || onPhone ? s.taskTotal : s.taskTotal || CONFIG.taskCount }, (_, i) => {
                 const done = s.tasks[i]
                 const live = s.task?.index === i
                 const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
@@ -573,7 +720,7 @@ export function Verify() {
               })}
               {Array.from(
                 {
-                  length: Math.max(s.stimuli.length, level === 'quick' ? CONFIG.quickFlashCount : CONFIG.stimulusCount),
+                  length: Math.max(s.stimuli.length, LEVEL_STIMULI[level]),
                 },
                 (_, i) => {
                   const e = s.stimuli[i]
@@ -614,7 +761,23 @@ export function Verify() {
         </section>
       </main>
 
-      <DataPanel s={s} />
+      <div className="foot-panels">
+        <AxesPanel
+          level={level}
+          axes={s.axes ?? s.verdict?.axes ?? null}
+          pulse={s.pulse}
+          stimuli={s.stimuli}
+          deviceVerdict={s.deviceVerdict}
+          physicalSensors={
+            level === 'strong' && device
+              ? [device.hello.ir && 'infrared camera', device.hello.gyro && 'motion sensor', onPhone && !device.hello.sim && 'magnetometer'].filter(
+                  (x): x is string => !!x,
+                )
+              : []
+          }
+        />
+        <DataPanel s={s} />
+      </div>
 
       <div className={`scrim ${drawer ? 'open' : ''}`} onClick={() => setDrawer(false)} aria-hidden="true" />
       <aside id="demo-drawer" className={`drawer ${drawer ? 'open' : ''}`} aria-label="Demo controls" inert={!drawer}>
@@ -684,11 +847,7 @@ export function Verify() {
                   <strong>{device.hello.id}</strong> connected
                   <span className="muted">
                     {' '}
-                    (
-                    {[device.hello.camera && 'camera', device.hello.pulse && 'pulse', device.hello.gyro && 'motion', device.hello.touch && 'button']
-                      .filter(Boolean)
-                      .join(', ')}
-                    )
+                    ({sensorNames(device.hello)})
                   </span>
                 </span>
                 <button
@@ -705,17 +864,43 @@ export function Verify() {
               </div>
             ) : (
               <div className="device-connect">
-                <button disabled={!serialSupported} onClick={() => void plugIn()}>
+                <button disabled={!serialSupported} onClick={() => void plugIn('usb')}>
                   Connect over USB
                 </button>
                 <div className="row">
                   <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
-                  <button onClick={() => void plugIn(true)}>Connect</button>
+                  <button onClick={() => void plugIn('network')}>Connect</button>
                 </div>
+                <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
+                <span className="small muted">
+                  Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
+                </span>
                 {import.meta.env.DEV && (
-                  <div className="row">
-                    <button onClick={() => setDevice(simulatedDevice(true))}>Simulated device</button>
-                    <button onClick={() => setDevice(simulatedDevice(false))}>Simulated, sensor empty</button>
+                  <div className="sim-box">
+                    <label className="field">
+                      Simulated device
+                      <select value={simProfile} onChange={(e) => setSimProfile(e.target.value as SimProfile)}>
+                        {PROFILES.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <span className="small muted">{PROFILES.find((p) => p.id === simProfile)?.note}</span>
+                    <div className="caps" role="group" aria-label="Sensors of the simulated device">
+                      {CAPS.map((c) => (
+                        <label key={c.key} className="check">
+                          <input type="checkbox" checked={simCaps[c.key]} onChange={() => setSimCaps((x) => ({ ...x, [c.key]: !x[c.key] }))} />
+                          {c.name}
+                        </label>
+                      ))}
+                      <label className="check">
+                        <input type="checkbox" checked={simTasks} onChange={(e) => setSimTasks(e.target.checked)} />
+                        Gives the instructions itself, as the Pi
+                      </label>
+                    </div>
+                    <button onClick={useSimulated}>Use the simulated device</button>
                   </div>
                 )}
               </div>
@@ -790,10 +975,27 @@ const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
   done: { title: '', sub: '' },
   error: { title: 'Something went wrong', sub: '' },
 }
+const FAST_INTRO =
+  'Face the camera and look at the dot under it. One surprise flash, a few seconds in, and only your reflex is judged. About 5 seconds. For low-risk pages.'
+const PHONE_INTRO =
+  'Hold the Android phone in your hand. It buzzes and listens to how your hand answers, then signs its verdict. Nothing it measures leaves the phone.'
 const QUICK_INTRO =
   'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
 const STRONG_INTRO =
   'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 25 seconds. The device reads your pulse and signs its verdict.'
+/** The three kinds of evidence, each with its state and, on hover, its line. */
+function AxesChips({ axes }: { axes: AxesSummary }) {
+  return (
+    <ul className="axes-chips" aria-label="Evidence">
+      {AXIS_NAME.map(({ key, name }) => (
+        <li key={key} className={`axis-chip axis-${axes[key]}`} title={axes.notes?.[key]}>
+          <strong>{name}</strong> {AXIS_TEXT[axes[key]]}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 function pct(share: number): string {
   return `${Math.abs(Math.round(share * 100))}%`
 }

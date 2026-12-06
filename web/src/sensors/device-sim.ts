@@ -1,10 +1,38 @@
-// A stand-in for the board, for developing the strong check before the hardware exists.
-// Only reachable in `npm run dev`. It signs with the dev key from .env.local, which the
+// The simulated device: a stand-in for the Pi or the ESP32 with a scripted body in front of it.
+// It streams the same messages, times the same 3 stimuli and signs the same HMAC as the hardware,
+// so the whole flow runs with no components on the desk. Only reachable in `npm run dev`, and
+// always labelled as simulated on screen. It signs with the dev key from .env.local, which the
 // deployed site never has, so a simulated verdict cannot pass the real server.
 import { deviceMessage } from '../../server/protocol'
 import { CONFIG } from '../signal/config'
 import { pickTasks } from '../signal/tasks'
-import type { DeviceTask, PulseDevice } from './device'
+import { quorum, type AxesSummary } from '../signal/verdict'
+import type { Side } from '../signal/reactions'
+import type { DeviceTask, PulseDevice, SimProfile, SimulatedDeviceOptions } from './device-types'
+
+const SAMPLE_MS = 20
+/** 900 ms is a whole number of samples at both 50 Hz and 30 Hz, so the paced beat stays exactly flat. */
+const PACED_BEAT_MS = 900
+const RESTING_BPM = 69
+const STARTLE_BPM = 9
+const FLINCH_MS = 160
+
+interface Body {
+  pulse: 'natural' | 'paced' | 'none'
+  /** Answers each stimulus: blink or gaze, flinch, and (with a natural heart) a faster pulse. */
+  reacts: boolean
+  /** Skin under infrared and the tremor of a living hand, as opposed to a flat, still screen. */
+  physical: boolean
+}
+
+const BODIES: Record<SimProfile, Body> = {
+  living: { pulse: 'natural', reacts: true, physical: true },
+  augmented: { pulse: 'paced', reacts: true, physical: true },
+  deepfake: { pulse: 'none', reacts: false, physical: false },
+  // A recording carries a real pulse, but its blinks happened before anyone chose the stimuli.
+  replay: { pulse: 'natural', reacts: false, physical: false },
+  revoked: { pulse: 'natural', reacts: true, physical: true },
+}
 
 async function hmacHex(key: string, message: string): Promise<string> {
   const enc = new TextEncoder()
@@ -13,81 +41,197 @@ async function hmacHex(key: string, message: string): Promise<string> {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-const SIM_ID = 'sim-01'
-
-/** This stand-in's own key, as the server derives it (server/core.ts deriveDeviceKey) from the dev keys in .env.local. */
-async function simKey(): Promise<string> {
-  const master = import.meta.env.VITE_DEV_DEVICE_MASTER_KEY
-  if (master) return hmacHex(master, SIM_ID)
-  return import.meta.env.VITE_DEV_DEVICE_KEY || 'no-key'
+/**
+ * Development keys only. The DEV test is what keeps a key out of a production bundle: Vite
+ * replaces it with `false` there and drops the branch. Without a key the server rejects the verdict.
+ */
+async function sign(deviceId: string, message: string): Promise<string> {
+  if (import.meta.env.DEV) {
+    const master = import.meta.env.VITE_DEV_DEVICE_MASTER_KEY
+    const key = master ? await hmacHex(master, deviceId) : import.meta.env.VITE_DEV_DEVICE_KEY
+    if (key) return hmacHex(key, message)
+  }
+  return '0'.repeat(64)
 }
 
-/**
- * `alive` false imitates a device with nothing on its sensor: it signs a failed verdict.
- * `withTasks` imitates the Raspberry Pi: it gives two face tasks first and, having no camera,
- * counts them as followed when alive. Without it, it is an ESP32 and the browser gives the tasks.
- */
-export function simulatedDevice(alive: boolean, withTasks = false): PulseDevice {
-  const timers: number[] = []
-  let sampler = 0
-  // The session swaps `device.handlers` for its own, so always read them off the device.
+export function simulatedDevice(options: SimulatedDeviceOptions): PulseDevice {
+  const { profile, tasks: withTasks = false } = options
+  const caps = { ...options.caps }
+  const body = BODIES[profile]
+  const deviceId = profile === 'revoked' ? 'pulse-revoked-01' : 'pulse-sim-pi-01'
+  const timers: ReturnType<typeof setTimeout>[] = []
+  let sampler: ReturnType<typeof setInterval> | undefined
+  /** Raised by every start and close, so a verdict still being signed for an old run is dropped. */
+  let run = 0
+
+  const clearAll = () => {
+    clearInterval(sampler)
+    sampler = undefined
+    for (const t of timers.splice(0)) clearTimeout(t)
+  }
+
+  const canSeeReaction = caps.camera || caps.ir || caps.gyro
+  const canJudgeBody = caps.ir || caps.gyro
+
   const device: PulseDevice = {
-    hello: { id: SIM_ID, fw: 'simulated', pulse: true, gyro: true, touch: false, tasks: withTasks },
+    hello: {
+      id: deviceId,
+      fw: 'sim-0.2',
+      pulse: caps.pulse,
+      gyro: caps.gyro,
+      touch: false,
+      camera: caps.camera,
+      ir: caps.ir,
+      leds: caps.leds,
+      sim: true,
+      // Like the Raspberry Pi: it gives two face tasks itself. Without, it is an ESP32 and the browser gives them.
+      tasks: withTasks,
+    },
     simulated: true,
     handlers: {},
     start(nonce, ctx) {
-      // As every device does: the count is its own, whatever the browser would like.
-      const stimuli = CONFIG.stimulusCount
+      clearAll()
+      const thisRun = ++run
       const t0 = performance.now()
-      sampler = window.setInterval(() => {
-        const ms = performance.now() - t0
-        // About 69 beats per minute, drifting slightly as a real heart does. Computed from the
-        // clock, because a busy tab calls this less often than every 20 ms.
-        const phase = 2 * Math.PI * 1.15 * (ms / 1000) + 0.8 * Math.sin(0.6 * (ms / 1000))
-        const wave = alive ? Math.cos(phase) + 0.3 * Math.cos(2 * phase) : 0
-        device.handlers.onSample?.(ms, 50_000 + 400 * wave + 20 * (Math.random() - 0.5), 0)
-      }, 20)
-      // Same timing as device/pi/check.py: tasks from 1.5 s, the surprise at a random moment after them.
+      const clock = () => performance.now() - t0
+
+      // Same timing as device/pi/check.py: tasks from 1.5 s, the first surprise at a random moment
+      // after them; without tasks, as the ESP32, after the baseline. As every device does, it fires
+      // CONFIG.stimulusCount whatever the browser would like.
       const kinds = withTasks ? pickTasks(CONFIG.taskCount, Math.random) : []
       const given: DeviceTask[] = []
+      // A recording or a screen cannot follow an instruction nobody knew in advance.
+      const follows = body.reacts
       kinds.forEach((kind, i) => {
         const shownAt = CONFIG.taskFirstMs + i * (CONFIG.taskWindowMs + CONFIG.taskGapMs)
-        const ms = alive ? 500 + Math.round(Math.random() * 400) : null
-        given.push({ kind, done: alive, ms })
-        timers.push(window.setTimeout(() => device.handlers.onTask?.(i, kind, CONFIG.taskWindowMs), shownAt))
+        const ms = follows ? 500 + Math.round(Math.random() * 400) : null
+        given.push({ kind, done: follows, ms })
+        timers.push(setTimeout(() => device.handlers.onTask?.(i, kind, CONFIG.taskWindowMs), shownAt))
         timers.push(
-          window.setTimeout(
-            () => device.handlers.onTaskDone?.(i, alive, ms, alive ? `followed after ${ms} ms (simulated)` : 'nothing on the sensor'),
+          setTimeout(
+            () => device.handlers.onTaskDone?.(i, follows, ms, follows ? `followed after ${ms} ms (simulated)` : 'not followed (simulated)'),
             shownAt + CONFIG.taskWindowMs + 150,
           ),
         )
       })
       const tasksEnd = CONFIG.taskFirstMs + kinds.length * (CONFIG.taskWindowMs + CONFIG.taskGapMs) - CONFIG.taskGapMs
+      const stimuli: { at: number; side: Side; reactMs: number }[] = []
       let at = withTasks
         ? tasksEnd + CONFIG.flashAfterTasksMinMs + Math.random() * (CONFIG.flashAfterTasksMaxMs - CONFIG.flashAfterTasksMinMs)
         : CONFIG.baselineMs
-      let lastAt = at
-      for (let i = 0; i < stimuli; i++) {
-        const side = Math.random() < 0.5 ? 'L' : 'R'
-        lastAt = at
-        timers.push(window.setTimeout(() => device.handlers.onStimulus?.(i, side, performance.now() - t0), at))
-        if (alive) timers.push(window.setTimeout(() => device.handlers.onReaction?.(i, 190 + Math.round(Math.random() * 60)), at + 250))
+      for (let i = 0; i < CONFIG.stimulusCount; i++) {
+        const side: Side = Math.random() < 0.5 ? 'L' : 'R'
+        stimuli.push({ at, side, reactMs: 190 + Math.round(Math.random() * 60) })
         at += CONFIG.stimulusGapMinMs + Math.random() * (CONFIG.stimulusGapMaxMs - CONFIG.stimulusGapMinMs)
       }
+      const endAt = stimuli[stimuli.length - 1].at + CONFIG.tailMs
+
+      let sampleAt = 0
+      let cycles = 0
+      const bpmAt = (ms: number) => {
+        // Breathing and a slower wave: the variation a resting heart always has.
+        let bpm = RESTING_BPM + 3 * Math.sin((2 * Math.PI * ms) / 4100) + 1.5 * Math.sin((2 * Math.PI * ms) / 2300)
+        if (body.reacts) {
+          for (const s of stimuli) {
+            const since = ms - s.at - 500
+            if (since > 0) bpm += STARTLE_BPM * Math.min(1, since / 700) * Math.exp(-since / 3500)
+          }
+        }
+        return bpm
+      }
+      const emitSample = (ms: number) => {
+        let wave: number
+        if (body.pulse === 'none') {
+          wave = 0.15 * (Math.random() - 0.5) // sensor noise, no heart
+        } else {
+          if (body.pulse === 'paced') cycles = ms / PACED_BEAT_MS
+          else cycles += (bpmAt(ms) / 60) * (SAMPLE_MS / 1000)
+          wave = Math.cos(2 * Math.PI * cycles) + 0.3 * Math.cos(4 * Math.PI * cycles)
+        }
+        let motion = 0
+        if (caps.gyro) {
+          motion = body.physical ? 0.02 + 0.015 * Math.random() : 0.001
+          const flinch = body.reacts && stimuli.some((s) => ms >= s.at + s.reactMs && ms < s.at + s.reactMs + FLINCH_MS)
+          if (flinch) motion += 0.4
+        }
+        device.handlers.onSample?.(ms, caps.pulse ? 50_000 + 400 * wave : 0, motion)
+      }
+      if (caps.pulse || caps.gyro) {
+        sampler = setInterval(() => {
+          // Samples carry their nominal times, so a late timer does not bend the rhythm.
+          for (; sampleAt <= clock(); sampleAt += SAMPLE_MS) emitSample(sampleAt)
+        }, SAMPLE_MS)
+      }
+
+      let reactions = 0
+      const axes = (): AxesSummary => {
+        const cardio = !caps.pulse ? 'na' : body.pulse === 'natural' ? 'pass' : body.pulse === 'paced' ? 'warn' : 'fail'
+        const reflex = !canSeeReaction ? 'na' : reactions >= 2 ? 'pass' : 'fail'
+        const physical = !canJudgeBody ? 'na' : body.physical ? 'pass' : 'fail'
+        const startle = caps.pulse && body.reacts && body.pulse === 'natural' && reactions > 0
+        return {
+          cardio,
+          reflex,
+          physical,
+          stimulusLocked: reflex === 'pass' || startle,
+          notes: {
+            cardio: {
+              pass: 'Simulated: natural variable heartbeat',
+              warn: 'Simulated: flat, paced rhythm (pacemaker)',
+              fail: 'Simulated: no pulse',
+              na: 'Pulse sensor not attached',
+            }[cardio],
+            reflex: !canSeeReaction
+              ? 'No sensor that can see a reaction'
+              : `Simulated: ${reactions} of ${stimuli.length} stimuli reacted${profile === 'replay' ? ' (blinks at the wrong moments)' : ''}`,
+            physical: {
+              pass: 'Simulated: living skin and micro-motion',
+              fail: 'Simulated: flat screen, no micro-motion',
+              na: 'No infrared or motion sensor attached',
+            }[physical],
+          },
+        }
+      }
+
+      stimuli.forEach((s, i) => {
+        timers.push(setTimeout(() => device.handlers.onStimulus?.(i, s.side, clock()), s.at))
+        if (body.reacts && canSeeReaction) {
+          timers.push(
+            setTimeout(() => {
+              reactions++
+              device.handlers.onReaction?.(i, s.reactMs)
+              device.handlers.onAxes?.(axes())
+            }, s.at + s.reactMs),
+          )
+        }
+      })
+
       timers.push(
-        window.setTimeout(async () => {
-          window.clearInterval(sampler)
-          const pass = alive
-          const score = alive ? 92 : 0
-          const sig = await hmacHex(await simKey(), deviceMessage(nonce, ctx, SIM_ID, pass, score))
-          const axes = { cardio: alive ? 'pass' : 'fail', reflex: alive ? 'pass' : 'fail', physical: alive ? 'pass' : 'fail', stimulusLocked: alive } as const
-          device.handlers.onVerdict?.({ nonce, ctx, deviceId: SIM_ID, axes, pass, score, bpm: alive ? 69 : 0, reactions: alive ? stimuli : 0, tasks: given, sig })
-        }, lastAt + CONFIG.tailMs),
+        setTimeout(async () => {
+          clearAll()
+          const final = axes()
+          const pass = quorum('strong', final, given.filter((t) => t.done).length, given.length)
+          const startled = body.reacts && body.pulse === 'natural' && caps.pulse
+          const score = Math.round(
+            Math.min(
+              100,
+              (final.cardio === 'pass' ? 45 : final.cardio === 'warn' ? 15 : 0) +
+                (given.length ? (20 * reactions) / stimuli.length + (15 * given.filter((t) => t.done).length) / given.length : (35 * reactions) / stimuli.length) +
+                (final.physical === 'pass' ? 15 : 0) +
+                (startled ? 5 : 0),
+            ),
+          )
+          const bpm = !caps.pulse || body.pulse === 'none' ? 0 : body.pulse === 'paced' ? 60_000 / PACED_BEAT_MS : (60 * cycles) / (sampleAt / 1000)
+          const sig = await sign(deviceId, deviceMessage(nonce, ctx, deviceId, pass, score))
+          if (thisRun !== run) return
+          device.handlers.onAxes?.(final)
+          device.handlers.onVerdict?.({ nonce, ctx, deviceId, pass, score, bpm: Math.round(bpm), reactions, tasks: given, axes: final, sig })
+        }, endAt),
       )
     },
     async close() {
-      window.clearInterval(sampler)
-      for (const t of timers) window.clearTimeout(t)
+      run++
+      clearAll()
     },
   }
   return device

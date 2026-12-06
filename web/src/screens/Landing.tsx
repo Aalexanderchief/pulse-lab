@@ -38,9 +38,13 @@ export function Landing() {
             Start quick check
             <span className="button-sub">Camera · about 20 seconds</span>
           </Link>
+          <Link to="/verify?level=fast" className="button big">
+            Fast check
+            <span className="button-sub">One reflex · about 5 seconds</span>
+          </Link>
           <Link to="/verify?level=strong" className="button big">
             Strong check
-            <span className="button-sub">Signed by the Pulse device</span>
+            <span className="button-sub">Signed by the Pulse device or phone</span>
           </Link>
         </div>
       </main>
@@ -59,8 +63,8 @@ export function Landing() {
 
       <footer className="landing-foot">
         <p>
-          Camera frames and pulse samples stay on your device. Only a yes or no with a score is sent, and the server has no
-          database. Pulse tells a site that someone is alive, never who.
+          Camera frames and pulse samples stay on your device: <strong>0 bytes</strong> of them reach the server. Only a yes or no
+          with a score is sent, and the server has no database. Pulse tells a site that someone is alive, never who.
         </p>
       </footer>
     </div>

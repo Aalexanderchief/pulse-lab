@@ -18,6 +18,7 @@ export default function App() {
         <Route path="/verify" element={<Verify />} />
         <Route path="/phone" element={<Phone />} />
         <Route path="/pupil" element={<PupilLab />} />
+        <Route path="*" element={<Landing />} />
       </Routes>
     </HashRouter>
   )

@@ -1,5 +1,5 @@
 import { CONFIG } from './config'
-import { bandpass, mean, resample, std } from './filters'
+import { bandpass, isEvenlySampled, mean, median, resample, std } from './filters'
 
 /** Peak positions as fractional sample indices (parabolic fit around each local maximum). */
 export function findPeaks(x: readonly number[], fs: number, minDistanceS = 0.33): number[] {
@@ -28,20 +28,51 @@ export interface IntervalStats {
   rmssdMs: number
   /** Standard deviation of the intervals over their mean. */
   cv: number
+  /** Share of intervals set aside as missed or doubled beats, 0 to 1. */
+  outlierShare: number
+}
+
+/** An interval far from the median is a missed or an invented beat, not the heart's rhythm. */
+const SHORTEST_OF_MEDIAN = 0.55
+const LONGEST_OF_MEDIAN = 1.6
+/** More set-aside intervals than this and the "beats" are noise. */
+const MAX_OUTLIER_SHARE = 0.25
+/**
+ * With the Hann window, noise often clears CONFIG.minSnr on its own, but rarely with even beats
+ * as well: the share of power in the rhythm minus the spread of the intervals separates the two.
+ * A trade: higher loses noisy but real faces in short windows, lower reads a pulse into noise.
+ * At 0.35 about 2 to 4% of 5.6 and 7 s noise and flicker recordings still pass.
+ * Measured on synthetic recordings only; check against real faces when tuning.
+ */
+const MIN_SNR_OVER_SPREAD = 0.35
+
+function beatIntervals(beatTimesMs: readonly number[]): { all: number[]; good: boolean[]; kept: number[] } {
+  const all: number[] = []
+  for (let i = 1; i < beatTimesMs.length; i++) all.push(beatTimesMs[i] - beatTimesMs[i - 1])
+  const med = median(all)
+  const good = all.map((x) => x >= SHORTEST_OF_MEDIAN * med && x <= LONGEST_OF_MEDIAN * med)
+  return { all, good, kept: all.filter((_, i) => good[i]) }
 }
 
 export function intervalStats(beatTimesMs: readonly number[]): IntervalStats {
-  const intervals: number[] = []
-  for (let i = 1; i < beatTimesMs.length; i++) intervals.push(beatTimesMs[i] - beatTimesMs[i - 1])
-  if (intervals.length === 0) return { beats: beatTimesMs.length, bpm: 0, rmssdMs: 0, cv: 0 }
-  const m = mean(intervals)
+  const { all, good, kept } = beatIntervals(beatTimesMs)
+  const beats = beatTimesMs.length
+  if (kept.length === 0) return { beats, bpm: 0, rmssdMs: 0, cv: 0, outlierShare: all.length ? 1 : 0 }
+  const m = mean(kept)
   let sq = 0
-  for (let i = 1; i < intervals.length; i++) sq += (intervals[i] - intervals[i - 1]) ** 2
+  let pairs = 0
+  // Only neighbours are compared: never across an interval that was set aside.
+  for (let i = 1; i < all.length; i++) {
+    if (!good[i] || !good[i - 1]) continue
+    sq += (all[i] - all[i - 1]) ** 2
+    pairs++
+  }
   return {
-    beats: beatTimesMs.length,
+    beats,
     bpm: m > 0 ? 60_000 / m : 0,
-    rmssdMs: intervals.length > 1 ? Math.sqrt(sq / (intervals.length - 1)) : 0,
-    cv: m > 0 ? std(intervals) / m : 0,
+    rmssdMs: pairs > 0 ? Math.sqrt(sq / pairs) : 0,
+    cv: m > 0 ? std(kept) / m : 0,
+    outlierShare: 1 - kept.length / all.length,
   }
 }
 
@@ -64,12 +95,15 @@ export interface Spectrum {
 }
 
 export function spectrum(x: readonly number[], fs: number, lowHz: number, highHz: number): Spectrum {
+  // Hann window: without it a strong rhythm leaks across the band and hides how steady it is.
+  const m = mean(x)
+  const windowed = x.map((v, i) => (v - m) * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, x.length - 1))))
   const step = 0.02
   const freqs: number[] = []
   const power: number[] = []
   for (let hz = lowHz; hz <= highHz + 1e-9; hz += step) {
     freqs.push(hz)
-    power.push(powerAt(x, fs, hz))
+    power.push(powerAt(windowed, fs, hz))
   }
   let best = 0
   for (let i = 1; i < power.length; i++) if (power[i] > power[best]) best = i
@@ -88,6 +122,8 @@ export interface PulseReading {
   present: boolean
   /** Why it is not present, in plain words; empty when present. */
   reason: string
+  /** Distinguishes natural variable HRV from flat synthetic/pacemaker rhythm. */
+  rhythm: 'variable' | 'regular' | 'none'
   bpm: number
   rmssdMs: number
   cv: number
@@ -102,6 +138,7 @@ export interface PulseReading {
 const EMPTY: PulseReading = {
   present: false,
   reason: 'Not enough signal yet',
+  rhythm: 'none',
   bpm: 0,
   rmssdMs: 0,
   cv: 0,
@@ -115,15 +152,22 @@ const EMPTY: PulseReading = {
 export function analysePulse(t: readonly number[], v: readonly number[]): PulseReading {
   const fs = CONFIG.sampleRateHz
   if (t.length < 2 || t[t.length - 1] - t[0] < 5_000) return EMPTY
-  const even = resample(t, v, fs)
+  const even = isEvenlySampled(t, fs) ? [...v] : resample(t, v, fs)
   const wave = bandpass(even, fs, CONFIG.bandLowHz, CONFIG.bandHighHz)
   const startMs = t[0]
   const beatTimesMs = findPeaks(wave, fs).map((i) => startMs + (i * 1000) / fs)
   const stats = intervalStats(beatTimesMs)
+  // The filter bends the first and last beat, enough to make a perfectly paced rhythm look alive.
+  const rmssdMs = intervalStats(beatTimesMs.slice(1, -1)).rmssdMs
   const spec = spectrum(wave, fs, CONFIG.bandLowHz, CONFIG.bandHighHz)
-  const base = { bpm: stats.bpm, rmssdMs: stats.rmssdMs, cv: stats.cv, snr: spec.snr, beatTimesMs, wave, startMs }
+  const base = { bpm: stats.bpm, rmssdMs, cv: stats.cv, snr: spec.snr, beatTimesMs, wave, startMs }
 
-  const fail = (reason: string): PulseReading => ({ ...base, present: false, reason })
+  const fail = (reason: string, rhythm: PulseReading['rhythm'] = 'none'): PulseReading => ({
+    ...base,
+    present: false,
+    reason,
+    rhythm,
+  })
   if (std(even) === 0) return fail('The signal is flat')
   if (spec.snr < CONFIG.minSnr) return fail('No steady rhythm in the signal')
   if (stats.beats < CONFIG.minBeats) return fail('Too few beats')
@@ -131,14 +175,18 @@ export function analysePulse(t: readonly number[], v: readonly number[]): PulseR
   if (Math.abs(stats.bpm - spec.peakHz * 60) > CONFIG.maxBpmDisagreement * stats.bpm) {
     return fail('Beats and rhythm disagree')
   }
-  if (stats.cv > CONFIG.maxIntervalCv) return fail('Beat intervals too irregular')
-  if (stats.rmssdMs < CONFIG.minRmssdMs) return fail('Rhythm too perfect to be a heart')
-  return { ...base, present: true, reason: '' }
+  if (stats.outlierShare > MAX_OUTLIER_SHARE || stats.cv > CONFIG.maxIntervalCv) {
+    return fail('Beat intervals too irregular')
+  }
+  if (spec.snr - stats.cv < MIN_SNR_OVER_SPREAD) return fail('No steady rhythm in the signal')
+  if (rmssdMs < CONFIG.minRmssdMs) return fail('Rhythm too perfect to be a heart', 'regular')
+  return { ...base, present: true, reason: '', rhythm: 'variable' }
 }
 
 /** Mean heart rate from the beats that fall inside [fromMs, toMs]; null with fewer than 3 beats. */
 export function heartRateBetween(beatTimesMs: readonly number[], fromMs: number, toMs: number): number | null {
   const inside = beatTimesMs.filter((b) => b >= fromMs && b <= toMs)
   if (inside.length < 3) return null
-  return (60_000 * (inside.length - 1)) / (inside[inside.length - 1] - inside[0])
+  const { kept } = beatIntervals(inside)
+  return kept.length >= 2 ? 60_000 / mean(kept) : null
 }
