@@ -164,8 +164,9 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
 
 ## State on 2026-12-06
 
-- The check logic, signing and the network link are tested with the scripted body (23 tests in
-  `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor and flinch);
+- The check logic, signing and the network link are tested with the scripted body (27 tests in
+  `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor, flinch and the
+  tremor rule; one of them, the spread of the first stimulus, fails about one run in six by chance);
   one full run through the browser with the fake device, including its face tasks, was accepted
   by the server. The head-turn sign (`HEAD_YAW_SIGN`) is still unconfirmed on a real face.
 - `pulse_device.py` (camera and face tracker on the Pi) has **never run**: no Pi was available
@@ -257,7 +258,9 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   - **The flinch works with the gyroscope:** in one held check, three jerks of the hand after the
     flash were caught at 235, 213 and 174 ms with no button pressed. They were deliberate jerks;
     whether a resting hand flinches enough by itself is still not known.
-  - The Pi service (`pi/check.py`) has neither the tremor rule nor the vibration evidence.
+  - The Pi service (`pi/check.py`) has the tremor rule too (same numbers; tested with a scripted hand
+    unit that lies on a table, one that is held, and one picked up late). It does not have the
+    vibration evidence: the buzz runs only inside the ESP32's own check.
   - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
     taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
     `{"cmd":"trace"}` prints every reading of one knock.

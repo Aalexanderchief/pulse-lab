@@ -176,12 +176,16 @@ class Check:
         pulse, beats = self._pulse(start, first_stimulus)
         reactions = sum(1 for at_ms, side in fired if self._reaction(at_ms, side) is not None)
         needed = min(MIN_REACTIONS, len(fired))
-        pulse_counts = pulse.present
+        # With a gyroscope under the hand, a pulse only counts when a hand held the unit: no second
+        # of the check was still. The same rule as the ESP32 firmware uses on its own.
+        tremor = sm.stillest_second(self._motion_t, self._motion_v, start)
+        held = tremor is None or tremor >= sm.HELD_MIN_DPS
+        pulse_counts = pulse.present and held
         tasks_done = sum(1 for r in results if r.done)
         passed = (pulse_counts or not self.require_pulse) and reactions >= needed and tasks_done == len(kinds)
         jumps = sum(1 for at_ms, _ in fired if self._heart_rate_rose(beats, at_ms)) if pulse_counts else 0
         score = score_of(pulse_counts, reactions, len(fired), tasks_done, len(kinds), jumps)
-        return {
+        verdict = {
             "type": "verdict",
             "nonce": nonce,
             "pass": passed,
@@ -191,6 +195,10 @@ class Check:
             "tasks": [{"kind": r.kind, "done": r.done, "ms": _ms(r.latency_ms)} for r in results],
             "sig": sign(self.key, nonce, passed, score),
         }
+        if tremor is not None:  # not signed: it explains the verdict, pass and score decide
+            verdict["held"] = held
+            verdict["tremor"] = round(tremor, 2)
+        return verdict
 
     @staticmethod
     def _recent_pulse(t: list[float], v: list[float]) -> sm.PulseReading:

@@ -5,6 +5,8 @@ import math
 import random
 from types import SimpleNamespace
 
+import pytest
+
 import check
 import signal_math as sm
 from check import Check, Frame, score_of, sign
@@ -59,7 +61,7 @@ class ScriptedBody:
     ):
         self.sensor = sensor  # False = camera only; True = a contact pulse sensor as well
         self.last_sensor = 0.0
-        self.hand = hand  # None = no gyroscope; "flinch", "still" or "shaking"
+        self.hand = hand  # None = no gyroscope; "flinch", "still", "shaking", or "table" (nobody holds the unit)
         self.last_motion = 0.0
         self.clock, self.pulse, self.reacts = clock, pulse, reacts
         self.follows = reacts if follows is None else follows
@@ -129,7 +131,7 @@ class ScriptedBody:
         while self.hand and self.last_motion + 20 <= self.clock.t:
             self.last_motion += 20
             t = self.last_motion
-            level = 12.0 if self.hand == "shaking" else 0.8
+            level = {"shaking": 12.0, "table": 0.14}.get(self.hand, 0.8)
             turning = abs(self.rand.gauss(level, level / 4))
             if self.hand == "flinch" and any(s + 180 <= t < s + 320 for s in self.stimuli):
                 turning += 40
@@ -302,6 +304,45 @@ def test_a_still_hand_and_a_hand_that_always_shakes_are_not_reactions():
         verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, hand=hand))
         assert verdict["reactions"] == 0, hand
         assert verdict["pass"] is False
+
+
+def test_a_hand_unit_lying_on_a_table_does_not_have_its_pulse_counted():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="table"))
+    assert verdict["held"] is False and verdict["tremor"] < sm.HELD_MIN_DPS
+    assert verdict["pass"] is False and verdict["bpm"] == 0
+    assert verdict["sig"] == sign(KEY, NONCE, False, verdict["score"])
+
+
+def test_a_hand_unit_held_in_a_hand_is_reported_and_passes():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, hand="still"))
+    assert verdict["held"] is True and 0.6 <= verdict["tremor"] <= 1.0
+    assert verdict["pass"] is True and 67 <= verdict["bpm"] <= 77
+
+
+def test_no_gyroscope_means_no_held_field():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    assert "held" not in verdict and "tremor" not in verdict
+
+
+def test_the_stillest_second_leaves_out_the_first_three_and_seconds_with_few_readings():
+    def stream(level_at, until_ms, step=20):
+        t = list(range(0, until_ms, step))
+        return t, [level_at(x) for x in t]
+
+    # Picked up two seconds in: the still start is inside the three seconds nobody judges.
+    t, m = stream(lambda x: 0.1 if x < 2000 else 1.0, 12000)
+    assert sm.stillest_second(t, m, 0) == pytest.approx(1.0)
+    # Put down for one second in the middle of the check: that second is found.
+    t, m = stream(lambda x: 0.1 if 7000 <= x < 8000 else 1.0, 12000)
+    assert sm.stillest_second(t, m, 0) == pytest.approx(0.1)
+    # A second with only a few readings (the link stalled) is not judged.
+    t, m = stream(lambda x: 1.0, 12000)
+    t += [12000 + 100 * k for k in range(5)]
+    m += [0.0] * 5
+    assert sm.stillest_second(t, m, 0) == pytest.approx(1.0)
+    # No gyroscope, or a check shorter than the three seconds: nothing to judge.
+    assert sm.stillest_second([], [], 0) is None
+    assert sm.stillest_second(*stream(lambda x: 1.0, 2500), 0) is None
 
 
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():
