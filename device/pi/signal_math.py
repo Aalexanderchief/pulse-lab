@@ -155,12 +155,19 @@ def analyse_pulse(t_ms, v) -> PulseReading:
 # detector as fast as it may, about every 0.36 s, which is evenly spaced too (seen on the Pi:
 # "164 beats a minute" from noise). So the wave must also look like itself one beat later. Over
 # the same recordings that likeness is 0.47 to 0.95 for a pulse and 0.14 for the noise.
+#
+# A dirty signal from a moving finger once held six even beats for three seconds, at a likeness of
+# 0.47, in a recording with no steady rhythm otherwise. So a run of only six beats must reach a
+# likeness of 0.6, and a longer one 0.4 (the pulses recorded gave runs of 7 to 19, at 0.47 or more).
+# Six clean beats still count, which is what is left after a jolt in the middle of the 12 s.
+# The hand unit's own firmware asks for six beats and has no likeness test yet.
 CONTACT_WINDOW_MS = 12_000
 CONTACT_MIN_BEATS = 6
 CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
 CONTACT_MIN_WAVE = 4.0  # sensor counts; a smaller wave is the sensor's own noise
 CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
-CONTACT_MIN_REPEAT = 0.3  # how alike the wave must be to itself one beat later (1 = the same)
+CONTACT_MIN_REPEAT = 0.4  # how alike the wave must be to itself one beat later (1 = the same)
+CONTACT_SHORT_RUN_REPEAT = 0.6  # a run of only six beats is little to go on, so it must be cleaner
 
 
 def contact_beats(t_ms, v) -> list[float]:
@@ -246,7 +253,7 @@ def contact_pulse(t_ms, v) -> PulseReading:
         r.reason = "Rate outside the human range"
     elif rmssd < MIN_RMSSD_MS:
         r.reason = "Rhythm too perfect to be a heart"
-    elif r.snr < CONTACT_MIN_REPEAT:
+    elif r.snr < (CONTACT_SHORT_RUN_REPEAT if len(run) <= CONTACT_MIN_BEATS else CONTACT_MIN_REPEAT):
         r.reason = "The wave does not repeat from beat to beat"
     else:
         r.present = True

@@ -468,6 +468,15 @@ def test_noise_that_fires_the_detector_at_an_even_pace_is_not_a_pulse():
     assert sm.contact_pulse(*contact_wave()).snr > 0.6
 
 
+def test_with_a_hand_unit_the_screen_is_sent_the_sensors_wave_not_the_faces_colour():
+    _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, sensor=True))
+    samples = [m["p"] for m in sent if m["type"] == "s"]
+    assert len(samples) > 500 and all(1900 <= p <= 2100 for p in samples)  # the sensor's counts, 50 a second
+    _, sent, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True))
+    samples = [m["p"] for m in sent if m["type"] == "s"]
+    assert len(samples) > 300 and all(80 <= p <= 140 for p in samples)  # camera only: the face's green
+
+
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():
     # The face shows no heartbeat here, so the rate can only have come from the hand unit's sensor.
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=True, sensor=True))

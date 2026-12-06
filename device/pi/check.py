@@ -221,6 +221,17 @@ class Check:
         return sm.contact_pulse(t, v)
 
     async def _collect(self) -> None:
+        # The hand unit first. When there is one, its sensor's wave is what the screen draws and
+        # counts beats in: the face's colour at a few frames a second is no pulse for a screen
+        # (it showed "159 beats a minute" from a face on a Pi camera giving 8 frames a second).
+        for t, v in self.body.motion_samples():
+            self._motion_t.append(t)
+            self._motion_v.append(v)
+        turning = round(self._motion_v[-1], 2) if self._motion_v else 0
+        for t, v in self.body.pulse_samples():
+            self._sensor_t.append(t)
+            self._sensor_v.append(v)
+            await self.send({"type": "s", "t": round(t), "p": round(v, 1), "m": turning})
         for f in self.body.frames():
             if not f.found:
                 continue
@@ -233,13 +244,8 @@ class Check:
             self._rgb[0].append(f.red)
             self._rgb[1].append(f.green)
             self._rgb[2].append(f.blue)
-            await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
-        for t, v in self.body.pulse_samples():
-            self._sensor_t.append(t)
-            self._sensor_v.append(v)
-        for t, v in self.body.motion_samples():
-            self._motion_t.append(t)
-            self._motion_v.append(v)
+            if not self._sensor_t:  # camera only: the face's colour is all there is to show
+                await self.send({"type": "s", "t": round(f.t), "p": round(f.green, 3), "m": 0})
 
     async def _judge(self, index: int, kind: str, at_ms: float) -> sm.TaskResult:
         """Judges one instruction and tells the screen (display only: the verdict counts it again)."""
