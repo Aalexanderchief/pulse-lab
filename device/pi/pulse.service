@@ -1,0 +1,19 @@
+[Unit]
+Description=Pulse proof-of-body device service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi-slave1
+WorkingDirectory=/home/pi-slave1/pulse-lab/device/pi
+# Extra arguments, for example PULSE_ARGS=--gpio 17,27,22 ; written by run-pulse.sh.
+EnvironmentFile=-/home/pi-slave1/pulse-args.env
+ExecStart=/home/pi-slave1/pulse-lab/device/pi/.venv/bin/python pulse_device.py --sensor /dev/ttyUSB0 $PULSE_ARGS
+# The hand unit or the camera may not be plugged in yet: keep trying until they are.
+Restart=always
+RestartSec=3
+StandardOutput=append:/home/pi-slave1/pulse-service.log
+StandardError=append:/home/pi-slave1/pulse-service.log
+
+[Install]
+WantedBy=multi-user.target

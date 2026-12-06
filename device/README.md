@@ -205,8 +205,13 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     input). Use a short, thick cable on the power bank's strongest port.
   - A laptop's Wi-Fi hotspot must be on 2.4 GHz for the Pi to see it when the laptop itself is
     on a 5 GHz channel reserved for radar (eduroam, channel 124).
-  - `pi/run-pulse.sh` starts or restarts the service and leaves it running; its log is
-    `~/pulse-service.log`. Not yet run: a check with a face, the lamps, the browser against the Pi.
+  - **It starts by itself when the Pi is powered on** (`pi/pulse.service`, copied to
+    `/etc/systemd/system/` and enabled; written for the user `pi-slave1`, so change the name and
+    paths in it for another Pi). After a restart the service answered again within 35 s. If the
+    hand unit or the camera is not plugged in it keeps retrying every 3 s.
+  - `pi/run-pulse.sh [--gpio 17,27,22]` restarts it with other arguments and remembers them for
+    the next start; its log is `~/pulse-service.log`.
+  - Not yet run: a check with a face, the lamps, the browser against the Pi.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):
