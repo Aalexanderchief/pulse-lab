@@ -20,7 +20,7 @@ import {
   type Snapshot,
 } from '../session/session'
 import { CONFIG } from '../signal/config'
-import { analysePulse, type PulseReading } from '../signal/peaks'
+import { analysePulse, roughBpm, type PulseReading } from '../signal/peaks'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
@@ -106,7 +106,7 @@ export function Verify() {
       onSample: (_deviceMs: number, pulse: number) => {
         const now = performance.now()
         series.push(now, pulse)
-        if (now - lastRead < 500) return
+        if (now - lastRead < 250) return
         lastRead = now
         const w = series.last(CONFIG.pulseWindowMs)
         setDevicePulse(analysePulse(w.t, w.v))
@@ -362,6 +362,10 @@ export function Verify() {
 
   // Once the device has decided, its own reading is the one that counts.
   const shownBpm = s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
+  // Before a pulse is confirmed (and between checks, from the device's stream): the wave, and a quick
+  // estimate of its rate, marked as an estimate. It decides nothing.
+  const liveWave = running || s.phase === 'done' ? (s.pulse?.wave ?? []) : (devicePulse?.wave ?? s.pulse?.wave ?? [])
+  const roughRate = shownBpm ? 0 : roughBpm(liveWave)
 
   const rejected = s.phase === 'done' && s.server !== null && !s.server.ok
   const banner =
@@ -594,27 +598,37 @@ export function Verify() {
               </span>
             </div>
             <div className="bpm-row">
-              <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>
-                {shownBpm ? Math.round(shownBpm) : '--'}
+              <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`} style={roughRate ? { opacity: 0.55 } : undefined}>
+                {shownBpm ? Math.round(shownBpm) : roughRate ? `~${roughRate}` : '--'}
                 {shownBpm > 0 && <span className="bpm-heart" style={{ animationDuration: `${60 / shownBpm}s` }} aria-hidden="true" />}
               </span>
               <span className="bpm-unit">
                 beats per
                 <br />
                 minute
+                {roughRate > 0 && (
+                  <>
+                    <br />
+                    estimate
+                  </>
+                )}
               </span>
             </div>
-            {!showEvidence && <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />}
+            {!showEvidence && <Wave values={liveWave} alive={!!s.pulse?.present || (!running && !!devicePulse?.present)} />}
             <p className="caption">
               {s.deviceVerdict
                 ? s.deviceVerdict.bpm
                   ? 'Pulse read and signed by the device'
-                  : 'The device found no pulse'
+                  : roughRate
+                    ? 'The device did not confirm a pulse. The number is the screen\'s own estimate and counted for nothing'
+                    : 'The device found no pulse'
                 : s.pulse?.present
                   ? 'Pulse found'
-                  : s.phase === 'idle'
-                    ? 'Your pulse will appear here'
-                    : (s.pulse?.reason ?? 'Reading')}
+                  : roughRate
+                    ? 'Estimate from the wave so far, not confirmed yet'
+                    : s.phase === 'idle'
+                      ? 'Your pulse will appear here'
+                      : (s.pulse?.reason ?? 'Reading')}
             </p>
           </div>
 
