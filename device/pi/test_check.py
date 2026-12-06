@@ -410,6 +410,39 @@ def test_where_a_shut_eye_seems_to_point_is_not_an_eye_movement():
     assert toward is True and 180 <= delay <= 260
 
 
+def contact_wave(seconds=14, jolt_at=None, beat=60.0, seed=3):
+    """A fingertip sensor's stream at 50 samples a second: a heartbeat near 72 a minute on a resting level."""
+    rand = random.Random(seed)
+    t = [20.0 * i for i in range(int(seconds * 50))]
+    v = []
+    for x in t:
+        phase = 2 * math.pi * 1.2 * x / 1000 + 0.4 * math.sin(x / 1500)
+        jolt = 600 * math.exp(-((x - jolt_at) / 120) ** 2) if jolt_at is not None else 0.0
+        v.append(1840 + beat * math.sin(phase) + rand.gauss(0, 4) + jolt)
+    return t, v
+
+
+def test_a_contact_pulse_survives_one_jolt_of_the_finger():
+    steady = sm.contact_pulse(*contact_wave())
+    assert steady.present and 67 <= steady.bpm <= 77
+    jolted = sm.contact_pulse(*contact_wave(jolt_at=6000))
+    assert jolted.present and 67 <= jolted.bpm <= 77
+    # A jolt at the very end leaves the six beats before it: still a pulse.
+    late = sm.contact_pulse(*contact_wave(jolt_at=13000))
+    assert late.present and 67 <= late.bpm <= 77
+
+
+def test_a_contact_sensor_with_no_finger_reads_no_pulse():
+    # The sensor's own noise, and a level that wanders as a hand moves near it: never a pulse.
+    for seed in range(6):
+        assert sm.contact_pulse(*contact_wave(beat=0.0, seed=seed)).present is False
+    rand = random.Random(9)
+    t = [20.0 * i for i in range(700)]
+    wandering = [1840 + 150 * math.sin(x / 2300) + 40 * math.sin(x / 610) + rand.gauss(0, 6) for x in t]
+    assert sm.contact_pulse(t, wandering).present is False
+    assert sm.contact_pulse(t[:100], wandering[:100]).reason == "Not enough signal yet"
+
+
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():
     # The face shows no heartbeat here, so the rate can only have come from the hand unit's sensor.
     verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=False, reacts=True, sensor=True))

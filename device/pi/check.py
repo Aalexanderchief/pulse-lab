@@ -217,9 +217,8 @@ class Check:
 
     @staticmethod
     def _recent_pulse(t: list[float], v: list[float]) -> sm.PulseReading:
-        """The pulse in the latest 12 s of a contact sensor's samples."""
-        keep = [i for i, at in enumerate(t) if at >= t[-1] - 12_000]
-        return sm.analyse_pulse([t[i] for i in keep], [v[i] for i in keep])
+        """The pulse in the latest 12 s of a contact sensor's samples, by the hand unit's own rule."""
+        return sm.contact_pulse(t, v)
 
     async def _collect(self) -> None:
         for f in self.body.frames():
@@ -272,7 +271,7 @@ class Check:
             # A contact sensor is not disturbed by the flash, so the latest 12 s are used.
             reading = self._recent_pulse(self._sensor_t, self._sensor_v)
             # Without a real pulse the "beats" are noise, so no heart-rate change is read.
-            beats = sm.analyse_pulse(self._sensor_t, self._sensor_v).beat_times_ms if reading.present else []
+            beats = sm.contact_beats(self._sensor_t, self._sensor_v) if reading.present else []
             return reading, beats
         # The face's colour is disturbed by the flash, so only the calm stretch before it counts.
         calm = [i for i, t in enumerate(self._t) if start_ms <= t <= first_stimulus_ms]

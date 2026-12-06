@@ -143,6 +143,86 @@ def analyse_pulse(t_ms, v) -> PulseReading:
     return r
 
 
+# ---- Contact pulse sensor: the hand unit's own rule (the same numbers as esp32/src/main.cpp) ----
+#
+# analyse_pulse() above judges all the beats of a stretch together, so one jolt of the finger, which
+# adds or drops a beat, spoils the whole reading. For the sensor on a fingertip the rule is the one
+# the hand unit uses when it decides alone: a run of evenly spaced beats. Replayed over the thirteen
+# recordings of 2026-12-06 it reads a pulse in every window of the six that have one and in none
+# of the six that do not.
+CONTACT_WINDOW_MS = 12_000
+CONTACT_MIN_BEATS = 6
+CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
+CONTACT_MIN_WAVE = 4.0  # sensor counts; a smaller wave is the sensor's own noise
+CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
+
+
+def contact_beats(t_ms, v) -> list[float]:
+    """Beat times in a contact sensor's samples, found the way the hand unit's firmware finds them.
+
+    The sensor's resting level is followed slowly and removed, the wave is smoothed, and a beat is
+    the wave rising through 0.4 of its recent size. That size is forgotten within a few seconds,
+    so a jolt does not hide the beats after it for long.
+    """
+    if len(t_ms) < 2:
+        return []
+    spacing = float(np.median(np.diff(np.asarray(t_ms, dtype=float))))
+    steps = max(1, round(spacing / CONTACT_STEP_MS))  # the stream carries every other sample
+    slow, smooth, size, above, last = 0.0, 0.0, 1.0, False, -1e12
+    beats: list[float] = []
+    for t, raw in zip(t_ms, v):
+        for _ in range(steps):
+            if slow == 0.0:
+                slow = raw
+            slow += 0.01 * (raw - slow)
+            smooth += 0.12 * ((raw - slow) - smooth)
+            size = max(size * 0.995, abs(smooth))
+            if not above and smooth > max(0.4 * size, CONTACT_MIN_WAVE) and t - last > 330:
+                above, last = True, t
+                beats.append(float(t))
+            elif above and smooth < 0:
+                above = False
+    return beats
+
+
+def contact_pulse(t_ms, v) -> PulseReading:
+    """A pulse from a contact sensor: at least six evenly spaced beats in a row in the latest 12 s,
+    at a human rate, the gaps varying a little (a heart, not a clock)."""
+    if len(t_ms) < 2 or t_ms[-1] - t_ms[0] < 5000:
+        return PulseReading(False, "Not enough signal yet")
+    recent = [b for b in contact_beats(t_ms, v) if b >= t_ms[-1] - CONTACT_WINDOW_MS]
+    if len(recent) < CONTACT_MIN_BEATS:
+        return PulseReading(False, "Too few beats", beat_times_ms=recent)
+    best_start, best_gaps = 0, 0
+    i = 0
+    while i < len(recent) - 1:
+        total, gaps, j = recent[i + 1] - recent[i], 1, i + 1
+        while j < len(recent) - 1:
+            gap = recent[j + 1] - recent[j]
+            if abs(gap - total / gaps) > CONTACT_GAP_TOLERANCE * total / gaps:
+                break
+            total, gaps, j = total + gap, gaps + 1, j + 1
+        if gaps > best_gaps:
+            best_start, best_gaps = i, gaps
+        i = j if j > i + 1 else i + 1
+    run = recent[best_start : best_start + best_gaps + 1]
+    if len(run) < CONTACT_MIN_BEATS:
+        return PulseReading(False, "No six evenly spaced beats in a row", beat_times_ms=recent)
+    intervals = np.diff(run)
+    mean_iv = float(np.mean(intervals))
+    bpm = 60000.0 / mean_iv
+    rmssd = float(np.sqrt(np.mean(np.diff(intervals) ** 2))) if intervals.size > 1 else 0.0
+    cv = float(np.std(intervals, ddof=1) / mean_iv) if intervals.size > 1 else 0.0
+    r = PulseReading(False, "", bpm, rmssd, cv, 0.0, run)
+    if not MIN_BPM <= bpm <= MAX_BPM:
+        r.reason = "Rate outside the human range"
+    elif rmssd < MIN_RMSSD_MS:
+        r.reason = "Rhythm too perfect to be a heart"
+    else:
+        r.present = True
+    return r
+
+
 def skin_pulse(t_ms, r, g, b) -> tuple[list[float], list[float]]:
     """One pulse signal from the skin's mean red, green and blue (see web/src/signal/skin.ts)."""
     R, G, B = resample(t_ms, r), resample(t_ms, g), resample(t_ms, b)
