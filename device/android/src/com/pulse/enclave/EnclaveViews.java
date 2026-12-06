@@ -43,6 +43,14 @@ public final class EnclaveViews {
     static int magColor(EnclaveContracts.MagClass cls) {
         switch (cls) {
             case STATIC_METAL: return WARN;
+            case DYNAMIC_METAL: return ACCENT_INK;
+            default: return PASS_INK;
+        }
+    }
+
+    static int magFillColor(EnclaveContracts.MagClass cls) {
+        switch (cls) {
+            case STATIC_METAL: return WARN_FILL;
             case DYNAMIC_METAL: return ACCENT;
             default: return PASS;
         }
@@ -50,10 +58,10 @@ public final class EnclaveViews {
 
     static int surfaceColor(EnclaveContracts.SurfaceClass cls) {
         switch (cls) {
-            case HUMAN_HAND: return PASS;
+            case HUMAN_HAND: return PASS_INK;
             case SOFT_FABRIC:
             case RIGID_SURFACE:
-            case MAGNETIC_METAL: return ACCENT;
+            case MAGNETIC_METAL: return ACCENT_INK;
             default: return WARN;
         }
     }
@@ -96,6 +104,7 @@ public final class EnclaveViews {
         private static final String[] LABELS = {"CLEAN", "PASSIVE METAL", "ACTIVE CIRCUIT"};
 
         private final Paint fill = fillPaint();
+        private final Paint border;
         private final Paint line;
         private final Paint text;
         private final RectF rect = new RectF();
@@ -103,6 +112,7 @@ public final class EnclaveViews {
 
         public MagGaugeView(Context c) {
             super(c);
+            border = strokePaint(c, 1f);
             line = strokePaint(c, 2f);
             text = textPaint(c, 11f);
             setContentDescription("Magnetic field gauge, waiting for sensor");
@@ -144,14 +154,18 @@ public final class EnclaveViews {
             text.setTextAlign(Paint.Align.RIGHT);
             canvas.drawText(cal ? fmt("Δ %.1f", snap.deltaUt) : "Δ —", w, dp(c, 12), text);
 
-            fill.setColor(BORDER);
+            fill.setColor(INSET);
             rect.set(0, barTop, w, barBottom);
             canvas.drawRoundRect(rect, radius, radius, fill);
+            border.setColor(BORDER);
+            rect.inset(dp(c, 0.5f), dp(c, 0.5f));
+            canvas.drawRoundRect(rect, radius, radius, border);
 
             if (has) {
-                int color = cal ? magColor(snap.classification) : MUTED;
-                fill.setColor(color);
-                rect.set(0, barTop, Math.max(radius * 2, w * clamp01(mag / max)), barBottom);
+                int barColor = cal ? magFillColor(snap.classification) : FAINT;
+                fill.setColor(barColor);
+                float fillRight = Math.min(w, Math.max(radius * 2f, w * clamp01(mag / max)));
+                rect.set(0, barTop, fillRight, barBottom);
                 canvas.drawRoundRect(rect, radius, radius, fill);
             }
             if (cal) {
@@ -162,7 +176,7 @@ public final class EnclaveViews {
                     canvas.drawLine(lo, barBottom + dp(c, 4), hi, barBottom + dp(c, 4), line);
                 }
                 float bx = w * clamp01(base / max);
-                line.setColor(TEXT);
+                line.setColor(INK);
                 canvas.drawLine(bx, barTop - dp(c, 3), bx, barBottom + dp(c, 3), line);
             }
             float limit = w * (CLEAN_MAX_UT / max);
@@ -177,21 +191,31 @@ public final class EnclaveViews {
             text.setTextAlign(Paint.Align.RIGHT);
             canvas.drawText(fmt("%.0f µT", max), w, dp(c, 56), text);
 
-            float gap = dp(c, 4);
+            float gap = dp(c, 6);
             float segW = (w - 2 * gap) / 3f;
             float segTop = dp(c, 66);
             float segBottom = dp(c, 92);
+            float pillRadius = dp(c, 7);
             int active = cal ? snap.classification.ordinal() : -1;
             text.setTextAlign(Paint.Align.CENTER);
             text.setTextSize(dp(c, 10));
             for (int i = 0; i < 3; i++) {
                 float left = i * (segW + gap);
-                int color = magColor(EnclaveContracts.MagClass.values()[i]);
+                EnclaveContracts.MagClass cls = EnclaveContracts.MagClass.values()[i];
+                int fillClr = magFillColor(cls);
+                int inkClr = magColor(cls);
+                boolean isActive = i == active;
+
                 rect.set(left, segTop, left + segW, segBottom);
-                fill.setColor(i == active ? color : alpha(color, 0x1C));
-                canvas.drawRoundRect(rect, dp(c, 6), dp(c, 6), fill);
-                text.setColor(i == active ? BG : MUTED);
-                text.setFakeBoldText(i == active);
+                fill.setColor(isActive ? alpha(fillClr, 0x24) : INSET);
+                canvas.drawRoundRect(rect, pillRadius, pillRadius, fill);
+
+                border.setColor(isActive ? alpha(inkClr, 0x90) : BORDER);
+                rect.inset(dp(c, 0.5f), dp(c, 0.5f));
+                canvas.drawRoundRect(rect, pillRadius, pillRadius, border);
+
+                text.setColor(isActive ? inkClr : MUTED);
+                text.setFakeBoldText(isActive);
                 canvas.drawText(LABELS[i], left + segW / 2f, segTop + dp(c, 17), text);
             }
             text.setFakeBoldText(false);
@@ -240,7 +264,7 @@ public final class EnclaveViews {
             grid.setColor(BORDER);
             gyroLine = strokePaint(c, 1.6f);
             accelBars = strokePaint(c, 2f);
-            accelBars.setColor(alpha(WARN, 0x80));
+            accelBars.setColor(alpha(WARN_FILL, 0x70));
             text = textPaint(c, 10f);
             setContentDescription("Live motion waveform");
             setOnClickListener(v -> toggle());
@@ -299,6 +323,8 @@ public final class EnclaveViews {
             rect.set(0, 0, w, h);
             fill.setColor(INSET);
             canvas.drawRoundRect(rect, dp(c, 10), dp(c, 10), fill);
+            rect.inset(dp(c, 0.5f), dp(c, 0.5f));
+            canvas.drawRoundRect(rect, dp(c, 10), dp(c, 10), grid);
 
             float pad = dp(c, 8);
             float top = dp(c, 24);
@@ -331,12 +357,13 @@ public final class EnclaveViews {
 
             float labelY = dp(getContext(), 15);
             text.setTextAlign(Paint.Align.LEFT);
-            text.setColor(ACCENT);
+            text.setColor(ACCENT_INK);
             canvas.drawText("PROBE CAPTURE", left, labelY, text);
             text.setTextAlign(Paint.Align.RIGHT);
             text.setColor(MUTED);
             canvas.drawText("tap for live", right, labelY, text);
             text.setTextAlign(Paint.Align.LEFT);
+            text.setColor(INK);
             canvas.drawText(captureLabel, left, getHeight() - dp(getContext(), 7), text);
         }
 
@@ -384,11 +411,11 @@ public final class EnclaveViews {
                 else path.lineTo(x, y);
             }
             canvas.drawLines(bars, 0, n, accelBars);
-            gyroLine.setColor(PASS);
+            gyroLine.setColor(PASS_INK);
             canvas.drawPath(path, gyroLine);
 
             text.setTextAlign(Paint.Align.LEFT);
-            text.setColor(PASS);
+            text.setColor(PASS_INK);
             canvas.drawText(String.format(Locale.US, "GYRO %.1f °/s", gyro[newest]), left, labelY, text);
             text.setTextAlign(Paint.Align.RIGHT);
             text.setColor(WARN);
@@ -396,6 +423,7 @@ public final class EnclaveViews {
             text.setColor(MUTED);
             canvas.drawText(lastSecond + " samples/s", right, footY, text);
             text.setTextAlign(Paint.Align.LEFT);
+            text.setColor(capture == null ? MUTED : INK);
             canvas.drawText(capture == null ? "LIVE · 4 s" : "LIVE · tap for capture", left, footY, text);
         }
 
@@ -404,7 +432,7 @@ public final class EnclaveViews {
         }
     }
 
-    /** FaceID-style ring: corner brackets, one arc segment per stimulus, then a check or a cross. */
+    /** Calm FaceID-style ring: soft disc backdrop, three stimulus arcs, then check/cross/dash. */
     public static final class SignatureRingView extends View {
         public static final int RUNNING = 0;
         public static final int PASSED = 1;
@@ -415,18 +443,22 @@ public final class EnclaveViews {
         static final int STIMULI = 3;
 
         private final Paint arc;
+        private final Paint sweep;
         private final Paint glyph;
+        private final Paint ecg;
         private final Paint fill = fillPaint();
         private final RectF rect = new RectF();
         private final Path path = new Path();
-        private int state = STOPPED;
+        private int state = IDLE;
         private int fired;
         private long flashAt;
 
         public SignatureRingView(Context c) {
             super(c);
             arc = strokePaint(c, 5f);
-            glyph = strokePaint(c, 4f);
+            sweep = strokePaint(c, 3f);
+            glyph = strokePaint(c, 4.5f);
+            ecg = strokePaint(c, 1.8f);
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
@@ -447,8 +479,8 @@ public final class EnclaveViews {
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
-            int side = (int) dp(getContext(), 112);
-            setMeasuredDimension(resolveSize(side, widthSpec), side);
+            int side = (int) dp(getContext(), 136);
+            setMeasuredDimension(resolveSize(side, widthSpec), resolveSize(side, heightSpec));
         }
 
         @Override
@@ -457,63 +489,81 @@ public final class EnclaveViews {
             float cx = getWidth() / 2f;
             float cy = getHeight() / 2f;
             long now = SystemClock.uptimeMillis();
-            int color = state == PASSED ? PASS : state == FAILED ? ACCENT : state == STOPPED ? WARN : TEXT;
 
-            // Corner brackets
-            float b = dp(c, 52);
-            float len = dp(c, 14);
-            glyph.setColor(alpha(color, 0xB0));
-            for (int sx = -1; sx <= 1; sx += 2) {
-                for (int sy = -1; sy <= 1; sy += 2) {
-                    path.rewind();
-                    path.moveTo(cx + sx * b, cy + sy * (b - len));
-                    path.lineTo(cx + sx * b, cy + sy * b);
-                    path.lineTo(cx + sx * (b - len), cy + sy * b);
-                    canvas.drawPath(path, glyph);
-                }
-            }
+            int backdropColor = state == PASSED ? alpha(PASS, 0x16)
+                    : state == FAILED ? alpha(ACCENT, 0x14) : INSET;
+            fill.setColor(backdropColor);
+            canvas.drawCircle(cx, cy, dp(c, 47f), fill);
 
-            float r = dp(c, 38);
+            float r = dp(c, 55f);
             rect.set(cx - r, cy - r, cx + r, cy + r);
             for (int i = 0; i < STIMULI; i++) {
                 int segment;
                 if (state == RUNNING) segment = i < fired ? ACCENT : BORDER;
-                else segment = color;
+                else if (state == PASSED) segment = PASS;
+                else if (state == FAILED) segment = ACCENT;
+                else if (state == STOPPED) segment = WARN_FILL;
+                else segment = BORDER;
                 arc.setColor(segment);
-                canvas.drawArc(rect, -90 + i * 120 + 8, 104, false, arc);
+                canvas.drawArc(rect, -90f + i * 120f + 5f, 110f, false, arc);
             }
 
-            if (state == RUNNING) {
-                float flash = flashAt == 0 ? 0f : Math.max(0f, 1f - (now - flashAt) / 450f);
-                if (flash > 0f) {
-                    fill.setColor(alpha(ACCENT, (int) (flash * 110)));
-                    canvas.drawCircle(cx, cy, dp(c, 18) + dp(c, 16) * (1f - flash), fill);
-                }
-                float inner = dp(c, 28);
-                rect.set(cx - inner, cy - inner, cx + inner, cy + inner);
-                glyph.setColor(ACCENT);
-                canvas.drawArc(rect, (now % 1400) * 360f / 1400f, 70, false, glyph);
-                float pulse = (float) (0.5 + 0.5 * Math.sin(now / 220.0));
-                fill.setColor(ACCENT);
-                canvas.drawCircle(cx, cy, dp(c, 6) + dp(c, 4) * pulse, fill);
+            if (state == IDLE) {
+                float breath = (float) (0.5 + 0.5 * Math.sin(now / 700.0));
+                fill.setColor(alpha(ACCENT, (int) (0x14 + 0x12 * breath)));
+                canvas.drawCircle(cx, cy, dp(c, 22f) + dp(c, 6f) * breath, fill);
+
+                path.rewind();
+                path.moveTo(cx - dp(c, 28f), cy);
+                path.lineTo(cx - dp(c, 13f), cy);
+                path.lineTo(cx - dp(c, 8f), cy + dp(c, 6f));
+                path.lineTo(cx - dp(c, 2f), cy - dp(c, 16f));
+                path.lineTo(cx + dp(c, 4f), cy + dp(c, 9f));
+                path.lineTo(cx + dp(c, 9f), cy);
+                path.lineTo(cx + dp(c, 28f), cy);
+                ecg.setColor(ACCENT);
+                canvas.drawPath(path, ecg);
                 postInvalidateOnAnimation();
                 return;
             }
 
-            glyph.setColor(color);
+            if (state == RUNNING) {
+                float flash = flashAt == 0 ? 0f : Math.max(0f, 1f - (now - flashAt) / 480f);
+                if (flash > 0f) {
+                    fill.setColor(alpha(ACCENT, (int) (flash * 76)));
+                    canvas.drawCircle(cx, cy, dp(c, 16f) + dp(c, 28f) * (1f - flash), fill);
+                }
+                float inner = dp(c, 34f);
+                rect.set(cx - inner, cy - inner, cx + inner, cy + inner);
+                sweep.setColor(ACCENT);
+                canvas.drawArc(rect, (now % 1400) * 360f / 1400f, 75f, false, sweep);
+
+                float pulse = (float) (0.5 + 0.5 * Math.sin(now / 220.0));
+                float dotR = dp(c, 6.5f) + dp(c, 3.5f) * pulse;
+                fill.setColor(alpha(ACCENT, 0x26));
+                canvas.drawCircle(cx, cy, dotR + dp(c, 5f), fill);
+                fill.setColor(ACCENT);
+                canvas.drawCircle(cx, cy, dotR, fill);
+                postInvalidateOnAnimation();
+                return;
+            }
+
             path.rewind();
             if (state == PASSED) {
-                path.moveTo(cx - dp(c, 15), cy + dp(c, 1));
-                path.lineTo(cx - dp(c, 4), cy + dp(c, 12));
-                path.lineTo(cx + dp(c, 16), cy - dp(c, 11));
+                glyph.setColor(PASS_INK);
+                path.moveTo(cx - dp(c, 16f), cy + dp(c, 1f));
+                path.lineTo(cx - dp(c, 4f), cy + dp(c, 13f));
+                path.lineTo(cx + dp(c, 17f), cy - dp(c, 12f));
             } else if (state == FAILED) {
-                path.moveTo(cx - dp(c, 12), cy - dp(c, 12));
-                path.lineTo(cx + dp(c, 12), cy + dp(c, 12));
-                path.moveTo(cx + dp(c, 12), cy - dp(c, 12));
-                path.lineTo(cx - dp(c, 12), cy + dp(c, 12));
+                glyph.setColor(ACCENT_INK);
+                path.moveTo(cx - dp(c, 13f), cy - dp(c, 13f));
+                path.lineTo(cx + dp(c, 13f), cy + dp(c, 13f));
+                path.moveTo(cx + dp(c, 13f), cy - dp(c, 13f));
+                path.lineTo(cx - dp(c, 13f), cy + dp(c, 13f));
             } else {
-                path.moveTo(cx - dp(c, 13), cy);
-                path.lineTo(cx + dp(c, 13), cy);
+                glyph.setColor(WARN);
+                path.moveTo(cx - dp(c, 14f), cy);
+                path.lineTo(cx + dp(c, 14f), cy);
             }
             canvas.drawPath(path, glyph);
         }
@@ -521,30 +571,101 @@ public final class EnclaveViews {
 
     /** Pulse brand wordmark: "p" + coral ECG heartbeat line + "lse" (matches web Wordmark.tsx). */
     public static final class PulseWordmarkView extends View {
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint beatPaint;
+        private final Paint.FontMetrics fm;
+        private final Path beatPath = new Path();
+        private final float pWidth;
+        private final float beatWidth;
+        private final float gap;
+        private float startX;
+        private float lseX;
+        private float baselineY;
+
         public PulseWordmarkView(Context c) {
             super(c);
+            textPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+            textPaint.setColor(INK);
+            textPaint.setTextSize(dp(c, 22.5f));
+            textPaint.setLetterSpacing(-0.04f);
+            fm = textPaint.getFontMetrics();
+            pWidth = textPaint.measureText("p");
+            beatWidth = dp(c, 23f);
+            gap = dp(c, 1.5f);
+
+            beatPaint = strokePaint(c, 2.5f);
+            beatPaint.setColor(ACCENT);
             setContentDescription("Pulse");
+            updateGeometry(Math.round(dp(c, 28f)));
+        }
+
+        private void updateGeometry(int h) {
+            Context c = getContext();
+            startX = getPaddingLeft() + dp(c, 1f);
+            baselineY = h / 2f - (fm.ascent + fm.descent) / 2f;
+
+            float bx = startX + pWidth + gap;
+            float midY = baselineY - dp(c, 2.5f);
+            float dip1Y = baselineY + dp(c, 4.5f);
+            float topY = baselineY + fm.ascent * 0.82f;
+            float dip2Y = baselineY + dp(c, 2.0f);
+
+            beatPath.rewind();
+            beatPath.moveTo(bx, midY);
+            beatPath.lineTo(bx + beatWidth * 0.22f, midY);
+            beatPath.lineTo(bx + beatWidth * 0.34f, dip1Y);
+            beatPath.lineTo(bx + beatWidth * 0.52f, topY);
+            beatPath.lineTo(bx + beatWidth * 0.65f, dip2Y);
+            beatPath.lineTo(bx + beatWidth * 0.76f, midY);
+            beatPath.lineTo(bx + beatWidth, midY);
+
+            lseX = bx + beatWidth + gap;
         }
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
-            setMeasuredDimension((int) dp(getContext(), 92), (int) dp(getContext(), 28));
+            int w = (int) Math.ceil(dp(getContext(), 96f));
+            int h = (int) Math.ceil(dp(getContext(), 28f));
+            setMeasuredDimension(resolveSize(w, widthSpec), resolveSize(h, heightSpec));
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            updateGeometry(h);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            canvas.drawText("p", startX, baselineY, textPaint);
+            canvas.drawPath(beatPath, beatPaint);
+            canvas.drawText("lse", lseX, baselineY, textPaint);
         }
     }
 
     /** Three-step progress bar (Ready · Checking · Verdict) matching the web Verify stepper. */
     public static final class StepperView extends View {
+        private final Paint barPaint = fillPaint();
+        private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Typeface sansRegular = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL);
+        private final Typeface sansBold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
+        private final RectF rect = new RectF();
         private int activeStep = 0;
         private boolean passed = false;
         private String[] labels = {"Ready", "Checking", "Verdict"};
 
         public StepperView(Context c) {
             super(c);
+            labelPaint.setTypeface(sansRegular);
+            labelPaint.setTextSize(dp(c, 11f));
+            labelPaint.setTextAlign(Paint.Align.LEFT);
         }
 
         public void setStep(int step, String s0, String s1, String s2) {
             activeStep = Math.max(0, Math.min(2, step));
-            labels = new String[]{s0, s1, s2};
+            labels[0] = s0 != null ? s0 : "";
+            labels[1] = s1 != null ? s1 : "";
+            labels[2] = s2 != null ? s2 : "";
+            setContentDescription("Step " + (activeStep + 1) + " of 3: " + labels[activeStep]);
             invalidate();
         }
 
@@ -555,7 +676,57 @@ public final class EnclaveViews {
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
-            setMeasuredDimension(MeasureSpec.getSize(widthSpec), (int) dp(getContext(), 34));
+            setMeasuredDimension(MeasureSpec.getSize(widthSpec), (int) dp(getContext(), 36));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            Context c = getContext();
+            float padL = getPaddingLeft();
+            float padR = getPaddingRight();
+            float avail = Math.max(0f, getWidth() - padL - padR);
+            float gap = dp(c, 6f);
+            float segW = (avail - 2f * gap) / 3f;
+            if (segW <= 0f) return;
+            float barTop = dp(c, 2f);
+            float barH = dp(c, 2.5f);
+            float barRadius = barH / 2f;
+            float labelY = barTop + barH + dp(c, 16f);
+
+            for (int i = 0; i < 3; i++) {
+                float left = padL + i * (segW + gap);
+                int barColor;
+                int textColor;
+                boolean bold = false;
+
+                if (i < activeStep) {
+                    barColor = (activeStep == 2 && passed) ? PASS : INK;
+                    textColor = MUTED;
+                } else if (i == activeStep) {
+                    if (activeStep == 2 && passed) {
+                        barColor = PASS;
+                        textColor = PASS_INK;
+                    } else {
+                        barColor = activeStep == 1 ? ACCENT : INK;
+                        textColor = INK;
+                    }
+                    bold = true;
+                } else {
+                    barColor = BORDER;
+                    textColor = MUTED;
+                }
+
+                rect.set(left, barTop, left + segW, barTop + barH);
+                barPaint.setColor(barColor);
+                canvas.drawRoundRect(rect, barRadius, barRadius, barPaint);
+
+                labelPaint.setColor(textColor);
+                labelPaint.setTypeface(bold ? sansBold : sansRegular);
+                canvas.save();
+                canvas.clipRect(left, barTop, left + segW, getHeight());
+                canvas.drawText(labels[i], left, labelY, labelPaint);
+                canvas.restore();
+            }
         }
     }
 }
