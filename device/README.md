@@ -35,11 +35,16 @@ Pi pin ── 1 kΩ ── base            5 V ── resistor ── LED long l
 Start with a 47 Ω resistor (about 35 mA). Go down to 22 Ω (about 75 mA) only if people do not
 react. Single flashes only, never a rapid strobe. Start the service with `--gpio 17,27,22`.
 
-**With only one transistor to spare (the build of 2026-12-06):** both LEDs hang on one transistor,
-switched by GPIO 17 alone through one resistor of about 440 Ω (anything from 330 Ω to 2 kΩ; two
-220 Ω end to end make 440). Each LED keeps its own resistors to 5 V (four 220 Ω side by side per
-LED, about 30 mA). Start the service with `--gpio 17,17,22`: the same pin for both sides, so
-every flash lights both lamps. Do not feed one base from two pins through two resistors: the
+**The build of 2026-12-06: one transistor per lamp, so they flash separately.** Left lamp: a
+2N2222A, its base fed from GPIO 17 through about 440 Ω. Right lamp: an S9013 (grade H, a high
+gain), its base fed from GPIO 27 through 5 kΩ, which is enough for that transistor at 30 mA; two
+220 Ω end to end in its place if the right lamp looks dimmer. Each LED has four 220 Ω side by
+side to 5 V (about 30 mA). Start the service with `--gpio 17,27,22`. The lamp on the side the
+check picked flashes; the check does not yet judge whether the eyes followed that side.
+
+**With only one transistor:** hang both LEDs on it, feed its base from GPIO 17 alone through
+330 Ω to 2 kΩ, and start the service with `--gpio 17,17,22` (the same pin for both sides, so
+every flash lights both lamps). Do not feed one base from two pins through two resistors: the
 pin that stays low pulls the base down, and with unequal resistors the lamps stay dark.
 
 **The TCRT5000 was tried and removed (2026-12-06).** It had two jobs, a finger-in-place detector
