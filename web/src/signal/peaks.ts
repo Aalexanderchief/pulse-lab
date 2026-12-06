@@ -1,9 +1,28 @@
 import { CONFIG } from './config'
 import { bandpass, isEvenlySampled, mean, median, resample, std } from './filters'
 
-/** Peak positions as fractional sample indices (parabolic fit around each local maximum). */
+/** The spread of the values, robust to a few wild ones: 1.4826 · median absolute deviation (σ for normal noise). */
+function robustSpread(x: readonly number[]): { centre: number; spread: number } {
+  const centre = median(x)
+  return { centre, spread: 1.4826 * median(x.map((v) => Math.abs(v - centre))) }
+}
+
+/** The values with anything beyond `limit` robust spreads from the median pulled back to that limit. */
+export function winsorize(x: readonly number[], limit = 3.5): number[] {
+  const { centre, spread } = robustSpread(x)
+  if (!(spread > 0)) return [...x]
+  const lo = centre - limit * spread
+  const hi = centre + limit * spread
+  return x.map((v) => Math.min(hi, Math.max(lo, v)))
+}
+
+/**
+ * Peak positions as fractional sample indices (parabolic fit around each local maximum). A peak must
+ * stand above a floor read from the robust spread, so one big swing (a nod) does not lift it over the beats.
+ */
 export function findPeaks(x: readonly number[], fs: number, minDistanceS = 0.33): number[] {
-  const floor = 0.3 * std(x)
+  const { spread } = robustSpread(x)
+  const floor = spread > 0 ? 0.45 * spread : 0.3 * std(x)
   const minGap = minDistanceS * fs
   const kept: { at: number; height: number }[] = []
   for (let i = 1; i < x.length - 1; i++) {
@@ -148,8 +167,45 @@ const EMPTY: PulseReading = {
   startMs: 0,
 }
 
-/** Reads a pulse from raw brightness samples (times in ms, any sampling rhythm). */
-export function analysePulse(t: readonly number[], v: readonly number[]): PulseReading {
+/** Beats this close to a stretch drawn straight across are bent by the filter ringing at its ends. */
+const MASK_MARGIN_MS = 1_000
+/** Fewer successive interval pairs than this away from the drawn stretches, and the rhythm's variation cannot be judged. */
+const MIN_RMSSD_PAIRS = 3
+
+/**
+ * Beat-to-beat variation (RMSSD, ms) from the beats away from `masked` stretches, and how many pairs of
+ * successive intervals it rests on. Pairs never span a left-out beat. Without masks it is intervalStats' own.
+ */
+function rmssdAway(beatTimesMs: readonly number[], masked: readonly (readonly [number, number])[]): { rmssdMs: number; pairs: number } {
+  const near = (b: number) => masked.some(([from, to]) => b >= from - MASK_MARGIN_MS && b <= to + MASK_MARGIN_MS)
+  const runs: number[][] = [[]]
+  for (const b of beatTimesMs) {
+    if (near(b)) {
+      if (runs[runs.length - 1].length > 0) runs.push([])
+    } else runs[runs.length - 1].push(b)
+  }
+  const intervals = runs.map((run) => run.slice(1).map((b, i) => b - run[i]))
+  const med = median(intervals.flat())
+  let sq = 0
+  let pairs = 0
+  for (const all of intervals) {
+    const good = all.map((x) => x >= SHORTEST_OF_MEDIAN * med && x <= LONGEST_OF_MEDIAN * med)
+    for (let i = 1; i < all.length; i++) {
+      if (!good[i] || !good[i - 1]) continue
+      sq += (all[i] - all[i - 1]) ** 2
+      pairs++
+    }
+  }
+  return { rmssdMs: pairs > 0 ? Math.sqrt(sq / pairs) : 0, pairs }
+}
+
+/**
+ * Reads a pulse from raw brightness samples (times in ms, any sampling rhythm). `masked` are stretches
+ * whose samples were drawn straight across (head movement, flashes): the filter rings at their ends and
+ * shifts the beats beside them, enough to make a paced rhythm look alive, so those beats do not count
+ * toward the rhythm's variation.
+ */
+export function analysePulse(t: readonly number[], v: readonly number[], masked: readonly (readonly [number, number])[] = []): PulseReading {
   const fs = CONFIG.sampleRateHz
   if (t.length < 2 || t[t.length - 1] - t[0] < 5_000) return EMPTY
   const even = isEvenlySampled(t, fs) ? [...v] : resample(t, v, fs)
@@ -158,8 +214,10 @@ export function analysePulse(t: readonly number[], v: readonly number[]): PulseR
   const beatTimesMs = findPeaks(wave, fs).map((i) => startMs + (i * 1000) / fs)
   const stats = intervalStats(beatTimesMs)
   // The filter bends the first and last beat, enough to make a perfectly paced rhythm look alive.
-  const rmssdMs = intervalStats(beatTimesMs.slice(1, -1)).rmssdMs
-  const spec = spectrum(wave, fs, CONFIG.bandLowHz, CONFIG.bandHighHz)
+  const variation = rmssdAway(beatTimesMs.slice(1, -1), masked)
+  const rmssdMs = variation.rmssdMs
+  // One wild swing would put most of the power at its own frequency: it is pulled back first.
+  const spec = spectrum(winsorize(wave), fs, CONFIG.bandLowHz, CONFIG.bandHighHz)
   const base = { bpm: stats.bpm, rmssdMs, cv: stats.cv, snr: spec.snr, beatTimesMs, wave, startMs }
 
   const fail = (reason: string, rhythm: PulseReading['rhythm'] = 'none'): PulseReading => ({
@@ -179,6 +237,7 @@ export function analysePulse(t: readonly number[], v: readonly number[]): PulseR
     return fail('Beat intervals too irregular')
   }
   if (spec.snr - stats.cv < MIN_SNR_OVER_SPREAD) return fail('No steady rhythm in the signal')
+  if (masked.length > 0 && variation.pairs < MIN_RMSSD_PAIRS) return fail('Too little undisturbed signal to judge the rhythm')
   if (rmssdMs < CONFIG.minRmssdMs) return fail('Rhythm too perfect to be a heart', 'regular')
   return { ...base, present: true, reason: '', rhythm: 'variable' }
 }

@@ -6,25 +6,38 @@ import {
   QUICK_MIN_STIMULI,
   QUICK_MIN_TASKS,
   quickDecision,
+  quorum,
   type AxesSummary,
   type Challenge,
   type Evidence,
   type Level,
   type SiteVerifyRequest,
   type SiteVerifyResult,
+  type StrongDeviceSubmission,
   type TokenPayload,
   type VerifyRequest,
   type VerifyResult,
 } from './protocol.js'
 
 export { deviceMessage } from './protocol.js'
-export type { AxesSummary, Challenge, Evidence, Level, SiteVerifyRequest, SiteVerifyResult, TokenPayload, VerifyRequest, VerifyResult } from './protocol.js'
+export type {
+  AxesSummary,
+  Challenge,
+  Evidence,
+  Level,
+  SiteVerifyRequest,
+  SiteVerifyResult,
+  StrongDeviceSubmission,
+  TokenPayload,
+  VerifyRequest,
+  VerifyResult,
+} from './protocol.js'
 
 // A strong check waits up to 60 s for the device, after the challenge and the countdown.
 export const CHALLENGE_TTL_S = 120
 export const TOKEN_TTL_S = 60
-/** No real check is shorter than this (fast takes about 3 s, quick about 20 s, strong longer): a script answering at once is refused. */
-export const MIN_DURATION_S: Record<Level, number> = { fast: 1, quick: 10, strong: 10 }
+/** No real check is shorter than this (fast ~3 s, quick ~20 s, strong phone ~9-11 s): a script answering at once is refused. */
+export const MIN_DURATION_S: Record<Level, number> = { fast: 1, quick: 10, strong: 8 }
 
 const HEX32 = /^[0-9a-f]{32}$/
 const HEX64_OR_EMPTY = /^([0-9a-f]{64})?$/
@@ -117,6 +130,7 @@ const count = (v: unknown, max: number): v is number => Number.isInteger(v) && (
 function validEvidence(e: unknown, level: 'fast' | 'quick'): Evidence | null {
   if (!e || typeof e !== 'object') return null
   const x = e as Record<string, unknown>
+  if (x.pulseMeasured !== undefined && typeof x.pulseMeasured !== 'boolean') return null
   if (typeof x.pulsePresent !== 'boolean') return null
   if (x.bpm !== null && (typeof x.bpm !== 'number' || !Number.isFinite(x.bpm) || x.bpm < 0 || x.bpm > 260)) return null
   if (!count(x.stimulusCount, 10) || !count(x.reactions, x.stimulusCount) || !count(x.hrJumps, x.stimulusCount)) return null
@@ -125,6 +139,7 @@ function validEvidence(e: unknown, level: 'fast' | 'quick'): Evidence | null {
   // A fast check is one flash and nothing else; a quick one always gives at least these.
   if (level === 'fast' ? x.stimulusCount < 1 : x.stimulusCount < QUICK_MIN_STIMULI || x.taskCount < QUICK_MIN_TASKS) return null
   return {
+    ...(x.pulseMeasured !== undefined ? { pulseMeasured: x.pulseMeasured } : {}),
     pulsePresent: x.pulsePresent,
     bpm: x.bpm as number | null,
     ...(x.rhythm !== undefined ? { rhythm: x.rhythm } : {}),
@@ -134,6 +149,29 @@ function validEvidence(e: unknown, level: 'fast' | 'quick'): Evidence | null {
     tasksDone: x.tasksDone,
     taskCount: x.taskCount,
   }
+}
+
+function verifyDeviceSubmission(
+  sub: StrongDeviceSubmission | undefined,
+  now: number,
+  expectedSiteKey?: string,
+  expectedCtx?: string,
+): { ok: true; deviceId: string; pass: boolean; score: number; axes: AxesSummary | null } | { ok: false; error: string } {
+  const problem = challengeProblem(sub?.challenge, now)
+  if (problem) return { ok: false, error: problem }
+  if (!sub) return { ok: false, error: 'bad-challenge' }
+  if (expectedSiteKey !== undefined && sub.challenge.siteKey !== expectedSiteKey) return { ok: false, error: 'site-mismatch' }
+  if (expectedCtx !== undefined && sub.challenge.ctx !== expectedCtx) return { ok: false, error: 'context-mismatch' }
+  if (now - sub.challenge.iat < MIN_DURATION_S.strong) return { ok: false, error: 'too-fast' }
+  if (!isSafeId(sub.deviceId)) return { ok: false, error: 'bad-device-id' }
+  if (isDeviceRevoked(sub.deviceId)) return { ok: false, error: 'device-revoked' }
+  if (typeof sub.pass !== 'boolean' || !Number.isInteger(sub.score) || sub.score < 0 || sub.score > 100) {
+    return { ok: false, error: 'bad-verdict' }
+  }
+  if (sub.axes !== undefined && !validAxes(sub.axes)) return { ok: false, error: 'bad-axes' }
+  const expected = hmacHex(deriveDeviceKey(sub.deviceId), deviceMessage(sub.challenge.nonce, sub.challenge.ctx, sub.deviceId, sub.pass, sub.score))
+  if (typeof sub.sig !== 'string' || !same(sub.sig.toLowerCase(), expected)) return { ok: false, error: 'bad-signature' }
+  return { ok: true, deviceId: sub.deviceId, pass: sub.pass, score: sub.score, axes: sub.axes ?? null }
 }
 
 export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
@@ -148,18 +186,81 @@ export function verify(body: VerifyRequest, now = nowSeconds()): VerifyResult {
   let deviceId: string | null = null
   let axes: AxesSummary | null = null
 
-  if (body.level === 'strong') {
-    if (!isSafeId(body.deviceId)) return { ok: false, error: 'bad-device-id' }
-    if (isDeviceRevoked(body.deviceId)) return { ok: false, error: 'device-revoked' }
-    if (typeof body.pass !== 'boolean' || !Number.isInteger(body.score) || body.score < 0 || body.score > 100) {
-      return { ok: false, error: 'bad-verdict' }
+  if (body.level === 'strong' && body.composite === true) {
+    const hasStep1 = !!body.step1Phone || !!body.step1Camera
+    const hasStep2 = !!body.step2
+    if (!hasStep1 && !hasStep2) return { ok: false, error: 'bad-verdict' }
+    if (hasStep1 && (!body.step1Phone || !body.step1Camera)) return { ok: false, error: 'bad-verdict' }
+
+    let step1Pass = true
+    let step1Score = 100
+    let step1Axes: AxesSummary | null = null
+    let phoneDeviceId: string | null = null
+
+    if (hasStep1 && body.step1Phone && body.step1Camera) {
+      const phoneRes = verifyDeviceSubmission(body.step1Phone, now, body.challenge.siteKey, body.challenge.ctx)
+      if (!phoneRes.ok) return phoneRes
+      const camProblem = challengeProblem(body.step1Camera.challenge, now)
+      if (camProblem) return { ok: false, error: camProblem }
+      if (body.step1Camera.challenge.siteKey !== body.challenge.siteKey) return { ok: false, error: 'site-mismatch' }
+      if (body.step1Camera.challenge.ctx !== body.challenge.ctx) return { ok: false, error: 'context-mismatch' }
+      if (now - body.step1Camera.challenge.iat < MIN_DURATION_S.quick) return { ok: false, error: 'too-fast' }
+      const camEv = validEvidence(body.step1Camera.evidence, 'quick')
+      if (!camEv) return { ok: false, error: 'bad-evidence' }
+
+      const camDec = quickDecision(camEv, 'quick')
+      const physical: AxesSummary['physical'] = phoneRes.pass && phoneRes.axes?.physical !== 'fail' ? 'pass' : 'fail'
+      const phoneReflex: AxesSummary['reflex'] = phoneRes.pass && phoneRes.axes?.reflex !== 'fail' ? 'pass' : 'fail'
+      const reflex: AxesSummary['reflex'] = camDec.axes.reflex === 'pass' && phoneReflex === 'pass' ? 'pass' : 'fail'
+      const stimulusLocked = camDec.axes.stimulusLocked && (phoneRes.axes?.stimulusLocked ?? phoneRes.pass)
+      step1Axes = { cardio: camDec.axes.cardio, reflex, physical, stimulusLocked }
+      const tasksOk = camEv.taskCount >= QUICK_MIN_TASKS && camEv.tasksDone === camEv.taskCount
+      const camOk = camDec.pass || (camDec.axes.reflex === 'pass' && tasksOk && physical === 'pass')
+      step1Pass = phoneRes.pass && camOk && quorum('strong', step1Axes, camEv.tasksDone, camEv.taskCount)
+      const camScore = step1Pass && !camDec.pass ? Math.min(100, camDec.score + 15) : camDec.score
+      step1Score = Math.max(0, Math.min(100, Math.round(step1Pass ? (camScore + phoneRes.score) / 2 : Math.min(camDec.score, phoneRes.score))))
+      phoneDeviceId = phoneRes.deviceId
     }
-    if (body.axes !== undefined && !validAxes(body.axes)) return { ok: false, error: 'bad-axes' }
-    const expected = hmacHex(deriveDeviceKey(body.deviceId), deviceMessage(body.challenge.nonce, body.challenge.ctx, body.deviceId, body.pass, body.score))
-    if (typeof body.sig !== 'string' || !same(body.sig.toLowerCase(), expected)) return { ok: false, error: 'bad-signature' }
-    ;({ pass, score } = body)
-    deviceId = body.deviceId
-    axes = body.axes ?? null
+
+    if (hasStep2 && body.step2) {
+      const hwRes = verifyDeviceSubmission(body.step2, now, body.challenge.siteKey, body.challenge.ctx)
+      if (!hwRes.ok) return hwRes
+      if (phoneDeviceId && hwRes.deviceId === phoneDeviceId) return { ok: false, error: 'duplicate-device' }
+      const hwAxes: AxesSummary = hwRes.axes ?? {
+        cardio: hwRes.pass ? 'pass' : 'fail',
+        reflex: hwRes.pass ? 'pass' : 'fail',
+        physical: hwRes.pass ? 'pass' : 'fail',
+        stimulusLocked: hwRes.pass,
+      }
+      if (hasStep1 && step1Axes) {
+        pass = step1Pass && hwRes.pass
+        score = Math.max(0, Math.min(100, Math.round(pass ? (step1Score + hwRes.score) / 2 : Math.min(step1Score, hwRes.score))))
+        axes = {
+          cardio: hwAxes.cardio === 'pass' ? 'pass' : step1Axes.cardio,
+          reflex: step1Axes.reflex === 'pass' && hwAxes.reflex === 'pass' ? 'pass' : 'fail',
+          physical: step1Axes.physical === 'pass' && hwAxes.physical === 'pass' ? 'pass' : 'fail',
+          stimulusLocked: step1Axes.stimulusLocked && hwAxes.stimulusLocked,
+        }
+        deviceId = hwRes.deviceId
+      } else {
+        pass = hwRes.pass
+        score = hwRes.score
+        axes = hwAxes
+        deviceId = hwRes.deviceId
+      }
+    } else {
+      pass = step1Pass
+      score = step1Score
+      axes = step1Axes
+      deviceId = phoneDeviceId
+    }
+  } else if (body.level === 'strong') {
+    const dev = verifyDeviceSubmission(body, now)
+    if (!dev.ok) return dev
+    pass = dev.pass
+    score = dev.score
+    deviceId = dev.deviceId
+    axes = dev.axes
   } else {
     const evidence = validEvidence(body.evidence, body.level)
     if (!evidence) return { ok: false, error: 'bad-evidence' }

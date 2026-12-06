@@ -34,6 +34,9 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     private static final int MAG_CALIBRATION_SAMPLES = 12;
     private static final float MAG_DELTA_THRESHOLD_UT = 10.0f;
     private static final float MAG_ABS_THRESHOLD_UT = 85.0f;
+    /** Earth's natural field is ~25-65 uT; anything below this catches mu-metal / cancelling magnets. */
+    static final float MAG_EARTH_MIN_UT = 20.0f;
+    static final float MAG_EARTH_MAX_UT = 75.0f;
     private static final float MAG_RATE_DYNAMIC_UT_S = 12.0f;
     private static final float MAG_RATE_EMA_ALPHA = 0.25f;
     private static final long MAG_EMIT_INTERVAL_MS = 50L;
@@ -59,8 +62,11 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     private static final float FLINCH_GYRO_MULT = 3.0f;
     private static final int WAVE_TARGET_POINTS = 120;
 
-    private static final int STRONG_BASELINE_MS = 2500;
-    private static final int STRONG_STIM_BUZZ_MS = 250;
+    private static final int STRONG_BASELINE_MS = 3500;
+    private static final int STRONG_STIM_BUZZ_MS = 400;
+    private static final double STRONG_POST_MIN_OFFSET_MS = 30.0;
+    private static final double STRONG_POST_SPIKE_MAX_OFFSET_MS = 450.0;
+    private static final double STRONG_POST_FLINCH_MAX_OFFSET_MS = 520.0;
     private static final int STRONG_TAIL_MS = 1000;
     private static final long STRONG_SAMPLE_INTERVAL_MS = 50L;
     private static final long PREEMPT_JOIN_MS = 1000L;
@@ -124,6 +130,7 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
         // Guarded by sensorLock
         List<ImuPoint> buffer;
         long startNs;
+        long magBlankUntilNs;
         float peakMagDeltaUt;
         float peakMagRateUtPerSec;
         EnclaveContracts.MagClass peakMagClass = EnclaveContracts.MagClass.CLEAN;
@@ -318,6 +325,9 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             double buzzStartMs = (SystemClock.elapsedRealtimeNanos() - run.startNs) / 1_000_000.0;
             if (listener != null) listener.onPhase("Buzzing — measuring hand damping & flinch…");
             if (run.cancelled.get()) throw new InterruptedException();
+            synchronized (sensorLock) {
+                run.magBlankUntilNs = SystemClock.elapsedRealtimeNanos() + (buzzMs + 100L) * 1_000_000L;
+            }
             vibrateOneShot(buzzMs);
             sleepExact(buzzMs);
 
@@ -490,19 +500,27 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             float flatnessDeg = computeFlatnessDeg(baselinePts);
             float tremorBandRms = computeTremorBandRms(baselinePts);
             boolean hasBaselineMotion = tremorBandRms >= HAND_TREMOR_BAND_MIN_DPS
-                    && (restGyroRms >= HAND_REST_GYRO_MIN_DPS || restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG);
+                    && restGyroRms >= HAND_REST_GYRO_MIN_DPS;
 
             int reactions = 0;
             boolean anyFlinch = false;
+            boolean anyStimModulation = false;
             List<Integer> reactionLatencies = new ArrayList<>(PulseCrypto.STIMULI);
+            float buzzGyroSum = 0f;
+            float buzzAccelSum = 0f;
+            float postGyroSum = 0f;
 
             for (int i = 0; i < PulseCrypto.STIMULI; i++) {
                 if (cancelled.get()) return;
 
                 String side = rng.nextBoolean() ? "L" : "R";
                 long stimElapsedMs = SystemClock.elapsedRealtime() - startMs;
-                double stimTimeMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0;
+                long stimNowNs = SystemClock.elapsedRealtimeNanos();
+                double stimTimeMs = (stimNowNs - startNs) / 1_000_000.0;
 
+                synchronized (sensorLock) {
+                    run.magBlankUntilNs = stimNowNs + (STRONG_STIM_BUZZ_MS + 100L) * 1_000_000L;
+                }
                 vibrateOneShot(STRONG_STIM_BUZZ_MS);
                 listener.onStimulus(i, side, stimElapsedMs);
 
@@ -512,6 +530,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                     scanCursor = captured.size();
                 }
                 boolean reactedThisStim = false;
+                boolean spikeThisStim = false;
+                boolean checkedCompliantFallback = false;
 
                 while (!cancelled.get() && SystemClock.elapsedRealtime() < windowEndClockMs) {
                     long nowMs = SystemClock.elapsedRealtime();
@@ -536,21 +556,38 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                         for (ImuPoint pt : fresh) {
                             double dt = pt.tMs - stimTimeMs;
                             // Nothing during the buzz counts: a phone rattling on a table moves too.
-                            if (dt < STRONG_STIM_BUZZ_MS + 30.0 || dt > STRONG_STIM_BUZZ_MS + 520.0) continue;
-                            boolean strongFlinch = dt >= STRONG_STIM_BUZZ_MS + 40.0
-                                    && pt.gyroDps >= Math.max(FLINCH_MIN_GYRO_DPS, restGyroRms * FLINCH_GYRO_MULT);
-                            boolean postBuzzResponse = dt <= 700.0
-                                    && (pt.gyroDps >= Math.max(2.2f, restGyroRms * 2.0f)
-                                    || (hasBaselineMotion && (pt.gyroDps >= Math.max(1.5f, restGyroRms * 1.5f)
-                                    || pt.accelMs2 >= Math.max(0.25f, restAccelRms * 2.5f))));
+                            if (dt < STRONG_STIM_BUZZ_MS + STRONG_POST_MIN_OFFSET_MS
+                                    || dt > STRONG_STIM_BUZZ_MS + STRONG_POST_FLINCH_MAX_OFFSET_MS) continue;
+                            boolean strongFlinch = isStrongFlinchPoint(dt, pt.gyroDps, restGyroRms);
+                            boolean postBuzzResponse = isStrongPostBuzzSpike(
+                                    dt, pt.gyroDps, pt.accelMs2, restGyroRms, restAccelRms, hasBaselineMotion);
                             if (strongFlinch || postBuzzResponse) {
                                 int reactMs = (int) Math.round(dt);
                                 reactedThisStim = true;
+                                spikeThisStim = true;
                                 reactions++;
                                 if (strongFlinch) anyFlinch = true;
                                 reactionLatencies.add(reactMs);
                                 listener.onReaction(i, reactMs);
                                 break;
+                            }
+                        }
+                        if (!reactedThisStim && !checkedCompliantFallback
+                                && ((SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0 - stimTimeMs)
+                                        >= STRONG_STIM_BUZZ_MS + STRONG_POST_SPIKE_MAX_OFFSET_MS + 10.0) {
+                            checkedCompliantFallback = true;
+                            List<ImuPoint> stimBuzzPts = snapshotBetween(captured, stimTimeMs + 50.0, stimTimeMs + STRONG_STIM_BUZZ_MS - 30.0);
+                            List<ImuPoint> stimPostPts = snapshotBetween(captured,
+                                    stimTimeMs + STRONG_STIM_BUZZ_MS + STRONG_POST_MIN_OFFSET_MS,
+                                    stimTimeMs + STRONG_STIM_BUZZ_MS + STRONG_POST_SPIKE_MAX_OFFSET_MS);
+                            float stimBuzzGyro = computeGyroRms(stimBuzzPts);
+                            float stimPostGyro = computeGyroRms(stimPostPts);
+                            if (isCompliantGripReaction(hasBaselineMotion, stimBuzzGyro, stimPostGyro)) {
+                                int peakMs = findPeakGyroOffsetMs(stimPostPts, stimTimeMs, STRONG_STIM_BUZZ_MS + 200);
+                                reactedThisStim = true;
+                                reactions++;
+                                reactionLatencies.add(peakMs);
+                                listener.onReaction(i, peakMs);
                             }
                         }
                     }
@@ -560,42 +597,90 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                         Thread.sleep(Math.min(20L, remaining));
                     }
                 }
+
+                List<ImuPoint> stimBuzzPts = snapshotBetween(captured, stimTimeMs + 50.0, stimTimeMs + STRONG_STIM_BUZZ_MS - 30.0);
+                List<ImuPoint> stimPostPts = snapshotBetween(captured,
+                        stimTimeMs + STRONG_STIM_BUZZ_MS + STRONG_POST_MIN_OFFSET_MS,
+                        stimTimeMs + STRONG_STIM_BUZZ_MS + STRONG_POST_SPIKE_MAX_OFFSET_MS);
+                float stimBuzzGyroFinal = computeGyroRms(stimBuzzPts);
+                float stimPostGyroFinal = computeGyroRms(stimPostPts);
+                buzzGyroSum += stimBuzzGyroFinal;
+                buzzAccelSum += computeAccelRms(stimBuzzPts);
+                postGyroSum += stimPostGyroFinal;
+                if (hasStimModulation(spikeThisStim, restGyroRms, stimBuzzGyroFinal, stimPostGyroFinal)) {
+                    anyStimModulation = true;
+                }
             }
 
             if (cancelled.get()) return;
 
+            float avgBuzzGyroRms = buzzGyroSum / PulseCrypto.STIMULI;
+            float avgBuzzAccelRms = buzzAccelSum / PulseCrypto.STIMULI;
+            float avgPostGyroRms = postGyroSum / PulseCrypto.STIMULI;
+
             boolean magAnomaly;
             boolean magChecked;
             float peakMagDeltaUt;
+            float peakMagRateUtPerSec;
+            EnclaveContracts.MagClass peakMagClass;
             synchronized (sensorLock) {
                 magAnomaly = run.magAnomaly;
                 magChecked = hasMagnetometer() && run.magChecked;
                 peakMagDeltaUt = run.peakMagDeltaUt;
+                peakMagRateUtPerSec = run.peakMagRateUtPerSec;
+                peakMagClass = run.peakMagClass;
             }
 
             StrongAxisEval eval = evaluateStrongAxes(
                     restGyroRms, restTiltDriftDeg, flatnessDeg, tremorBandRms,
-                    reactions, anyFlinch, magAnomaly);
+                    reactions, anyFlinch, magAnomaly, peakMagClass, avgBuzzGyroRms, anyStimModulation);
             String cardioAxis = eval.cardioAxis;
             String reflexAxis = eval.reflexAxis;
             String physicalAxis = eval.physicalAxis;
             boolean stimulusLocked = eval.stimulusLocked;
             boolean pass = eval.pass;
             int score = eval.score;
+            boolean activeCircuitEm = peakMagClass == EnclaveContracts.MagClass.DYNAMIC_METAL;
+            boolean passiveMetalDc = peakMagClass == EnclaveContracts.MagClass.STATIC_METAL;
 
             String reflexNote = reactions >= 2
                     ? String.format(Locale.US, "%d/%d stimulus-locked hand responses (%s ms)", reactions, PulseCrypto.STIMULI, reactionLatencies.toString())
-                    : String.format(Locale.US, "Only %d/%d stimulus responses in 280-770 ms post-buzz window", reactions, PulseCrypto.STIMULI);
+                    : String.format(Locale.US, "Only %d/%d stimulus responses in %d-%d ms post-buzz window",
+                            reactions, PulseCrypto.STIMULI,
+                            STRONG_STIM_BUZZ_MS + (int) STRONG_POST_MIN_OFFSET_MS,
+                            STRONG_STIM_BUZZ_MS + (int) STRONG_POST_FLINCH_MAX_OFFSET_MS);
             String physicalNote;
-            if (magAnomaly) {
-                physicalNote = String.format(Locale.US, "Magnetic anomaly detected (peak Δ %.1f µT)", peakMagDeltaUt);
+            if (activeCircuitEm) {
+                physicalNote = String.format(Locale.US, "Active motor / EM field detected (peak %.1f µT/s, Δ%.1f µT)",
+                        peakMagRateUtPerSec, peakMagDeltaUt);
+            } else if (!eval.isHand && magAnomaly) {
+                physicalNote = String.format(Locale.US, "Metal surface detected (peak Δ%.1f µT) with no living tremor (rest %.2f°/s, drift %.2f°)",
+                        peakMagDeltaUt, restGyroRms, restTiltDriftDeg);
+            } else if (!eval.isHand && avgBuzzGyroRms < SOFT_FABRIC_BUZZ_GYRO_MAX_DPS && avgBuzzAccelRms < SOFT_FABRIC_BUZZ_MAX_MS2) {
+                physicalNote = String.format(Locale.US, "Soft surface / fabric detected (buzzGyro %.2f°/s, rest %.2f°/s, no living tremor)%s",
+                        avgBuzzGyroRms, restGyroRms, magChecked ? "" : ", mag unavailable");
             } else if (!eval.isHand) {
-                physicalNote = String.format(Locale.US, "Stationary surface (rest %.2f°/s, drift %.2f°, tilt %.0f°)%s",
-                        restGyroRms, restTiltDriftDeg, flatnessDeg, magChecked ? "" : ", mag unavailable");
+                physicalNote = String.format(Locale.US, "Rigid surface detected (rest %.2f°/s, buzzGyro %.2f°/s, tilt %.0f°)%s",
+                        restGyroRms, avgBuzzGyroRms, flatnessDeg, magChecked ? "" : ", mag unavailable");
+            } else if (passiveMetalDc) {
+                physicalNote = String.format(Locale.US, "Live hand tremor (%.2f°/s, drift %.2f°, tilt %.0f°), passive metal nearby (Δ%.1f µT)",
+                        restGyroRms, restTiltDriftDeg, flatnessDeg, peakMagDeltaUt);
             } else {
                 physicalNote = String.format(Locale.US, "Live hand tremor (%.2f°/s, drift %.2f°, tilt %.0f°), %s",
                         restGyroRms, restTiltDriftDeg, flatnessDeg, magChecked ? "mag clean" : "mag unavailable");
             }
+
+            Log.i("PulseStrong", String.format(Locale.US,
+                    "{\"pass\":%b,\"score\":%d,\"reactions\":%d,\"latencies\":%s,\"restGyro\":%.2f,\"restAccel\":%.3f,"
+                            + "\"tremor\":%.2f,\"tiltDrift\":%.2f,\"flatDeg\":%.1f,\"avgBuzzGyro\":%.2f,\"avgPostGyro\":%.2f,"
+                            + "\"magDelta\":%.1f,\"magRate\":%.1f,\"magClass\":\"%s\",\"reflex\":\"%s\",\"physical\":\"%s\"}",
+                    pass, score, reactions, reactionLatencies.toString(),
+                    finiteOrZero(restGyroRms), finiteOrZero(restAccelRms),
+                    finiteOrZero(tremorBandRms), finiteOrZero(restTiltDriftDeg), finiteOrZero(flatnessDeg),
+                    finiteOrZero(avgBuzzGyroRms), finiteOrZero(avgPostGyroRms),
+                    finiteOrZero(peakMagDeltaUt), finiteOrZero(peakMagRateUtPerSec),
+                    peakMagClass != null ? peakMagClass.name() : "CLEAN",
+                    reflexAxis, physicalAxis));
 
             if (cancelled.get()) return;
             listener.onAxes(cardioAxis, reflexAxis, physicalAxis, stimulusLocked, reflexNote, physicalNote);
@@ -778,7 +863,7 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                     latestAy = 0f;
                     latestAz = 0f;
                     latestAccelMs2 = 0f;
-                    appendImuPointLocked(tsNs);
+                    if (gyroSensor == null) appendImuPointLocked(tsNs);
                 }
             } else {
                 float dt = (tsNs > prevRawAccelNs) ? (tsNs - prevRawAccelNs) / 1_000_000_000.0f : 0.02f;
@@ -797,7 +882,7 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                     latestAy = ly;
                     latestAz = lz;
                     latestAccelMs2 = (float) Math.sqrt((double) lx * lx + (double) ly * ly + (double) lz * lz);
-                    appendImuPointLocked(tsNs);
+                    if (gyroSensor == null) appendImuPointLocked(tsNs);
                 }
             }
 
@@ -841,6 +926,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
                 magBaselineUt = magCalSum / magSampleCount;
                 if (magSampleCount >= MAG_CALIBRATION_SAMPLES) {
                     magCalibrated = true;
+                    // Out-of-range baselines (< MAG_EARTH_MIN_UT or > MAG_EARTH_MAX_UT) are still accepted for
+                    // calibration; classifyMagnetometer flags the absolute field itself as STATIC_METAL.
                 }
             }
 
@@ -854,17 +941,21 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             Run run = activeRun;
             if (run != null && run.buffer != null && magCalibrated) {
                 run.magChecked = true;
-                if (deltaUt > run.peakMagDeltaUt) {
-                    run.peakMagDeltaUt = deltaUt;
-                }
-                if (emaMagRateUtPerSec > run.peakMagRateUtPerSec) {
-                    run.peakMagRateUtPerSec = emaMagRateUtPerSec;
-                }
-                if (classification.ordinal() > run.peakMagClass.ordinal()) {
-                    run.peakMagClass = classification;
-                }
-                if (latestMagAnomaly) {
-                    run.magAnomaly = true;
+                // Blank our own vibrator coil's EM spike so it never triggers a false DYNAMIC_METAL near a laptop.
+                boolean selfMotorBlank = tsNs <= run.magBlankUntilNs;
+                if (!selfMotorBlank) {
+                    if (deltaUt > run.peakMagDeltaUt) {
+                        run.peakMagDeltaUt = deltaUt;
+                    }
+                    if (emaMagRateUtPerSec > run.peakMagRateUtPerSec) {
+                        run.peakMagRateUtPerSec = emaMagRateUtPerSec;
+                    }
+                    if (classification.ordinal() > run.peakMagClass.ordinal()) {
+                        run.peakMagClass = classification;
+                    }
+                    if (latestMagAnomaly) {
+                        run.magAnomaly = true;
+                    }
                 }
             }
 
@@ -939,7 +1030,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
             latestAy = ay;
             latestAz = az;
             latestAccelMs2 = (float) Math.sqrt((double) ax * ax + (double) ay * ay + (double) az * az);
-            appendImuPointLocked(tsNs);
+            // Gyro-driven append only (one buffer point per fresh gyro sample); accel-driven fallback when no gyro.
+            if (gyroSensor == null) appendImuPointLocked(tsNs);
 
             if (liveRequested) {
                 long nowMs = SystemClock.elapsedRealtime();
@@ -959,7 +1051,8 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
     }
 
     static EnclaveContracts.MagClass classifyMagnetometer(float deltaUt, float magUt, float rateUtPerSec) {
-        if (deltaUt < MAG_DELTA_THRESHOLD_UT && magUt < MAG_ABS_THRESHOLD_UT) {
+        if (deltaUt < MAG_DELTA_THRESHOLD_UT && magUt < MAG_ABS_THRESHOLD_UT
+                && !(magUt < MAG_EARTH_MIN_UT)) {
             return EnclaveContracts.MagClass.CLEAN;
         }
         return (rateUtPerSec < MAG_RATE_DYNAMIC_UT_S)
@@ -1188,20 +1281,98 @@ public class SensorEngine implements EnclaveContracts.EnclaveRunner {
         }
     }
 
+    static boolean isStrongFlinchPoint(double dtMs, float gyroDps, float restGyroRms) {
+        if (dtMs < STRONG_STIM_BUZZ_MS + 40.0 || dtMs > STRONG_STIM_BUZZ_MS + STRONG_POST_FLINCH_MAX_OFFSET_MS) return false;
+        float cappedRest = Math.min(restGyroRms, 3.5f);
+        return gyroDps >= Math.max(FLINCH_MIN_GYRO_DPS, cappedRest * FLINCH_GYRO_MULT);
+    }
+
+    static boolean isStrongPostBuzzSpike(double dtMs, float gyroDps, float accelMs2,
+                                         float restGyroRms, float restAccelRms,
+                                         boolean hasBaselineMotion) {
+        if (dtMs < STRONG_STIM_BUZZ_MS + STRONG_POST_MIN_OFFSET_MS
+                || dtMs > STRONG_STIM_BUZZ_MS + STRONG_POST_SPIKE_MAX_OFFSET_MS) return false;
+        float cappedGyro = Math.min(restGyroRms, 2.5f);
+        float cappedAccel = Math.min(restAccelRms, 0.22f);
+        if (gyroDps >= Math.max(2.4f, cappedGyro * 1.8f)) return true;
+        if (!hasBaselineMotion) return false;
+        return gyroDps >= Math.max(1.8f, cappedGyro * 1.35f)
+                || accelMs2 >= Math.max(0.24f, cappedAccel * 2.2f);
+    }
+
+    /**
+     * True when a stimulus produced ANY difference from the resting baseline: a spike/flinch, a post-buzz rise,
+     * or buzz-coupling modulation. A constant-amplitude mechanical shaker never satisfies this.
+     */
+    static boolean hasStimModulation(boolean spikeOrFlinch, float restGyroRms,
+                                     float stimBuzzGyroRms, float stimPostGyroRms) {
+        return spikeOrFlinch
+                || stimPostGyroRms >= restGyroRms * 1.12f
+                || stimBuzzGyroRms >= restGyroRms * 1.25f
+                || Math.abs(stimBuzzGyroRms - restGyroRms) >= 0.45f;
+    }
+
+    static boolean isCompliantGripReaction(boolean hasBaselineMotion, float stimBuzzGyroRms, float stimPostGyroRms) {
+        return hasBaselineMotion
+                && stimBuzzGyroRms >= HAND_BUZZ_GYRO_MIN_DPS
+                && stimPostGyroRms >= POST_BUZZ_REFLEX_GYRO_MIN_DPS;
+    }
+
+    static int findPeakGyroOffsetMs(List<ImuPoint> postPts, double stimTimeMs, int fallbackMs) {
+        if (postPts == null || postPts.isEmpty()) return fallbackMs;
+        float bestGyro = -1f;
+        int bestMs = fallbackMs;
+        for (ImuPoint p : postPts) {
+            if (p.gyroDps > bestGyro) {
+                bestGyro = p.gyroDps;
+                bestMs = (int) Math.round(p.tMs - stimTimeMs);
+            }
+        }
+        return bestMs;
+    }
+
     static StrongAxisEval evaluateStrongAxes(
             float restGyroRms, float restTiltDriftDeg, float flatnessDeg, float tremorBandRms,
             int reactions, boolean anyFlinch, boolean magAnomaly) {
+        return evaluateStrongAxes(restGyroRms, restTiltDriftDeg, flatnessDeg, tremorBandRms,
+                reactions, anyFlinch, magAnomaly,
+                magAnomaly ? EnclaveContracts.MagClass.DYNAMIC_METAL : EnclaveContracts.MagClass.CLEAN,
+                0f);
+    }
+
+    static StrongAxisEval evaluateStrongAxes(
+            float restGyroRms, float restTiltDriftDeg, float flatnessDeg, float tremorBandRms,
+            int reactions, boolean anyFlinch, boolean magAnomaly,
+            EnclaveContracts.MagClass peakMagClass, float avgBuzzGyroRms) {
+        return evaluateStrongAxes(restGyroRms, restTiltDriftDeg, flatnessDeg, tremorBandRms,
+                reactions, anyFlinch, magAnomaly, peakMagClass, avgBuzzGyroRms, true);
+    }
+
+    static StrongAxisEval evaluateStrongAxes(
+            float restGyroRms, float restTiltDriftDeg, float flatnessDeg, float tremorBandRms,
+            int reactions, boolean anyFlinch, boolean magAnomaly,
+            EnclaveContracts.MagClass peakMagClass, float avgBuzzGyroRms, boolean anyStimModulation) {
+        EnclaveContracts.MagClass safeMagClass = peakMagClass != null
+                ? peakMagClass
+                : (magAnomaly ? EnclaveContracts.MagClass.DYNAMIC_METAL : EnclaveContracts.MagClass.CLEAN);
+        boolean activeCircuitEm = safeMagClass == EnclaveContracts.MagClass.DYNAMIC_METAL;
+
         boolean hasHumanTremor = tremorBandRms >= HAND_TREMOR_BAND_MIN_DPS
-                && restGyroRms >= HAND_REST_GYRO_MIN_DPS
-                && (restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG || restGyroRms >= HAND_STRONG_GYRO_DPS);
+                && restGyroRms >= HAND_REST_GYRO_MIN_DPS;
+        boolean hasBuzzCompliance = avgBuzzGyroRms >= HAND_BUZZ_GYRO_MIN_DPS;
+        boolean hasLivingGripCue = restTiltDriftDeg >= HAND_TILT_DRIFT_MIN_DEG
+                || restGyroRms >= HAND_STRONG_GYRO_DPS
+                || hasBuzzCompliance
+                || anyFlinch;
         boolean heldPosture = flatnessDeg >= HAND_FLATNESS_MIN_DEG;
-        boolean isHand = hasHumanTremor && (heldPosture || anyFlinch || restGyroRms >= HAND_STRONG_GYRO_DPS);
+        boolean isHand = hasHumanTremor && hasLivingGripCue
+                && (heldPosture || hasBuzzCompliance || anyFlinch || restGyroRms >= HAND_STRONG_GYRO_DPS);
         String cardioAxis = "na";
-        String reflexAxis = (reactions >= 2) ? "pass" : "fail";
-        String physicalAxis = (isHand && !magAnomaly) ? "pass" : "fail";
-        boolean stimulusLocked = reactions >= 1;
+        String reflexAxis = (reactions >= 2 && anyStimModulation) ? "pass" : "fail";
+        String physicalAxis = (isHand && !activeCircuitEm) ? "pass" : "fail";
+        boolean stimulusLocked = reactions >= 1 && anyStimModulation;
         boolean pass = "pass".equals(reflexAxis) && "pass".equals(physicalAxis);
-        int score = computeStrongScore(pass, reactions, isHand, magAnomaly);
+        int score = computeStrongScore(pass, reactions, isHand, activeCircuitEm);
         return new StrongAxisEval(isHand, cardioAxis, reflexAxis, physicalAxis, stimulusLocked, pass, score);
     }
 

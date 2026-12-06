@@ -59,6 +59,8 @@ export interface DecideOptions {
   /** The device's own proof of a body (finger contact, a hand holding it); "na" with no device. */
   physical?: Exclude<AxisState, 'warn'>
   physicalNote?: string
+  /** False when pulse was intentionally not measured (e.g. camera rPPG disabled). */
+  pulseMeasured?: boolean
 }
 
 /**
@@ -101,7 +103,25 @@ export function pupilReason(stimuli: readonly StimulusEvidence[]): string | null
  * What the quick level sends the server: counts only, never a frame or a pulse wave. The server
  * decides from these by the same rule as decide() (quickDecision in server/protocol.ts).
  */
-export function quickEvidence(pulse: PulseReading, stimuli: readonly StimulusEvidence[], tasks: readonly TaskResult[] = []): Evidence {
+export function quickEvidence(
+  pulse: PulseReading,
+  stimuli: readonly StimulusEvidence[],
+  tasks: readonly TaskResult[] = [],
+  pulseMeasured = true,
+): Evidence {
+  if (!pulseMeasured) {
+    return {
+      pulseMeasured: false,
+      pulsePresent: false,
+      bpm: null,
+      rhythm: 'none',
+      reactions: stimuli.filter(reacted).length,
+      stimulusCount: stimuli.length,
+      hrJumps: 0,
+      tasksDone: tasks.filter((t) => t.done).length,
+      taskCount: tasks.length,
+    }
+  }
   return {
     pulsePresent: pulse.present,
     // An even rhythm still has a rate: the server counts it as a warning, not as no pulse at all.
@@ -118,7 +138,8 @@ export function quickEvidence(pulse: PulseReading, stimuli: readonly StimulusEvi
 /**
  * The verdict. With face tasks, every task must be followed as well; without them (older callers,
  * the tests, the fast level) it is pulse plus reactions only. Pass, score and axes come from
- * quickDecision, as on the server: fast needs the reflex alone, quick and strong two passing axes.
+ * quickDecision, as on the server: fast needs the reflex alone, quick and strong two passing axes
+ * (or reflex + face tasks when camera pulse is disabled).
  */
 export function decide(
   pulse: PulseReading,
@@ -128,7 +149,8 @@ export function decide(
 ): Verdict {
   const level = options.level ?? 'quick'
   const physical = options.physical ?? 'na'
-  const evidence = quickEvidence(pulse, stimuli, tasks)
+  const pulseMeasured = options.pulseMeasured ?? true
+  const evidence = quickEvidence(pulse, stimuli, tasks, pulseMeasured)
   const { pass, score, axes } = quickDecision(evidence, level, physical)
   const reasons: string[] = []
   const { reactions, hrJumps: jumps } = evidence
@@ -136,8 +158,10 @@ export function decide(
 
   if (axes.cardio === 'pass') reasons.push(`Pulse found: ${bpm} beats per minute`)
   else if (axes.cardio === 'warn') reasons.push(`Heartbeat too regular (${bpm} beats per minute): a pacemaker, or a generated signal`)
-  else if (pulse.present) reasons.push(`Pulse of ${bpm} beats per minute is outside a human range`)
-  else reasons.push(`No pulse: ${pulse.reason.toLowerCase()}`)
+  else if (axes.cardio !== 'na') {
+    if (pulse.present) reasons.push(`Pulse of ${bpm} beats per minute is outside a human range`)
+    else reasons.push(`No pulse: ${pulse.reason.toLowerCase()}`)
+  }
 
   const pupil = pupilReason(stimuli)
   if (pupil) reasons.push(pupil)
@@ -161,11 +185,13 @@ export function decide(
   else if (physical === 'fail') reasons.push(`No body: ${physicalNote}`)
 
   const cardioNote =
-    axes.cardio === 'pass'
-      ? `${bpm} BPM, a living rhythm${jumps > 0 ? ', rose after a flash' : ''}`
-      : axes.cardio === 'warn'
-        ? `${bpm} BPM, too regular (pacemaker or generated)`
-        : pulse.reason || 'No pulse'
+    axes.cardio === 'na'
+      ? 'Camera pulse disabled'
+      : axes.cardio === 'pass'
+        ? `${bpm} BPM, a living rhythm${jumps > 0 ? ', rose after a flash' : ''}`
+        : axes.cardio === 'warn'
+          ? `${bpm} BPM, too regular (pacemaker or generated)`
+          : pulse.reason || 'No pulse'
   const pupilMeasuredCount = stimuli.filter(pupilMeasured).length
   const pupilSeenCount = stimuli.filter(pupilReacted).length
   const reflexNote =

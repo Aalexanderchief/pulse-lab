@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CONFIG } from './config'
 import { resample } from './filters'
-import { analysePulse, heartRateBetween, intervalStats, spectrum } from './peaks'
+import { analysePulse, findPeaks, heartRateBetween, intervalStats, spectrum, winsorize } from './peaks'
 import { blinkOnsets, blinkOnsetsEyes, gazeShift, latencyAfter, outside } from './reactions'
 import { decide, type StimulusEvidence } from './verdict'
 
@@ -126,6 +126,37 @@ describe('analysePulse', () => {
     expect(r.reason).toMatch(/too perfect/i)
   })
 
+  it('a perfect sine with a stretch drawn straight across stays too perfect, when the stretch is named', () => {
+    const t = Array.from({ length: 450 }, (_, i) => i * 33.3)
+    const v = t.map((ms) => 100 + Math.sin((2 * Math.PI * 1.2 * ms) / 1000))
+    // A 1 s linear bridge, as pulseWindow draws across a head turn or a flash.
+    const a = t.findIndex((x) => x >= 3_500) - 1
+    const b = t.findIndex((x) => x > 4_500)
+    for (let k = a + 1; k < b; k++) v[k] = v[a] + ((v[b] - v[a]) * (t[k] - t[a])) / (t[b] - t[a])
+    // Unnamed, the filter's ringing at the bridge's ends shifts the beats beside it enough to look alive.
+    expect(analysePulse(t, v).rhythm).toBe('variable')
+    const r = analysePulse(t, v, [[t[a], t[b]]])
+    expect(r.rhythm).toBe('regular')
+    expect(r.present).toBe(false)
+  })
+
+  it('does not call a rhythm alive when too few beats lie away from the drawn stretches', () => {
+    const { t, v } = recording({ seconds: 7, bpm: 72, jitterMs: 25, noise: 0.1, amplitude: 1, seed: 2 })
+    const r = analysePulse(t, v, [[3_000, 4_000]])
+    expect(r.rhythm).not.toBe('variable')
+    expect(r.present).toBe(false)
+  })
+
+  it('still finds the pulse with one nod spike in the window', () => {
+    const { t, v } = recording({ seconds: 10, bpm: 72, jitterMs: 25, noise: 0.3, amplitude: 1, seed: 1 })
+    // A nod: half a second of the face lit 12 times more strongly than a beat moves it.
+    const spiked = v.map((x, i) => (t[i] >= 4_000 && t[i] < 4_500 ? x + 12 * Math.sin((Math.PI * (t[i] - 4_000)) / 500) : x))
+    const r = analysePulse(t, spiked)
+    expect(r.present, r.reason).toBe(true)
+    expect(r.bpm).toBeGreaterThan(66)
+    expect(r.bpm).toBeLessThan(78)
+  })
+
   it('waits for five seconds of signal', () => {
     const { t, v } = recording({ seconds: 3, bpm: 72, jitterMs: 20, noise: 0.1, amplitude: 1, seed: 3 })
     expect(analysePulse(t, v).present).toBe(false)
@@ -166,6 +197,17 @@ describe('beat helpers', () => {
     const s = spectrum(wave, 30, CONFIG.bandLowHz, CONFIG.bandHighHz)
     expect(Math.abs(s.peakHz - 1.23)).toBeLessThan(0.03)
     expect(s.snr).toBeGreaterThan(0.85)
+  })
+
+  it('keeps the peak floor under the beats when one sample is wild', () => {
+    const fs = 30
+    const x = Array.from({ length: 300 }, (_, i) => Math.sin((2 * Math.PI * 1.2 * i) / fs))
+    x[150] = 40
+    // With 0.3·std the spike would lift the floor over every beat; the robust spread does not.
+    expect(findPeaks(x, fs).length).toBeGreaterThanOrEqual(10)
+    const w = winsorize(x)
+    expect(Math.max(...w)).toBeLessThan(5)
+    expect(w[10]).toBe(x[10])
   })
 
   it('reads the heart rate inside a window', () => {
@@ -361,6 +403,22 @@ describe('decide', () => {
     ])
     expect(calm.pass).toBe(true)
     expect(jumpy.score).toBeGreaterThan(calm.score)
+  })
+
+  it('excludes pulse from score and sets cardio to na when pulseMeasured is false', () => {
+    const tasks = [
+      { kind: 'nod' as const, atMs: 1_500, done: true, latencyMs: 800, detail: 'nodded' },
+      { kind: 'left' as const, atMs: 5_900, done: true, latencyMs: 900, detail: 'turned' },
+    ]
+    const v = decide(noPulse, [stim({ pupil: pupil(0.06, true) }), stim({ pupil: pupil(0.05, true) })], tasks, { pulseMeasured: false })
+    expect(v.pass).toBe(true)
+    expect(v.score).toBe(100)
+    expect(v.axes.cardio).toBe('na')
+    expect(v.reasons.some((r) => /no pulse/i.test(r))).toBe(false)
+
+    const miss = decide(noPulse, [stim({ pupil: pupil(0.0, true) }), stim({ pupil: pupil(0.0, true) })], tasks, { pulseMeasured: false })
+    expect(miss.pass).toBe(false)
+    expect(miss.score).toBe(50)
   })
 })
 

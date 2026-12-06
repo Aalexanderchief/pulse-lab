@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { carryOver, flashStrength, pupilEdgeFit, pupilPhases, pupilResponse, pupilSize } from './pupil'
+import { CONFIG } from './config'
+import { carryOver, detrend, flashStrength, pupilEdgeFit, pupilPhases, pupilResponse, pupilSize } from './pupil'
 
 const SIDE = 48
 const IRIS = 18 // iris radius in patch pixels
@@ -45,6 +46,13 @@ describe('pupilSize', () => {
     const m = pupilSize(eye(0.45, { glint: true }), SIDE, IRIS)
     expect(m.size!).toBeGreaterThan(0.4)
     expect(m.size!).toBeLessThan(0.5)
+  })
+
+  it('never gives a size outside what a pupil can be, nor zero', () => {
+    // A dark spot under an eighth of the iris: no pupil is that small, and it must not come back as about zero.
+    const m = pupilSize(eye(0.08), SIDE, IRIS)
+    expect(m.size).toBeNull()
+    expect(m.reason).toMatch(/plausible/)
   })
 
   it('gives up when iris and pupil look alike', () => {
@@ -117,6 +125,27 @@ describe('pupilEdgeFit', () => {
     const m = pupilEdgeFit(realEye(0.4, { lid: 0.5 }), SIDE, IRIS)
     expect(m.size, m.reason).not.toBeNull()
     expect(Math.abs(m.size! - 0.4)).toBeLessThan(0.025)
+  })
+
+  it('fits the pupil when the upper lid comes down over its top', () => {
+    // Drooping lid, down to 0.2 or 0.15 iris radii above the centre: the top of a 0.4 pupil is hidden,
+    // more than the spokes left out straight up, so its edge is seen over little more than half a turn.
+    for (const [lid, seed] of [[0.2, 1], [0.2, 2], [0.15, 3]]) {
+      const m = pupilEdgeFit(realEye(0.4, { lid, noise: 4, seed }), SIDE, IRIS)
+      expect(m.size, m.reason).not.toBeNull()
+      expect(Math.abs(m.size! - 0.4)).toBeLessThan(0.03)
+      expect(m.residualPx).toBeLessThan(1.2)
+    }
+  })
+
+  it('does not count dark upper lashes as pupil in the area measure', () => {
+    const open = pupilSize(eye(0.35), SIDE, IRIS).size!
+    const lashes = pupilSize(realEye(0.35, { lid: 0.45 }).map((v, i) => (Math.floor(i / SIDE) < (SIDE - 1) / 2 - 0.45 * IRIS ? 25 : v)), SIDE, IRIS).size!
+    expect(Math.abs(lashes - open)).toBeLessThan(0.03)
+  })
+
+  it('gives up on a fit outside the size a pupil can have', () => {
+    expect(pupilEdgeFit(eye(0.1), SIDE, IRIS).size).toBeNull()
   })
 
   it('jitters less than the area measure on a noisy camera', () => {
@@ -287,6 +316,90 @@ describe('pupilPhases', () => {
   it('reads how much noise carries over from frame to frame', () => {
     expect(carryOver(drifting(5, 0.03, 0.9).v)).toBeGreaterThan(0.6)
     expect(carryOver(drifting(5, 0.03, 0).v)).toBeLessThan(0.2)
+  })
+
+  it('a gentle widening drift before the flash is not taken for frames that all carry over', () => {
+    // The pupil still widening (+4% over the quiet second) from an earlier flash, with independent jitter.
+    let s = 5
+    const rand = () => (s = (s * 9301 + 49297) % 233280) / 233280 - 0.5
+    const t: number[] = []
+    const quiet: number[] = []
+    const drift: { t: number; v: number }[] = []
+    for (let x = -1_000; x < 0; x += 66) {
+      const v = 0.5 * (1 + 0.04 * ((x + 1_000) / 1_000)) + 0.006 * rand()
+      t.push(x)
+      quiet.push(v)
+      drift.push({ t: x, v })
+    }
+    expect(carryOver(quiet)).toBeGreaterThan(0.6) // the raw trend: 15 frames would count as about 1
+    expect(carryOver(detrend(drift))).toBeLessThan(0.4)
+    expect(t.length).toBe(16)
+  })
+
+  it('a real 15 fps reflex is seen even after a drifting quiet second', () => {
+    // Widening +4% over the second before the flash, then a clean reflex: 8% smaller after the light, back by 2 s.
+    const shape = (d: number) => {
+      if (d < 0) return 0.5 * (1 + 0.04 * ((d + 1_000) / 1_000))
+      if (d < 300) return 0.52
+      if (d < 900) return 0.52 - 0.045 * ((d - 300) / 600)
+      return 0.475 + 0.045 * Math.min(1, (d - 900) / 1_200)
+    }
+    let s = 13
+    const t: number[] = []
+    const v: number[] = []
+    for (let x = 0; x <= 6_500; x += 66) {
+      s = (s * 9301 + 49297) % 233280
+      t.push(x)
+      v.push(shape(x - FLASH) + 0.006 * (s / 233280 - 0.5) * 2)
+    }
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.drop!).toBeGreaterThan(0.05)
+    expect(p.after.recovered).toBe(true)
+    expect(p.after.seen).toBe(true)
+  })
+
+  it('widens again in the late window (1.5-2.4 s after the flash ends), as a real pupil does', () => {
+    expect(CONFIG.pupilLateFromMs).toBe(1_500)
+    expect(CONFIG.pupilLateToMs).toBe(2_400)
+    // Smallest about 900 ms after the flash, back to within 2% of the start by 2 s after it ends.
+    const real = (d: number) => (d < 300 ? 0.5 : d < 900 ? 0.5 - 0.05 * ((d - 300) / 600) : Math.min(0.49, 0.45 + 0.05 * ((d - 900) / 1_000)))
+    const { t, v } = run(real, 0.006)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.drop!).toBeGreaterThan(0.06)
+    expect(p.after.lateDrop!).toBeLessThan(0.03)
+    expect(p.after.recovered).toBe(true)
+    expect(p.after.seen).toBe(true)
+  })
+
+  it('a late jump more than 10% above the start is never a recovery, however much smaller it was first', () => {
+    const artefact = (d: number) => (d < 300 ? 0.5 : d < 2_000 ? 0.44 : 0.565)
+    const { t, v } = run(artefact, 0.002)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.drop!).toBeGreaterThan(0.1)
+    expect(p.after.lateDrop!).toBeLessThan(-0.1)
+    expect(p.after.recovered).toBe(false)
+    expect(p.after.seen).toBe(false)
+  })
+
+  it('a late overshoot of 8-10% counts as recovery only after a clear drop', () => {
+    const overshoot = (drop: number) => (d: number) => (d < 300 ? 0.5 : d < 2_000 ? 0.5 * (1 - drop) : 0.545)
+    const clear = run(overshoot(0.1), 0.002)
+    const p = pupilPhases(clear.t, clear.v, FLASH, 500)
+    expect(p.after.lateDrop!).toBeLessThan(-0.08)
+    expect(p.after.lateDrop!).toBeGreaterThan(-0.1)
+    expect(p.after.recovered).toBe(true)
+    const slight = run(overshoot(0.035), 0.002)
+    expect(pupilPhases(slight.t, slight.v, FLASH, 500).after.recovered).toBe(false)
+  })
+
+  it('a late jump far above the start is not a recovery unless the pupil was clearly smaller first', () => {
+    // Barely smaller after the light, then 12% larger than before: an artefact, not a widening again.
+    const artefact = (d: number) => (d < 600 ? 0.5 : d < 2_000 ? 0.485 : 0.56)
+    const { t, v } = run(artefact, 0.002)
+    const p = pupilPhases(t, v, FLASH, 500)
+    expect(p.after.lateDrop!).toBeLessThan(-0.08)
+    expect(p.after.recovered).toBe(false)
+    expect(p.after.seen).toBe(false)
   })
 })
 

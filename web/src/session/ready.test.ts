@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { CONFIG } from '../signal/config'
 import type { PupilPhases } from '../signal/pupil'
 import type { StimulusEvidence } from '../signal/verdict'
-import { eyesReady, extraFlashReason, type ReadyFrames } from './session'
+import { eyeClosing, eyesReady, extraFlashReason, type ReadyFrames } from './session'
 
 const NOW = 10_000
 const FRAME_MS = 33
@@ -40,6 +40,16 @@ describe('eyesReady', () => {
     expect(eyesReady(frames((x) => (x.blink = x.t >= early && x.t < early + 150 ? 0.8 : 0.1)), NOW)).toBe(true)
   })
 
+  it('waits while the head still tilts, and ignores tilt when it is not given', () => {
+    const tilting = { ...frames(), roll: frames().t.map((t) => (t > NOW - 300 ? 6 : 1)) }
+    expect(eyesReady(tilting, NOW)).toBe(false)
+    const steady = { ...frames(), roll: frames().t.map((t) => 1 + 0.5 * Math.sin(t / 100)) }
+    expect(eyesReady(steady, NOW)).toBe(true)
+    // A tilt that ended before the stretch does not hold it up.
+    const earlier = { ...frames(), roll: frames().t.map((t) => (t < NOW - 2_000 ? 8 : 1)) }
+    expect(eyesReady(earlier, NOW)).toBe(true)
+  })
+
   it('waits while the face is lost or the pupils are not measured', () => {
     // No frames in the last 300 ms: the face left the picture.
     const lost = frames()
@@ -52,6 +62,27 @@ describe('eyesReady', () => {
 
   it('does not wait for pupils on a camera that never measures them', () => {
     expect(eyesReady(frames((x) => (x.pupil = NaN)), NOW)).toBe(true)
+  })
+})
+
+describe('eyeClosing', () => {
+  const rest = (level: number) => Array.from({ length: 60 }, (_, i) => level + 0.02 * Math.sin(i))
+
+  it('keeps a hooded eye that rests at 0.35 measured', () => {
+    expect(eyeClosing([...rest(0.35), 0.37])).toBe(false)
+  })
+
+  it('leaves out a squint clearly above the eye\'s own resting level', () => {
+    expect(eyeClosing([...rest(0.05), 0.25])).toBe(true)
+    expect(eyeClosing([...rest(0.05), 0.15])).toBe(false)
+    expect(eyeClosing([...rest(0.35), 0.52])).toBe(true)
+  })
+
+  it('leaves out a half-closed eye, even before its resting level is known', () => {
+    expect(eyeClosing([0.1, 0.5])).toBe(true)
+    expect(eyeClosing([0.1, 0.4])).toBe(false)
+    // Resting high does not lift the cap.
+    expect(eyeClosing([...rest(0.45), 0.5])).toBe(true)
   })
 })
 

@@ -62,7 +62,7 @@ function tokenClaims(token: string | undefined): TokenPayload | null {
 }
 
 /** Shows exactly what crossed the network during the check, and what did not. */
-export function DataPanel({ s }: { s: Snapshot }) {
+export function DataPanel({ s, deviceId }: { s: Snapshot; /** The signing device when the snapshot has none of its own (Step 1's phone). */ deviceId?: string }) {
   const sent = s.net.filter((n) => n.direction === 'sent')
   const sentBytes = sent.reduce((sum, n) => sum + n.bytes, 0)
   const claims = tokenClaims(s.server?.token)
@@ -94,7 +94,7 @@ export function DataPanel({ s }: { s: Snapshot }) {
           ctx={s.challenge?.ctx ?? ''}
           ctxRequested={false}
           siteKey={claims?.siteKey ?? s.challenge?.siteKey ?? 'pulse-demo'}
-          deviceId={s.deviceVerdict?.deviceId ?? ''}
+          deviceId={s.deviceVerdict?.deviceId ?? deviceId ?? ''}
           rawBytesSent={s.rawBytesSent}
         />
         {s.net.length === 0 ? <p className="muted">Nothing has been sent yet.</p> : s.net.map((n, i) => <Entry key={i} n={n} />)}

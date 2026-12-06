@@ -3,6 +3,10 @@ import { QUICK_MIN_REACTIONS, type Level } from '../../server/protocol'
 
 export const CONFIG = {
   // Pulse
+  // Camera rPPG is kept in the repo (skin.ts, peaks.ts, session.ts) but disabled here:
+  // webcam rPPG is unreliable under head-movement tasks and lighting changes, so it is not run or scored.
+  // Hardware PPG (Step 2 ESP32/Pi) and optional fingertip phone PPG remain active.
+  cameraPulseEnabled: false,
   sampleRateHz: 30, // every pulse series is resampled to this rate before analysis
   bandLowHz: 0.7, // 42 beats per minute
   bandHighHz: 3.0, // 180 beats per minute
@@ -65,8 +69,8 @@ export const CONFIG = {
   pupilMinSnr: 3, // the drop is at least this many times the jitter before the flash
   // The two phases of a flash, judged apart. While the screen is white its light can fool the camera;
   // after it goes dark only a real pupil is still smaller (it takes a second or two to widen again).
-  pupilAfterFromMs: 150, // after the flash ends: from here ...
-  pupilAfterToMs: 800, // ... to here
+  pupilAfterFromMs: 250, // after the flash ends (past camera AE off-transient): from here ...
+  pupilAfterToMs: 850, // ... to here
   pupilPhaseMinDrop: 0.03, // smaller than before by at least this share
   // and surely so: by at least this many times the uncertainty of the two medians compared (from the
   // frame-to-frame jitter before the flash and how many frames each median has)
@@ -74,7 +78,7 @@ export const CONFIG = {
   // A real pupil widens again within a second or two; a phone that moved, or a tracker that slipped,
   // stays changed. So between the after window and here (after the flash ends) it must surely grow again.
   pupilLateFromMs: 1_500,
-  pupilLateToMs: 2_500,
+  pupilLateToMs: 2_400,
   pupilRecoverMinRatio: 2,
   // How much brighter the face gets while the screen is white. Ordinary lit rooms gave +13% to +24%, and
   // the reflex was still caught there (four people, 2026-12-05: the first three flashes of each series,
@@ -126,7 +130,7 @@ export const CONFIG = {
   flashStillPitch: 0.035,
   flashReadyPupilShare: 0.7,
   flashReadyMaxWaitMs: 3_000,
-  tailMs: 3_200, // after the last flash: long enough to see the pupil widen again (flashMs + pupilLateToMs)
+  tailMs: 3_150, // after the last flash: long enough to see the pupil widen again (flashMs + pupilLateToMs + settle)
   flashMs: 500, // long enough to shrink the pupils too, for the pupil reflex (see #/pupil)
   // Quick level: flashes that must get a reaction (a pupil reflex or a blink). Set in server/protocol.ts,
   // because the server decides by the same rule.

@@ -21,6 +21,12 @@ interface Props {
   deviceVerdict: DeviceVerdict | null
   /** Names of the physical sensors the Strong device reports; empty in browser-only checks. */
   physicalSensors: readonly string[]
+  /** How many stimuli this stage gives, when that is not the level's own count (Step 1's camera runs the quick check's). */
+  expectedStimuli?: number
+  /** One reacted/total ratio over the stimuli listed, when they come from more than one source (Step 1 camera + Step 2 device). */
+  reactionTotals?: { reacted: number; total: number }
+  /** True when camera pulse (rPPG) is disabled for the active check stage. */
+  pulseDisabled?: boolean
 }
 
 function Card({ title, state, children }: { title: string; state: AxisState | 'pending'; children: ReactNode }) {
@@ -36,18 +42,21 @@ function Card({ title, state, children }: { title: string; state: AxisState | 'p
 }
 
 /** Live evidence on the three independent axes, and how close they are to a quorum. */
-export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physicalSensors }: Props) {
+export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physicalSensors, expectedStimuli, reactionTotals, pulseDisabled = false }: Props) {
+  const cardioDisabled = axes?.cardio === 'na' || (!axes && pulseDisabled)
   // The device's own reading is the one that counts once it has decided.
-  const bpm = deviceVerdict ? deviceVerdict.bpm : pulse && (pulse.present || pulse.rhythm === 'regular') ? pulse.bpm : 0
+  const bpm = cardioDisabled ? 0 : deviceVerdict ? deviceVerdict.bpm : pulse && (pulse.present || pulse.rhythm === 'regular') ? pulse.bpm : 0
   const deltas = stimuli.map((s) => s.heartRateDelta).filter((d): d is number => d !== null)
   const startle = deltas.length ? Math.max(...deltas) : null
   const reactions = stimuli.filter(reacted).length
-  const expected = LEVEL_STIMULI[level]
+  const expected = expectedStimuli ?? LEVEL_STIMULI[level]
+  const cardioState: AxisState | 'pending' = axes?.cardio ?? (pulseDisabled ? 'na' : 'pending')
   const physicalState: AxisState | 'pending' = axes?.physical ?? (level === 'strong' ? 'pending' : 'na')
 
   // After signing, the rhythm line follows the device too, or it could contradict the card's state.
-  const rhythm =
-    axes?.cardio === 'warn' || (!axes && pulse?.rhythm === 'regular')
+  const rhythm = cardioDisabled
+    ? 'Camera pulse is disabled (not scored)'
+    : axes?.cardio === 'warn' || (!axes && pulse?.rhythm === 'regular')
       ? 'Rhythm: steady, flat HRV'
       : deviceVerdict
         ? axes?.cardio === 'pass'
@@ -57,12 +66,21 @@ export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physical
           ? `Rhythm: variable, RMSSD ${Math.round(pulse.rmssdMs)} ms`
           : (pulse?.reason ?? 'No reading yet')
 
+  const quickReflexOnly = level === 'quick' && (axes ? axes.cardio === 'na' && axes.physical === 'na' : pulseDisabled)
   const passed = axes ? [axes.cardio, axes.reflex, axes.physical].filter((a) => a === 'pass').length : 0
-  const met = axes ? (level === 'fast' ? axes.reflex === 'pass' : passed >= 2 && axes.stimulusLocked) : false
+  const met = axes
+    ? level === 'fast'
+      ? axes.reflex === 'pass'
+      : quickReflexOnly
+        ? axes.reflex === 'pass' && axes.stimulusLocked
+        : passed >= 2 && axes.stimulusLocked
+    : false
   const quorumText =
     level === 'fast'
       ? `Fast ${axes?.reflex === 'pass' ? 1 : 0}/1 reflex`
-      : `${passed}/3 axes${axes?.stimulusLocked ? ' + stimulus-locked' : ''}`
+      : quickReflexOnly
+        ? `Quick ${axes?.reflex === 'pass' ? 1 : 0}/1 reflex${axes?.stimulusLocked ? ' + stimulus-locked' : ''}`
+        : `${passed}/3 axes${axes?.stimulusLocked ? ' + stimulus-locked' : ''}`
 
   return (
     <details className="privacy axes-panel" name="check-details">
@@ -76,21 +94,24 @@ export function AxesPanel({ level, axes, pulse, stimuli, deviceVerdict, physical
       <p className="muted small">
         {level === 'fast'
           ? 'Needed: the one unpredictable stimulus gets an involuntary answer.'
-          : 'Needed: at least 2 passing axes and at least 1 response locked to an unpredictable stimulus.'}
+          : quickReflexOnly
+            ? 'Needed: face instructions followed and at least 1 involuntary eye reflex (camera pulse disabled).'
+            : 'Needed: at least 2 passing axes and at least 1 response locked to an unpredictable stimulus.'}
         {level === 'strong' && ' The device decides; what this page measures is for display only.'}
       </p>
 
       <div className="axes">
-        <Card title="Cardiovascular" state={axes?.cardio ?? 'pending'}>
-          <p className="axis-reading">{bpm ? `${Math.round(bpm)} BPM` : '-- BPM'}</p>
+        <Card title="Cardiovascular" state={cardioState}>
+          <p className="axis-reading">{cardioDisabled ? 'Disabled' : bpm ? `${Math.round(bpm)} BPM` : '-- BPM'}</p>
           <p>{rhythm}</p>
-          <p>Heart-rate startle: {startle === null ? 'not read' : `${startle >= 0 ? '+' : ''}${startle.toFixed(1)} BPM`}</p>
+          {!cardioDisabled && <p>Heart-rate startle: {startle === null ? 'not read' : `${startle >= 0 ? '+' : ''}${startle.toFixed(1)} BPM`}</p>}
           {axes?.notes?.cardio && <p className="muted">{axes.notes.cardio}</p>}
         </Card>
 
         <Card title="Involuntary reflex" state={axes?.reflex ?? 'pending'}>
           <p className="axis-reading">
-            {deviceVerdict ? deviceVerdict.reactions : reactions}/{stimuli.length || expected} reacted
+            {reactionTotals ? reactionTotals.reacted : deviceVerdict ? Math.min(deviceVerdict.reactions, stimuli.length || expected) : reactions}/
+            {reactionTotals ? reactionTotals.total : stimuli.length || expected} reacted
           </p>
           {stimuli.length === 0 ? (
             <p className="muted">

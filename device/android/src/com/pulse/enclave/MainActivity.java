@@ -223,6 +223,7 @@ public class MainActivity extends Activity
 
         engine.setTelemetryListener(this);
         server = new PulseWsServer(BuildConfig.WS_PORT, engine, this);
+        server.setForeground(false); // flipped to true by onResume()
         server.start();
     }
 
@@ -230,12 +231,16 @@ public class MainActivity extends Activity
     protected void onResume() {
         super.onResume();
         resumed = true;
+        PulseWsServer fgServer = server;
+        if (fgServer != null) fgServer.setForeground(true);
         startSensors();
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        PulseWsServer bgServer = server;
+        if (bgServer != null) bgServer.setForeground(false);
         abortProbe("INTERRUPTED · app left the foreground",
                 "The app left the screen during the check. Try again.");
         if (!strongActive) stopSensors();
@@ -938,7 +943,7 @@ public class MainActivity extends Activity
                                 v.score)
                         : format("Score %d of 100 · signed for browser.", v.score);
             } else {
-                heroTitle = "Could not verify.";
+                heroTitle = rejectHeadline(v);
                 heroSub = rejectReason(v);
             }
             boolean reflexOk = "pass".equals(v.reflexAxis);
@@ -991,10 +996,37 @@ public class MainActivity extends Activity
         updateControls();
     }
 
-    /** One plain sentence on why the browser check failed: the failing axis's own note. */
+    /** Plain headline matching the local probe's surface classification when physicality failed. */
+    private static String rejectHeadline(EnclaveContracts.StrongVerdict v) {
+        if (!"pass".equals(v.physicalAxis) && v.physicalNote != null) {
+            String p = v.physicalNote.toLowerCase(Locale.US);
+            if (p.contains("active motor") || p.contains("active circuit")) return "Active motor or EM field.";
+            if (p.contains("metal surface")) return "Metal surface detected.";
+            if (p.contains("soft surface") || p.contains("fabric")) return "Soft surface detected.";
+            if (p.contains("rigid surface") || p.contains("stationary surface")) return "Rigid surface detected.";
+        }
+        return "Could not verify.";
+    }
+
+    /** One plain sentence on why the browser check failed: physical surface cause takes priority over reaction count. */
     private static String rejectReason(EnclaveContracts.StrongVerdict v) {
-        String first = !"pass".equals(v.reflexAxis) ? v.reflexNote : v.physicalNote;
-        String second = !"pass".equals(v.reflexAxis) ? v.physicalNote : v.reflexNote;
+        if (!"pass".equals(v.physicalAxis) && v.physicalNote != null) {
+            String p = v.physicalNote.toLowerCase(Locale.US);
+            if (p.contains("active motor") || p.contains("active circuit")) {
+                return "Oscillating electromagnetic field detected near the phone.";
+            }
+            if (p.contains("metal surface")) {
+                return "Magnetic offset with no living hand tremor.";
+            }
+            if (p.contains("soft surface") || p.contains("fabric")) {
+                return "Damped like flesh, but no living muscle tremor or grip response.";
+            }
+            if (p.contains("rigid surface") || p.contains("stationary surface")) {
+                return "The phone appears to be resting on a hard surface, not held in a hand.";
+            }
+        }
+        String first = !"pass".equals(v.physicalAxis) ? v.physicalNote : v.reflexNote;
+        String second = !"pass".equals(v.physicalAxis) ? v.reflexNote : v.physicalNote;
         if (first != null && !first.trim().isEmpty()) return first.trim();
         if (second != null && !second.trim().isEmpty()) return second.trim();
         return "The living signature did not match a hand holding the phone.";

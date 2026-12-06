@@ -30,17 +30,18 @@ export function pupilSize(red: ArrayLike<number>, side: number, irisRadius: numb
   const iris: number[] = []
   const centre: number[] = []
   const disk: number[] = []
+  // The disk leaves out its top: the upper lid and lashes reach down over it and are as dark as a pupil.
+  const capPx = DISK_CAP * irisRadius
   for (let y = 0; y < side; y++) {
     for (let x = 0; x < side; x++) {
       const dx = x - c
       const dy = y - c
       const r = Math.hypot(dx, dy) / irisRadius
       const v = red[y * side + x]
-      // Iris tissue: a ring, leaving out the top, where the upper lid and lashes often cover it.
-      if (r >= 0.65 && r <= 0.9 && dy > -0.3 * irisRadius) iris.push(v)
-      if (r < 0.45) centre.push(v)
+      if (inIrisRing(r, dy, irisRadius, 0.5)) iris.push(v)
+      if (r < 0.45 && dy > -capPx) centre.push(v)
       // A pupil is never wider than about two thirds of the iris: further out is iris, lid or lashes.
-      if (r < 0.62) disk.push(v)
+      if (r < 0.66 && dy > -capPx) disk.push(v)
     }
   }
   const irisLevel = percentile(iris, 0.6)
@@ -62,8 +63,38 @@ export function pupilSize(red: ArrayLike<number>, side: number, irisRadius: numb
   if (seen < disk.length / 2) return { size: null, radiusPx: 0, contrast, reason: 'a reflection covers the pupil' }
   // A reflection hides what is under it: assume it covers pupil and iris alike.
   const area = (dark * disk.length) / seen
-  const radiusPx = Math.sqrt(area / Math.PI)
-  return { size: radiusPx / irisRadius, radiusPx, contrast, reason: 'ok' }
+  const radiusPx = radiusFromCutArea(area, capPx)
+  const size = radiusPx / irisRadius
+  // Never zero (a later division) and never beyond what a pupil can be: something else was measured.
+  if (!(size >= 0.12 && size <= 0.68)) return { size: null, radiusPx: 0, contrast, reason: 'the pupil size is not plausible' }
+  return { size, radiusPx, contrast, reason: 'ok' }
+}
+
+/** How far above the iris centre the pupil disk is looked at, in iris radii. */
+const DISK_CAP = 0.35
+
+/**
+ * Iris tissue for the reference level: the nasal and temporal arcs of a ring, leaving out the top
+ * (upper lid and lashes), the bottom (lower lid) and the outer edge (sclera).
+ */
+function inIrisRing(r: number, dy: number, irisRadius: number, below: number): boolean {
+  return r >= 0.58 && r <= 0.82 && dy > -0.28 * irisRadius && dy < below * irisRadius
+}
+
+/** The radius of a circle whose part below a line `capPx` above its centre has this area. */
+function radiusFromCutArea(area: number, capPx: number): number {
+  const full = Math.sqrt(area / Math.PI)
+  if (full <= capPx) return full
+  const cutArea = (rho: number) => (rho <= capPx ? Math.PI * rho * rho : Math.PI * rho * rho - (rho * rho * Math.acos(capPx / rho) - capPx * Math.sqrt(rho * rho - capPx * capPx)))
+  let lo = full
+  let hi = 2 * full
+  while (cutArea(hi) < area) hi *= 2
+  for (let k = 0; k < 40; k++) {
+    const mid = (lo + hi) / 2
+    if (cutArea(mid) < area) lo = mid
+    else hi = mid
+  }
+  return (lo + hi) / 2
 }
 
 export interface PupilFit extends PupilSize {
@@ -152,7 +183,7 @@ export function pupilEdgeFit(red: ArrayLike<number>, side: number, irisRadius: n
       const dy = y - c
       const r = Math.hypot(dx, dy) / irisRadius
       const v = red[y * side + x]
-      if (r >= 0.65 && r <= 0.9 && dy > -0.3 * irisRadius) iris.push(v)
+      if (inIrisRing(r, dy, irisRadius, 0.45)) iris.push(v)
       if (r < 0.45) centre.push(v)
     }
   }
@@ -167,7 +198,7 @@ export function pupilEdgeFit(red: ArrayLike<number>, side: number, irisRadius: n
   const ys: number[] = []
   const angles: number[] = []
   const from = 0.1 * irisRadius
-  const to = 0.75 * irisRadius
+  const to = 0.68 * irisRadius
   for (let k = 0; k < FIT_SPOKES; k++) {
     const angle = (2 * Math.PI * k) / FIT_SPOKES
     const ux = Math.cos(angle)
@@ -221,15 +252,19 @@ export function pupilEdgeFit(red: ArrayLike<number>, side: number, irisRadius: n
     )
   }
   if (!circle) return fail('the pupil edge is not round', contrast)
-  // The edge must be seen all round, not only on one side.
+  // The edge must be seen all round, not only on one side. The spokes into the upper lid are never
+  // looked at (about 90°), and the lid often hides a little more either side of them.
   const kept = keep.map((i) => angles[i]).sort((a, b) => a - b)
   let gap = 2 * Math.PI - kept[kept.length - 1] + kept[0]
   for (let i = 1; i < kept.length; i++) gap = Math.max(gap, kept[i] - kept[i - 1])
-  if (gap > (2 * Math.PI) / 3) return fail('the pupil edge is seen on one side only', contrast)
+  if (gap > 1.05 * Math.PI) return fail('the pupil edge is seen on one side only', contrast)
   if (Math.hypot(circle.cx - c, circle.cy - c) > 0.25 * irisRadius) return fail('the pupil is off the iris centre', contrast)
   const fit = circle
   const residualPx = Math.sqrt(keep.reduce((sum, i) => sum + (Math.hypot(xs[i] - fit.cx, ys[i] - fit.cy) - fit.r) ** 2, 0) / keep.length)
-  return { size: fit.r / irisRadius, radiusPx: fit.r, contrast, reason: 'ok', points: keep.length, residualPx, cx: fit.cx, cy: fit.cy }
+  const size = fit.r / irisRadius
+  // A pupil is between about a sixth and two thirds of the iris; outside that the fit found something else.
+  if (size < 0.16 || size > 0.65) return fail('the pupil size is not plausible', contrast)
+  return { size, radiusPx: fit.r, contrast, reason: 'ok', points: keep.length, residualPx, cx: fit.cx, cy: fit.cy }
 }
 
 export interface PupilResponse {
@@ -319,23 +354,29 @@ export interface PupilPhases {
 
 /** Judges the two phases of a flash of `flashMs` at `flashAt` apart, by the same rule. */
 export function pupilPhases(t: readonly number[], size: readonly number[], flashAt: number, flashMs: number): PupilPhases {
-  const span = (from: number, to: number) => {
-    const out: number[] = []
+  const spanAt = (from: number, to: number) => {
+    const out: { t: number; v: number }[] = []
     for (let i = 0; i < t.length; i++) {
       const d = t[i] - flashAt
-      if (d >= from && d < to && Number.isFinite(size[i])) out.push(size[i])
+      if (d >= from && d < to && Number.isFinite(size[i])) out.push({ t: t[i], v: size[i] })
     }
     return out
   }
+  const span = (from: number, to: number) => spanAt(from, to).map((p) => p.v)
   const before = span(-CONFIG.pupilBaselineMs, 0)
   const empty: PupilPhase = { seen: false, drop: null, ratio: null }
   if (before.length < 5) return { base: null, lit: empty, after: empty }
   const base = median(before)
-  // Jitter and how much it carries from frame to frame, over a longer stretch than the base.
-  const quiet = span(-Math.max(CONFIG.pupilNoiseMs, CONFIG.pupilBaselineMs), 0)
+  // Jitter and how much it carries from frame to frame, over a longer stretch than the base. A slow
+  // drift (the pupil still widening from the last flash) reads as frames that all carry over, so a
+  // dozen frames would count as one: the carry-over is read with the straight-line trend taken out.
+  // The jitter keeps the drift in: the base, a median of a drifting stretch, really is that unsure
+  // (taken out too, a still pupil on a camera whose noise drifts passed twice as often).
+  const quietAt = spanAt(-Math.max(CONFIG.pupilNoiseMs, CONFIG.pupilBaselineMs), 0)
+  const quiet = quietAt.map((p) => p.v)
   const level = median(quiet)
   const noise = Math.max(1.4826 * median(quiet.map((v) => Math.abs(v - level))), 0.005)
-  const carry = carryOver(quiet)
+  const carry = Math.min(MAX_CARRY, carryOver(detrend(quietAt)))
   // A median of n frames wobbles by about 1.25·jitter/√n for independent frames; frames that carry over
   // count as fewer: n·(1 − ρ)/(1 + ρ).
   const frames = (n: number) => Math.max(1, (n * (1 - carry)) / (1 + carry))
@@ -351,15 +392,48 @@ export function pupilPhases(t: readonly number[], size: readonly number[], flash
   const after = judge(afterValues)
   const late = span(flashMs + CONFIG.pupilLateFromMs, flashMs + CONFIG.pupilLateToMs)
   const lateDrop = late.length >= 3 ? 1 - median(late) / base : null
-  const recovered =
-    lateDrop === null || after.drop === null
-      ? null
-      : ((after.drop - lateDrop) * base) / uncertainty(afterValues.length, late.length) >= CONFIG.pupilRecoverMinRatio
+  let recovered: boolean | null = null
+  if (lateDrop !== null && after.drop !== null) {
+    recovered = ((after.drop - lateDrop) * base) / uncertainty(afterValues.length, late.length) >= CONFIG.pupilRecoverMinRatio
+    // Far above the size before the flash is not widening again but something else (a blink's edge,
+    // the camera's exposure swinging back): never a recovery. A little above counts only when the
+    // pupil was clearly smaller after the light.
+    if (lateDrop < -LATE_ARTEFACT) recovered = false
+    else if (lateDrop < -LATE_OVERSHOOT && !(after.drop >= 0.05 && lateDrop <= 0.45 * after.drop)) recovered = false
+  }
   return {
     base,
     lit: judge(span(CONFIG.pupilFromMs, Math.max(CONFIG.pupilFromMs + 100, flashMs + 100))),
     after: { ...after, seen: after.seen && recovered === true, recovered, lateDrop },
   }
+}
+
+/** Noise that carries over more than this is taken as this: beyond it one drift decides the count. */
+const MAX_CARRY = 0.75
+/** Late sizes this share above the size before the flash count as recovery only after a clear drop. */
+const LATE_OVERSHOOT = 0.08
+/** Late sizes this share above it are an artefact whatever came before. */
+const LATE_ARTEFACT = 0.1
+
+/** The values minus their straight-line trend over time. */
+export function detrend(points: readonly { t: number; v: number }[]): number[] {
+  const n = points.length
+  if (n < 3) return points.map((p) => p.v)
+  let mt = 0
+  let mv = 0
+  for (const p of points) {
+    mt += p.t / n
+    mv += p.v / n
+  }
+  let num = 0
+  let den = 0
+  for (const p of points) {
+    num += (p.t - mt) * (p.v - mv)
+    den += (p.t - mt) ** 2
+  }
+  const slope = den > 0 ? num / den : 0
+  // Keeps the level: only the slope is taken out.
+  return points.map((p) => p.v - slope * (p.t - mt))
 }
 
 /** How much each value carries over to the next (lag-1 autocorrelation), from 0 to 0.9. */
@@ -376,17 +450,39 @@ export function carryOver(values: readonly number[]): number {
   return den > 0 ? Math.min(0.9, Math.max(0, num / den)) : 0
 }
 
-/** One frame's pupil size: the mean of the eyes that could be measured, NaN when neither could. */
-export function framePupilSize(patches: readonly ({ red: ArrayLike<number>; irisRadius: number } | null)[], side: number): number {
+/**
+ * An eye more closed than this has its lid over the pupil: not measured. Hooded eyes rest at 0.3-0.4,
+ * so the cap is high; a squint above an eye's own resting level is caught by the caller (session eyeClosing).
+ */
+const PUPIL_BLINK_MAX = 0.5
+
+/** One eye's pupil size: the edge fit when it holds, else the area measure; NaN when neither can. */
+export function eyePupilSize(patch: { red: ArrayLike<number>; irisRadius: number } | null, side: number, blink = 0): number {
+  if (!patch || blink >= PUPIL_BLINK_MAX) return NaN
+  const fit = pupilEdgeFit(patch.red, side, patch.irisRadius)
+  if (fit.size !== null && fit.residualPx <= 1.2) return fit.size
+  const area = pupilSize(patch.red, side, patch.irisRadius).size
+  return area ?? NaN
+}
+
+/**
+ * One frame's pupil size: the mean of the eyes that could be measured, NaN when neither could.
+ * `blinkEyes` holds each eye's closure (same order as `patches`); a closing eye is left out.
+ */
+export function framePupilSize(
+  patches: readonly ({ red: ArrayLike<number>; irisRadius: number } | null)[],
+  side: number,
+  blinkEyes?: readonly [number, number],
+): number {
   let sum = 0
   let n = 0
-  for (const p of patches) {
-    const size = p ? pupilSize(p.red, side, p.irisRadius).size : null
-    if (size !== null) {
+  patches.forEach((p, i) => {
+    const size = eyePupilSize(p, side, blinkEyes?.[i] ?? 0)
+    if (Number.isFinite(size)) {
       sum += size
       n++
     }
-  }
+  })
   return n > 0 ? sum / n : NaN
 }
 

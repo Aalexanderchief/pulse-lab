@@ -5,7 +5,8 @@ import { API_BASE } from '../api'
 import { shortHash } from '../lib/ctx'
 import { CONFIG, LEVEL_STIMULI } from '../signal/config'
 import { analysePulse, heartRateBetween, type PulseReading } from '../signal/peaks'
-import { flashStrength, framePupilSize, pupilPhases, REACTION_WINDOW_MS } from '../signal/pupil'
+import { eyePupilSize, flashStrength, pupilPhases, REACTION_WINDOW_MS } from '../signal/pupil'
+import { median } from '../signal/filters'
 import { blinkOnsetsEyes, gazeShift, latencyAfter, outside, type Side } from '../signal/reactions'
 import { skinPulse } from '../signal/skin'
 import { judgeTask, pickTasks, TASK_KINDS, type TaskKind, type TaskResult } from '../signal/tasks'
@@ -57,8 +58,48 @@ export interface ReadyFrames {
   blinkL?: readonly number[]
   yaw: readonly number[]
   pitch: readonly number[]
+  /** Head tilt in degrees; without it the tilt is not checked. */
+  roll?: readonly number[]
   pupil: readonly number[]
 }
+
+/** Head tilt, in degrees, the head may move by in the stretch before a flash. */
+const FLASH_STILL_ROLL_DEG = 3.5
+/** After a flash the camera's automatic exposure can overshoot dark: frames whose skin is this much darker than before do not count. */
+const AE_DARK_SHARE = 0.12
+
+/** An eye's resting closure: this low percentile of its last frames (most frames are open eyes). */
+const BLINK_REST_FRAMES = 60
+const BLINK_REST_MIN_FRAMES = 10
+/** An eye this much more closed than it rests at is squinting or blinking: its lid is over the pupil. */
+const BLINK_ABOVE_REST = 0.18
+const BLINK_CLOSED = 0.5
+
+/**
+ * Whether the newest closure in `blinks` (one eye's, oldest first) covers the pupil: at least half
+ * closed, or clearly more closed than that eye's own resting level over the frames before it.
+ */
+export function eyeClosing(blinks: readonly number[]): boolean {
+  const blink = blinks[blinks.length - 1]
+  if (!Number.isFinite(blink)) return false
+  const history = blinks.slice(Math.max(0, blinks.length - 1 - BLINK_REST_FRAMES), blinks.length - 1).filter(Number.isFinite)
+  if (history.length < BLINK_REST_MIN_FRAMES) return blink >= BLINK_CLOSED
+  const sorted = [...history].sort((a, b) => a - b)
+  const rest = sorted[Math.floor(0.25 * (sorted.length - 1))]
+  return blink >= Math.min(BLINK_CLOSED, rest + BLINK_ABOVE_REST)
+}
+
+/** Real head movement over ~250 ms (far above MediaPipe's ~0.01 per-frame resting jitter). */
+const MOTION_LOOKBACK_MS = 250
+const MOTION_YAW_STEP = 0.1
+const MOTION_PITCH_STEP = 0.045
+const MOTION_ROLL_DEG_STEP = 5.5
+/** Two movements closer than this are one (the stop at the far end of a turn and back). */
+const MOTION_JOIN_MS = 400
+/** The face patches are smoothed: their colour settles this long after the head stops. */
+const MOTION_SETTLE_MS = 250
+/** Longest stretch the pulse signal is drawn straight across. */
+const MOTION_BRIDGE_MS = 2_200
 
 /**
  * Whether a flash may fire now: over the last flashReadyMs the face was seen the whole time, the head
@@ -83,6 +124,7 @@ export function eyesReady(f: ReadyFrames, now: number): boolean {
     return hi >= lo ? hi - lo : 0
   }
   if (range(f.yaw) > CONFIG.flashStillYaw || range(f.pitch) > CONFIG.flashStillPitch) return false
+  if (f.roll && range(f.roll) > FLASH_STILL_ROLL_DEG) return false
   // A blink that began in this stretch (or just before it) leaves the eyelid over the pupil.
   let look = i
   while (look > 0 && f.t[look - 1] >= from - CONFIG.blinkBaselineMs - 600) look--
@@ -130,7 +172,11 @@ export class CheckSession {
     yaw: [] as number[],
     pitch: [] as number[],
     roll: [] as number[],
+    /** Both eyes together (the mean of those measured): for eyesReady, the replay and older readers. */
     pupil: [] as number[],
+    /** Each eye's own pupil size, NaN when not measured: the subject's right eye, then the left. */
+    pupilR: [] as number[],
+    pupilL: [] as number[],
   }
   private taskPlan: { kind: TaskKind; offsetMs: number }[] = []
   private nextTask = 0
@@ -156,7 +202,6 @@ export class CheckSession {
   private deviceDeadline = Infinity
   private raf = 0
   private stopped = false
-  private audio: AudioContext | null = null
   private challenge: Challenge | null = null
   private readonly o: SessionOptions
 
@@ -184,6 +229,12 @@ export class CheckSession {
     return this.o.pulseSource === 'phone' && this.o.phoneSeries ? this.o.phoneSeries : this.ownPulse
   }
 
+  /** Whether this session actually measures pulse (camera rPPG is disabled via CONFIG.cameraPulseEnabled). */
+  private get pulseEnabled(): boolean {
+    const source = this.o.replay?.source ?? this.o.pulseSource
+    return source !== 'face' || CONFIG.cameraPulseEnabled
+  }
+
   /** Strong level with a device that gives and judges the face tasks itself (the Raspberry Pi). */
   private get deviceGivesTasks(): boolean {
     return this.o.level === 'strong' && !!this.o.device?.hello.tasks
@@ -207,10 +258,9 @@ export class CheckSession {
     return !this.deviceSeesFace
   }
 
-  /** Must be called from a click, so the browser lets the page make sound. */
+  /** Starts the check: asks for a challenge, loads the tracker, counts down and runs. */
   async start(): Promise<void> {
     try {
-      this.audio = new AudioContext()
       this.set({ phase: 'starting', message: 'Asking the server for a challenge' })
       await this.requestChallenge()
       if (this.usesTracker) {
@@ -239,14 +289,24 @@ export class CheckSession {
       // A device that sees the face but gives no tasks leaves the laptop nothing to judge them with.
       if (!this.deviceGivesTasks && this.o.level !== 'fast' && this.usesTracker && !this.onPhone) this.planTasks()
       const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
-      this.step('sensors', 'active', this.o.level === 'strong' ? 'the device is measuring' : 'camera and pulse, analysed here')
+      this.step(
+        'sensors',
+        'active',
+        this.o.level === 'strong' ? 'the device is measuring' : this.pulseEnabled ? 'camera and pulse, analysed here' : 'camera, analysed here',
+      )
       if (this.o.level === 'strong') this.startDevice()
       else {
         this.step('sign', 'skipped', 'no device: counts only')
         this.planStimuli()
       }
       const message =
-        this.o.level === 'fast' ? 'Look at the dot' : this.onPhone ? 'Hold the phone still in your hand' : 'Reading your pulse'
+        this.o.level === 'fast'
+          ? 'Look at the dot'
+          : this.onPhone
+            ? 'Hold the phone still in your hand'
+            : this.pulseEnabled
+              ? 'Reading your pulse'
+              : 'Follow the instructions'
       this.set({ phase: 'running', message, taskTotal, lookHere: this.o.level === 'fast' })
       this.raf = requestAnimationFrame(this.loop)
     } catch (e) {
@@ -272,7 +332,6 @@ export class CheckSession {
   stop(): void {
     this.stopped = true
     cancelAnimationFrame(this.raf)
-    if (this.audio && this.audio.state !== 'closed') void this.audio.close().catch(() => {})
     if (this.o.device) this.o.device.handlers = {}
   }
 
@@ -365,11 +424,19 @@ export class CheckSession {
     this.deviceDeadline = this.startMs + DEVICE_TIMEOUT_MS
   }
 
+  /** One frame's pupils: each eye, and both together. */
+  private pushPupils(right: number, left: number): void {
+    const seen = [right, left].filter(Number.isFinite)
+    this.frames.pupilR.push(right)
+    this.frames.pupilL.push(left)
+    this.frames.pupil.push(seen.length > 0 ? seen.reduce((a, b) => a + b, 0) / seen.length : NaN)
+  }
+
   private fire(side: Side): void {
     const now = performance.now()
     this.stimulusTimes.push({ atMs: now, side, settled: false })
     this.flashUntil = now + CONFIG.flashMs
-    this.beep()
+    // The flash is silent: a sound would startle a blink of its own and give the moment away.
     const count = this.stimulusTimes.length
     this.step('sensors', 'active', `flash ${count} of ${Math.max(count, this.o.level === 'strong' ? LEVEL_STIMULI.strong : this.plan.length)}`)
     this.set({
@@ -390,20 +457,6 @@ export class CheckSession {
     this.plan.push({ offsetMs, side: randomBetween(0, 1) < 0.5 ? 'L' : 'R' })
     this.endMs = this.startMs + offsetMs + CONFIG.tailMs
     this.set({ message: reason === 'no pupil' ? 'One more flash: the last one could not see your pupils' : 'One more flash: keep your eyes open' })
-  }
-
-  private beep(): void {
-    const ctx = this.audio
-    if (!ctx) return
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = 'square'
-    osc.frequency.value = 1400
-    gain.gain.setValueAtTime(0.9, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15)
-    osc.connect(gain).connect(ctx.destination)
-    osc.start()
-    osc.stop(ctx.currentTime + 0.16)
   }
 
   private emptyEvidence(atMs: number, side: Side): StimulusEvidence {
@@ -432,8 +485,14 @@ export class CheckSession {
           this.frames.pitch.push(frame.pitch)
           this.frames.roll.push(frame.roll)
           // Both eyes, cut from this same frame at full resolution: the pupil reflex.
+          // An eye that is closing (more than half, or clearly more than it rests at) has its lid over the
+          // pupil and is left out. Hooded eyes rest well above zero and still show their pupils.
           const eyes = this.o.tracker.eyes?.(this.o.video) ?? []
-          this.frames.pupil.push(framePupilSize(eyes, EYE_PATCH_PX))
+          const measure = (eye: 0 | 1, blinks: number[]) => {
+            const blink = blinks[blinks.length - 1]
+            return eyeClosing(blinks) ? NaN : eyePupilSize(eyes[eye] ?? null, EYE_PATCH_PX, blink)
+          }
+          this.pushPupils(measure(0, this.frames.blinkR), measure(1, this.frames.blinkL))
         }
         this.frameCount++
         if (frame.found !== this.s.faceFound) this.set({ faceFound: frame.found })
@@ -450,10 +509,10 @@ export class CheckSession {
 
     if (this.o.level !== 'strong' && this.nextPlanned < this.plan.length) {
       const due = this.plan[this.nextPlanned].offsetMs
-      // Due, and the eyes are ready (or it has waited long enough): fire, and move the rest back by the wait.
+      // Due, and the eyes are ready (or it has waited long enough): fire, and move this and the rest back by the wait.
       if (elapsed >= due && (elapsed - due >= CONFIG.flashReadyMaxWaitMs || eyesReady(this.frames, now))) {
         const waited = elapsed - due
-        for (let k = this.nextPlanned + 1; k < this.plan.length; k++) this.plan[k].offsetMs += waited
+        for (let k = this.nextPlanned; k < this.plan.length; k++) this.plan[k].offsetMs += waited
         this.endMs = this.startMs + this.plan[this.plan.length - 1].offsetMs + CONFIG.tailMs
         this.fire(this.plan[this.nextPlanned++].side)
       }
@@ -474,9 +533,14 @@ export class CheckSession {
 
     if (now - this.lastPulseAt > 400) {
       this.lastPulseAt = now
-      const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
       const total = this.o.level !== 'strong' ? this.endMs - this.startMs : STRONG_EXPECTED_MS
-      this.set({ pulse: analysePulse(w.t, w.v), progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
+      const pulse = this.pulseEnabled
+        ? (() => {
+            const w = this.pulseWindow(now - CONFIG.pulseWindowMs, now)
+            return analysePulse(w.t, w.v, w.masked)
+          })()
+        : null
+      this.set({ pulse, progress: Math.min(1, elapsed / total), framesAnalysed: this.frameCount })
     }
 
     if (this.o.level !== 'strong' && now >= this.endMs) {
@@ -513,7 +577,15 @@ export class CheckSession {
       this.frames.yaw.push(r.frames.yaw?.[i] ?? 0)
       this.frames.pitch.push(r.frames.pitch?.[i] ?? 0)
       this.frames.roll.push(r.frames.roll?.[i] ?? 0)
-      this.frames.pupil.push(r.frames.pupil?.[i] ?? NaN)
+      // Recordings from before each eye was kept hold only both together: they count as one eye.
+      const eyes = r.frames as { pupilR?: number[]; pupilL?: number[] }
+      if (eyes.pupilR && eyes.pupilL) this.pushPupils(eyes.pupilR[i] ?? NaN, eyes.pupilL[i] ?? NaN)
+      else {
+        const both = r.frames.pupil?.[i] ?? NaN
+        this.frames.pupil.push(both)
+        this.frames.pupilR.push(both)
+        this.frames.pupilL.push(NaN)
+      }
       this.frameCount++
     }
     for (; this.replayPulseIndex < r.pulse.t.length && r.pulse.t[this.replayPulseIndex] <= at; this.replayPulseIndex++) {
@@ -555,16 +627,128 @@ export class CheckSession {
     return [...this.judged]
   }
 
-  /** The pulse signal between two moments: the face's colours combined, or the sensor's samples. */
-  private pulseWindow(fromMs: number, toMs: number): { t: number[]; v: number[] } {
+  /**
+   * The pulse signal between two moments: the face's colours combined, or the sensor's samples.
+   * `masks` are further stretches (the flashes) whose face colours are drawn straight across.
+   * Pass `bridgeMotion = false` to read raw skin colours without motion bridging.
+   */
+  private pulseWindow(
+    fromMs: number,
+    toMs: number,
+    masks: readonly [number, number][] = [],
+    bridgeMotion = true,
+  ): { t: number[]; v: number[]; masked: [number, number][] } {
     const source = this.o.replay?.source ?? this.o.pulseSource
-    if (source !== 'face') return this.pulseSeries.between(fromMs, toMs)
+    if (source !== 'face') return { ...this.pulseSeries.between(fromMs, toMs), masked: [] }
     const f = this.frames
     let a = 0
     while (a < f.t.length && f.t[a] < fromMs) a++
     let b = a
     while (b < f.t.length && f.t[b] <= toMs) b++
-    return skinPulse(f.t.slice(a, b), f.red.slice(a, b), f.green.slice(a, b), f.blue.slice(a, b))
+    const t = f.t.slice(a, b)
+    const r = f.red.slice(a, b)
+    const g = f.green.slice(a, b)
+    const bl = f.blue.slice(a, b)
+    if (!bridgeMotion && masks.length === 0) return { ...skinPulse(t, r, g, bl), masked: [] }
+
+    // Head-tilt/turn/nod tasks swing facial lighting far harder than blood flow, injecting false beats into rPPG.
+    // Measure net displacement over ~250 ms (immune to single-frame MediaPipe jitter) and linearly bridge R/G/B.
+    const spans: [number, number][] = []
+    if (bridgeMotion) {
+      const yaw = f.yaw.slice(a, b)
+      const pitch = f.pitch.slice(a, b)
+      const roll = f.roll.slice(a, b)
+      let j = 0
+      for (let i = 1; i < t.length; i++) {
+        while (j + 1 < i && t[i] - t[j + 1] >= MOTION_LOOKBACK_MS) j++
+        const dt = t[i] - t[j]
+        if (dt < 120 || dt > 600) continue
+        // Wrap-safe roll difference for mirrored camera streams near ±180°.
+        let dRoll = Math.abs(roll[i] - roll[j])
+        if (dRoll > 180) dRoll = 360 - dRoll
+        if (
+          Math.abs(yaw[i] - yaw[j]) > MOTION_YAW_STEP ||
+          Math.abs(pitch[i] - pitch[j]) > MOTION_PITCH_STEP ||
+          dRoll > MOTION_ROLL_DEG_STEP
+        ) {
+          const last = spans[spans.length - 1]
+          if (last && t[j] - last[1] < MOTION_JOIN_MS) last[1] = t[i]
+          else spans.push([t[j], t[i]])
+        }
+      }
+      // The tracker's smoothed face patches still slide for a moment after the head stops.
+      for (const span of spans) span[1] += MOTION_SETTLE_MS
+    }
+    for (const mask of masks) spans.push([mask[0], mask[1]])
+    if (spans.length === 0) return { ...skinPulse(t, r, g, bl), masked: [] }
+
+    const moving = t.map((x) => spans.some(([s0, s1]) => x >= s0 && x <= s1))
+    // The stretches drawn straight across: analysePulse leaves the beats beside them out of the rhythm's variation.
+    const masked: [number, number][] = []
+    let i = 0
+    while (i < t.length) {
+      if (!moving[i]) {
+        i++
+        continue
+      }
+      const start = i
+      while (i < t.length && moving[i]) i++
+      const prev = start - 1
+      const next = i
+      if (prev >= 0 && next < t.length && t[next] - t[prev] <= MOTION_BRIDGE_MS) {
+        const span = t[next] - t[prev] || 1
+        masked.push([t[prev], t[next]])
+        for (let k = start; k < next; k++) {
+          const u = (t[k] - t[prev]) / span
+          r[k] = r[prev] + (r[next] - r[prev]) * u
+          g[k] = g[prev] + (g[next] - g[prev]) * u
+          bl[k] = bl[prev] + (bl[next] - bl[prev]) * u
+        }
+      }
+    }
+    return { ...skinPulse(t, r, g, bl), masked }
+  }
+
+  /**
+   * The pupil sizes a flash is judged on. Each eye is measured against its own size before the flash
+   * and the two are then averaged, so an eye that drops out for a few frames (a squint, a reflection)
+   * does not make the mean jump to the other eye's size. After the light, frames where the camera's
+   * exposure overshot dark are left out: an underexposed eye reads the pupil wrong.
+   */
+  private pupilSeriesFor(atMs: number, skin: readonly number[]): number[] {
+    const f = this.frames
+    const n = f.t.length
+    const inBaseline = (k: number) => f.t[k] - atMs >= -CONFIG.pupilBaselineMs && f.t[k] < atMs
+    const baseOf = (x: readonly number[]): number | null => {
+      const before: number[] = []
+      for (let k = 0; k < n; k++) if (inBaseline(k) && Number.isFinite(x[k])) before.push(x[k])
+      return before.length >= 5 ? median(before) : null
+    }
+    const eyes = f.pupilR.length === n && f.pupilL.length === n ? [f.pupilR, f.pupilL] : [f.pupil]
+    const based = eyes.map((x) => ({ x, base: baseOf(x) })).filter((e): e is { x: number[]; base: number } => e.base !== null && e.base > 0)
+    const skinBase = baseOf(skin)
+    const scale = based.length > 0 ? based.reduce((sum, e) => sum + e.base, 0) / based.length : 1
+    const out: number[] = []
+    for (let k = 0; k < n; k++) {
+      const d = f.t[k] - atMs
+      if (skinBase !== null && d >= CONFIG.flashMs && Number.isFinite(skin[k]) && skin[k] < (1 - AE_DARK_SHARE) * skinBase) {
+        out.push(NaN)
+        continue
+      }
+      if (based.length === 0) {
+        out.push(f.pupil[k])
+        continue
+      }
+      let sum = 0
+      let seen = 0
+      for (const e of based) {
+        if (!Number.isFinite(e.x[k])) continue
+        sum += e.x[k] / e.base
+        seen++
+      }
+      out.push(seen > 0 ? (sum / seen) * scale : NaN)
+    }
+    return out
   }
 
   private evidenceFor(i: number, beats: number[] | null): StimulusEvidence {
@@ -576,10 +760,11 @@ export class CheckSession {
       const after = heartRateBetween(beats, st.atMs + 500, st.atMs + 500 + CONFIG.heartRateWindowMs)
       if (before !== null && after !== null) heartRateDelta = after - before
     }
-    const pupil = pupilPhases(this.frames.t, this.frames.pupil, st.atMs, CONFIG.flashMs)
     // The face's brightness; frames without a face count as unknown.
     const f = this.frames
     const skin = f.t.map((_, k) => (f.red[k] > 0 ? (f.red[k] + f.green[k] + f.blue[k]) / 3 : NaN))
+    const sizes = this.pupilSeriesFor(st.atMs, skin)
+    const pupil = pupilPhases(f.t, sizes, st.atMs, CONFIG.flashMs)
     const strength = flashStrength(f.t, skin, st.atMs, CONFIG.flashMs)
     return {
       atMs: st.atMs,
@@ -591,15 +776,15 @@ export class CheckSession {
       deviceMs: this.deviceReactions.get(i) ?? null,
       heartRateDelta,
       pupil: pupil.base === null ? null : pupil,
-      pupilCurve: pupil.base === null ? [] : this.pupilCurve(st.atMs, pupil.base),
+      pupilCurve: pupil.base === null ? [] : this.pupilCurve(st.atMs, pupil.base, sizes),
       flashStrength: Number.isFinite(strength) ? strength : null,
       eyesWatched: f.t.some((t) => t >= st.atMs - 300 && t <= st.atMs + CONFIG.reactionMaxMs),
     }
   }
 
   /** The pupil's size from half a second before a flash until it should have widened again, for the screen. */
-  private pupilCurve(atMs: number, base: number): [number, number][] {
-    const { t, pupil } = this.frames
+  private pupilCurve(atMs: number, base: number, pupil: readonly number[]): [number, number][] {
+    const { t } = this.frames
     const out: [number, number][] = []
     for (let i = 0; i < t.length; i++) {
       const d = t[i] - atMs
@@ -615,11 +800,41 @@ export class CheckSession {
     const series = this.pulseSeries
     const source = this.o.replay?.source ?? this.o.pulseSource
     if (source === 'face') {
-      // The screen flash lights the face and disturbs this signal, so only the calm
-      // stretch before the first stimulus counts, and heart-rate changes are not read.
+      if (!CONFIG.cameraPulseEnabled) {
+        return {
+          reading: {
+            present: false,
+            bpm: 0,
+            snr: 0,
+            cv: 0,
+            rmssdMs: 0,
+            rhythm: 'none',
+            wave: [],
+            beatTimesMs: [],
+            startMs: 0,
+            reason: 'Camera pulse disabled',
+          },
+          beats: null,
+        }
+      }
+      // Try unbridged pre-flash skin pulse first (MAD + Winsorized spectrum already resist minor motion).
+      // Only bridge head movements / flashes if the clean pre-flash stretch missed (never overriding 'regular').
       const firstStimulus = this.stimulusTimes[0]?.atMs ?? performance.now()
+      const raw = this.pulseWindow(this.startMs, firstStimulus, [], false)
+      const rawReading = analysePulse(raw.t, raw.v)
+      if (rawReading.present || rawReading.rhythm === 'regular') return { reading: rawReading, beats: null }
+
       const calm = this.pulseWindow(this.startMs, firstStimulus)
-      return { reading: analysePulse(calm.t, calm.v), beats: null }
+      const reading = analysePulse(calm.t, calm.v, calm.masked)
+      if (reading.present || reading.rhythm === 'regular') return { reading, beats: null }
+
+      if (this.stimulusTimes.length > 0) {
+        const masks = this.stimulusTimes.map((st): [number, number] => [st.atMs - 50, st.atMs + CONFIG.flashMs + 450])
+        const whole = this.pulseWindow(this.startMs, performance.now(), masks)
+        const all = analysePulse(whole.t, whole.v, whole.masked)
+        if (all.present) return { reading: all, beats: null }
+      }
+      return { reading: rawReading.snr >= reading.snr ? rawReading : reading, beats: null }
     }
     const recent = series.last(CONFIG.pulseWindowMs)
     const whole = series.between(this.startMs, Infinity)
@@ -634,14 +849,21 @@ export class CheckSession {
       cancelAnimationFrame(this.raf)
       this.set({ phase: 'deciding', message: 'Deciding', flash: null, lookHere: false, progress: 1 })
       const level = this.o.level === 'fast' ? 'fast' : 'quick'
+      const pulseMeasured = this.pulseEnabled
       const { reading, beats } = this.finalPulse()
       const stimuli = this.stimulusTimes.map((_, i) => this.evidenceFor(i, beats))
       const tasks = this.settleTasks()
-      const verdict = decide(reading, stimuli, tasks, { level })
-      this.set({ pulse: reading, stimuli, tasks, verdict, axes: verdict.axes })
-      this.step('sensors', 'done', `heart ${verdict.axes.cardio}, reflex ${verdict.axes.reflex} (${verdict.reactions} of ${stimuli.length})`)
+      const verdict = decide(reading, stimuli, tasks, { level, pulseMeasured })
+      this.set({ pulse: pulseMeasured ? reading : null, stimuli, tasks, verdict, axes: verdict.axes })
+      this.step(
+        'sensors',
+        'done',
+        pulseMeasured
+          ? `heart ${verdict.axes.cardio}, reflex ${verdict.axes.reflex} (${verdict.reactions} of ${stimuli.length})`
+          : `reflex ${verdict.axes.reflex} (${verdict.reactions} of ${stimuli.length}), tasks ${tasks.filter((t) => t.done).length}/${tasks.length}`,
+      )
       // Counts only: the server decides pass and score from them by the same rule as decide().
-      const answer = await this.submit({ challenge: this.challenge, level, evidence: quickEvidence(reading, stimuli, tasks) })
+      const answer = await this.submit({ challenge: this.challenge, level, evidence: quickEvidence(reading, stimuli, tasks, pulseMeasured) })
       this.finish(answer)
     } catch (e) {
       this.fail(e)
@@ -706,7 +928,7 @@ export class CheckSession {
         stimulusLocked: v.reactions > 0,
       }
       this.set({
-        pulse: reading,
+        pulse: this.pulseEnabled ? reading : null,
         stimuli,
         tasks,
         axes,

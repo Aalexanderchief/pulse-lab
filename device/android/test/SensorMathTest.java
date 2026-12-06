@@ -55,7 +55,7 @@ public final class SensorMathTest {
     }
 
     private static EnclaveContracts.MagClass classifyMag(float deltaUt, float magUt, float rateUtPerSec) {
-        if (deltaUt < 10.0f && magUt < 85.0f) return EnclaveContracts.MagClass.CLEAN;
+        if (deltaUt < 10.0f && magUt < 85.0f && magUt >= 20.0f) return EnclaveContracts.MagClass.CLEAN;
         return rateUtPerSec < 12.0f
                 ? EnclaveContracts.MagClass.STATIC_METAL
                 : EnclaveContracts.MagClass.DYNAMIC_METAL;
@@ -135,6 +135,9 @@ public final class SensorMathTest {
         assertEqObj("magClean", classifyMag(2.5f, 47.5f, 1.0f), EnclaveContracts.MagClass.CLEAN);
         // Boundary: delta == 9.99 && mag == 84.99 -> CLEAN
         assertEqObj("magCleanBoundary", classifyMag(9.99f, 84.99f, 25.0f), EnclaveContracts.MagClass.CLEAN);
+        // Sub-Earth absolute field (mu-metal / cancelling magnet) -> STATIC_METAL
+        assertEqObj("magBelowEarthStatic", classifyMag(1.0f, 12.0f, 1.0f), EnclaveContracts.MagClass.STATIC_METAL);
+        assertEqObj("magEarthLowEdgeClean", classifyMag(1.0f, 20.0f, 1.0f), EnclaveContracts.MagClass.CLEAN);
         // Static metal via delta >= 10 with low rate
         assertEqObj("magStaticDelta", classifyMag(10.0f, 55.0f, 3.0f), EnclaveContracts.MagClass.STATIC_METAL);
         // Static metal via absolute magUt >= 85 with low rate
@@ -611,6 +614,77 @@ public final class SensorMathTest {
         Object metalHandStrong = b.evaluateStrongAxes.invoke(null, 6.12f, 1.37f, 52.8f, 3.75f, 3, true, true);
         assertEqObj("strongMetalPhysicalFail", physicalField.get(metalHandStrong), "fail");
         assertFalse("strongMetalPassFalse", (Boolean) passField.get(metalHandStrong));
+
+        // 7. Strong Check reaction helpers + STATIC_METAL vs DYNAMIC_METAL parity with HapticProbe
+        Method evalStrongFull = b.engineClass.getDeclaredMethod("evaluateStrongAxes",
+                float.class, float.class, float.class, float.class,
+                int.class, boolean.class, boolean.class,
+                EnclaveContracts.MagClass.class, float.class);
+        evalStrongFull.setAccessible(true);
+        Method strongSpike = b.engineClass.getDeclaredMethod("isStrongPostBuzzSpike",
+                double.class, float.class, float.class, float.class, float.class, boolean.class);
+        strongSpike.setAccessible(true);
+        Method compliantGrip = b.engineClass.getDeclaredMethod("isCompliantGripReaction",
+                boolean.class, float.class, float.class);
+        compliantGrip.setAccessible(true);
+
+        // Real Huawei user hand (restGyro 3.23, buzzGyro 2.01, postGyro 1.55, no flinch) -> compliant reaction passes!
+        assertTrue("strongUserHandCompliant", (Boolean) compliantGrip.invoke(null, true, 2.01f, 1.55f));
+        // High baseline (moving while doing laptop face tasks: restGyro 7.5) still detects 3.6 deg/s post-buzz spike (400 ms buzz -> 430..850 ms window)
+        assertTrue("strongMovingHandSpike", (Boolean) strongSpike.invoke(null, 570.0, 3.6f, 0.15f, 7.5f, 0.30f, true));
+        // During the 400 ms buzz itself (e.g., 350 ms) MUST NOT count as a post-buzz spike
+        assertFalse("strongDuring400msBuzzIgnored", (Boolean) strongSpike.invoke(null, 350.0, 12.0f, 1.5f, 2.0f, 0.10f, true));
+        // Inanimate surfaces (fabric / plastic / wood / steel) fail BOTH spike and compliant grip
+        assertFalse("strongFabricNoSpike", (Boolean) strongSpike.invoke(null, 570.0, 0.44f, 0.08f, 0.50f, 0.05f, false));
+        assertFalse("strongFabricNoCompliant", (Boolean) compliantGrip.invoke(null, false, 0.30f, 0.44f));
+        assertFalse("strongPlasticNoSpike", (Boolean) strongSpike.invoke(null, 570.0, 1.15f, 0.10f, 0.63f, 0.05f, false));
+        assertFalse("strongPlasticNoCompliant", (Boolean) compliantGrip.invoke(null, false, 0.97f, 1.15f));
+        // Bait-and-switch: held during baseline (hasBaseline=true) then placed on table/fabric before buzz -> FAILS!
+        assertFalse("strongBaitSwitchTable", (Boolean) compliantGrip.invoke(null, true, 1.13f, 0.24f));
+        assertFalse("strongBaitSwitchFabric", (Boolean) compliantGrip.invoke(null, true, 0.30f, 0.44f));
+
+        // Constant-amplitude 1.8 deg/s shaker: counts 3/3 compliant reactions but zero stimulus modulation -> FAILS reflexAxis
+        Method hasMod = b.engineClass.getDeclaredMethod("hasStimModulation",
+                boolean.class, float.class, float.class, float.class);
+        hasMod.setAccessible(true);
+        Method evalStrongMod = b.engineClass.getDeclaredMethod("evaluateStrongAxes",
+                float.class, float.class, float.class, float.class,
+                int.class, boolean.class, boolean.class,
+                EnclaveContracts.MagClass.class, float.class, boolean.class);
+        evalStrongMod.setAccessible(true);
+        assertTrue("shakerCompliant3of3", (Boolean) compliantGrip.invoke(null, true, 1.8f, 1.8f));
+        boolean shakerMod = (Boolean) hasMod.invoke(null, false, 1.8f, 1.8f, 1.8f);
+        assertFalse("shakerNoModulation", shakerMod);
+        Object shakerEval = evalStrongMod.invoke(null, 1.8f, 0.36f, 45.0f, 1.77f, 3, false, false,
+                EnclaveContracts.MagClass.CLEAN, 1.8f, shakerMod);
+        assertEqObj("shakerReflexFail", reflexField.get(shakerEval), "fail");
+        assertFalse("shakerPassFalse", (Boolean) passField.get(shakerEval));
+        // Real human hands: habituated steady hands still modulate relative to rest
+        assertTrue("humanBuzzCouplingDrop", (Boolean) hasMod.invoke(null, false, 3.23f, 2.01f, 1.55f));
+        assertTrue("humanBigRestDrop", (Boolean) hasMod.invoke(null, false, 10.18f, 2.34f, 3.58f));
+        assertTrue("humanPostRise", (Boolean) hasMod.invoke(null, false, 2.02f, 2.30f, 2.35f));
+        assertTrue("spikeAloneModulates", (Boolean) hasMod.invoke(null, true, 1.8f, 1.8f, 1.8f));
+        Object humanEval = evalStrongMod.invoke(null, 3.23f, 0.36f, 45.0f, 1.77f, 3, false, false,
+                EnclaveContracts.MagClass.CLEAN, 2.01f, true);
+        assertEqObj("humanReflexPass", reflexField.get(humanEval), "pass");
+
+        // Living hand sitting near laptop / wearing ring (STATIC_METAL) -> PASSES physicalAxis!
+        Object laptopHandStrong = evalStrongFull.invoke(null,
+                3.23f, 0.36f, 45.0f, 1.77f, 3, false, true, EnclaveContracts.MagClass.STATIC_METAL, 2.01f);
+        assertEqObj("strongLaptopPassiveMetalPass", physicalField.get(laptopHandStrong), "pass");
+        assertTrue("strongLaptopPassiveMetalVerdictPass", (Boolean) passField.get(laptopHandStrong));
+
+        // Inanimate steel desk (STATIC_METAL, no tremor) -> FAILS physicalAxis!
+        Object steelDeskStrong = evalStrongFull.invoke(null,
+                0.26f, 0.03f, 0.5f, 0.17f, 0, false, true, EnclaveContracts.MagClass.STATIC_METAL, 1.13f);
+        assertEqObj("strongSteelDeskFail", physicalField.get(steelDeskStrong), "fail");
+        assertFalse("strongSteelDeskPassFalse", (Boolean) passField.get(steelDeskStrong));
+
+        // Active electric motor / EM (DYNAMIC_METAL) even with hand motion -> FAILS physicalAxis!
+        Object activeMotorStrong = evalStrongFull.invoke(null,
+                5.58f, 0.55f, 54.5f, 3.12f, 3, true, true, EnclaveContracts.MagClass.DYNAMIC_METAL, 3.69f);
+        assertEqObj("strongActiveMotorFail", physicalField.get(activeMotorStrong), "fail");
+        assertFalse("strongActiveMotorPassFalse", (Boolean) passField.get(activeMotorStrong));
     }
 
     public static void main(String[] args) throws Exception {

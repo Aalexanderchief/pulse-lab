@@ -214,15 +214,23 @@ public final class PulseWsServerTest {
             }
             assertEq("runner not called on bad-start", runner.runCount.get(), 0);
 
+            // Backgrounded app: Android suppresses vibrator/sensors, so start must be rejected cleanly.
+            Method setForeground = serverClass.getMethod("setForeground", boolean.class);
+            setForeground.invoke(srv.instance, false);
+            client.sendText("{\"cmd\":\"start\",\"nonce\":\"" + TEST_NONCE + "\",\"ctx\":\"\"}");
+            assertEq("app-not-foreground rejected", client.readFrame().text(),
+                    "{\"type\":\"error\",\"reason\":\"app-not-foreground\"}");
+            assertEq("runner not called while backgrounded", runner.runCount.get(), 0);
+            setForeground.invoke(srv.instance, true);
+
             // Valid start with "n":0 (must be ignored!) and full ctx
             client.sendText("{\"cmd\":\"start\",\"nonce\":\"" + TEST_NONCE + "\",\"ctx\":\"" + TEST_CTX + "\",\"n\":0}");
-            WsFrame sFrame = client.readFrame();
+            // The runner emits onSample(), but raw "s" frames must never leave the socket: first frame is "stim".
             WsFrame stimFrame = client.readFrame();
             WsFrame reactFrame = client.readFrame();
             WsFrame axesFrame = client.readFrame();
             WsFrame verdictFrame = client.readFrame();
 
-            assertEq("sample frame", sFrame.text(), "{\"type\":\"s\",\"t\":1000,\"p\":0.0,\"m\":1.25}");
             assertEq("stim frame", stimFrame.text(), "{\"type\":\"stim\",\"i\":0,\"side\":\"L\",\"t\":1200}");
             assertEq("react frame", reactFrame.text(), "{\"type\":\"react\",\"i\":0,\"ms\":210}");
             assertEq("axes frame", axesFrame.text(),
@@ -254,7 +262,6 @@ public final class PulseWsServerTest {
 
             // Valid start with omitted ctx (defaults to "")
             client.sendText("{\"cmd\":\"start\",\"nonce\":\"" + TEST_NONCE + "\",\"n\":1}");
-            client.readFrame(); // s
             client.readFrame(); // stim
             client.readFrame(); // react
             client.readFrame(); // axes

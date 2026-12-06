@@ -45,6 +45,11 @@ export interface Challenge {
  * decides pass and score from these by the same rule the screen uses (quickDecision below).
  */
 export interface Evidence {
+  /**
+   * False when pulse was not measured (for example, camera rPPG disabled): cardio is then 'na'
+   * and excluded from the score. Omitted or true means a pulse source was evaluated.
+   */
+  pulseMeasured?: boolean
   pulsePresent: boolean
   /** Beats per minute; null when no pulse was found. */
   bpm: number | null
@@ -62,18 +67,27 @@ export interface Evidence {
   taskCount: number
 }
 
+export interface StrongDeviceSubmission {
+  challenge: Challenge
+  deviceId: string
+  pass: boolean
+  score: number
+  /** The device's signature over deviceMessage(). */
+  sig: string
+  /** As the device reported them. Not covered by the signature: they explain, pass and score decide. */
+  axes?: AxesSummary
+}
+
 export type VerifyRequest =
   | { challenge: Challenge; level: 'fast' | 'quick'; evidence: Evidence }
+  | ({ level: 'strong'; composite?: false } & StrongDeviceSubmission)
   | {
       challenge: Challenge
       level: 'strong'
-      deviceId: string
-      pass: boolean
-      score: number
-      /** The device's signature over deviceMessage(). */
-      sig: string
-      /** As the device reported them. Not covered by the signature: they explain, pass and score decide. */
-      axes?: AxesSummary
+      composite: true
+      step1Phone?: StrongDeviceSubmission
+      step1Camera?: { challenge: Challenge; evidence: Evidence }
+      step2?: StrongDeviceSubmission
     }
 
 export type VerifyResult = { ok: true; token: string } | { ok: false; error: string }
@@ -127,8 +141,10 @@ const inRange = (bpm: number | null): boolean => bpm !== null && bpm >= MIN_BPM 
  */
 export function axesFrom(level: Level, e: Evidence, physical: Physical = 'na'): AxesSummary {
   const needed = level === 'fast' ? Math.min(1, e.stimulusCount) : Math.min(QUICK_MIN_REACTIONS, e.stimulusCount)
+  const cardio: AxisState =
+    e.pulseMeasured === false ? 'na' : !inRange(e.bpm) ? 'fail' : e.pulsePresent ? 'pass' : e.rhythm === 'regular' ? 'warn' : 'fail'
   return {
-    cardio: !inRange(e.bpm) ? 'fail' : e.pulsePresent ? 'pass' : e.rhythm === 'regular' ? 'warn' : 'fail',
+    cardio,
     reflex: e.stimulusCount > 0 && e.reactions >= needed ? 'pass' : 'fail',
     physical, // a browser alone cannot prove a body is physically there
     stimulusLocked: e.reactions > 0 || e.hrJumps > 0,
@@ -138,10 +154,14 @@ export function axesFrom(level: Level, e: Evidence, physical: Physical = 'na'): 
 /**
  * The quorum: fast needs the reflex only; quick and strong need two passing axes, one response
  * locked to a surprise, and every instruction followed. A person with a pacemaker (cardio "warn")
- * still passes a strong check on reflex and the device's proof of a body.
+ * still passes a strong check on reflex and the device's proof of a body. When browser-only quick
+ * runs with camera pulse disabled (cardio "na" and physical "na"), reflex + face instructions decide.
  */
 export function quorum(level: Level, axes: AxesSummary, tasksDone = 0, taskCount = 0): boolean {
   if (level === 'fast') return axes.reflex === 'pass'
+  if (level === 'quick' && axes.cardio === 'na' && axes.physical === 'na') {
+    return axes.reflex === 'pass' && axes.stimulusLocked && tasksDone === taskCount
+  }
   const passed = [axes.cardio, axes.reflex, axes.physical].filter((a) => a === 'pass').length
   return passed >= 2 && axes.stimulusLocked && tasksDone === taskCount
 }
@@ -149,7 +169,8 @@ export function quorum(level: Level, axes: AxesSummary, tasksDone = 0, taskCount
 /**
  * Pass and score of a browser check from its counts. The screen (src/signal/verdict.ts) and the
  * server (server/core.ts) both use this, so they always agree. With no tasks (older callers and the
- * tests) it is pulse plus reactions only.
+ * tests) it is pulse plus reactions only. When cardio is 'na' (camera pulse disabled), pulse is
+ * excluded from the score and tasks + reactions carry the full 0-100 scale.
  */
 export function quickDecision(e: Evidence, level: Level = 'quick', physical: Physical = 'na'): { pass: boolean; score: number; axes: AxesSummary } {
   const axes = axesFrom(level, e, physical)
@@ -159,8 +180,14 @@ export function quickDecision(e: Evidence, level: Level = 'quick', physical: Phy
   const cardioPoints = (full: number, warn: number) => (axes.cardio === 'pass' ? full : axes.cardio === 'warn' ? warn : 0)
   const physicalPoints = physical === 'pass' ? 15 : 0
   let score: number
-  if (level === 'fast') score = (axes.reflex === 'pass' ? 65 : 0) + cardioPoints(25, 10)
-  else if (e.taskCount === 0) score = cardioPoints(50, 15) + 40 * share + bonus + physicalPoints
-  else score = cardioPoints(40, 15) + (35 * e.tasksDone) / e.taskCount + 20 * share + bonus / 2 + physicalPoints
+  if (axes.cardio === 'na') {
+    if (level === 'fast') score = axes.reflex === 'pass' ? 100 : 0
+    else if (e.taskCount === 0) score = 100 * share + physicalPoints
+    else score = (50 * e.tasksDone) / e.taskCount + 50 * share + physicalPoints
+  } else {
+    if (level === 'fast') score = (axes.reflex === 'pass' ? 65 : 0) + cardioPoints(25, 10)
+    else if (e.taskCount === 0) score = cardioPoints(50, 15) + 40 * share + bonus + physicalPoints
+    else score = cardioPoints(40, 15) + (35 * e.tasksDone) / e.taskCount + 20 * share + bonus / 2 + physicalPoints
+  }
   return { pass, score: Math.min(100, Math.round(score)), axes }
 }

@@ -1,5 +1,5 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision'
-import { pupilSize } from '../signal/pupil'
+import { pupilEdgeFit, pupilSize } from '../signal/pupil'
 
 export interface FaceFrame {
   t: number
@@ -36,6 +36,11 @@ const EYE_OUTER_B = 263
 const WORK_WIDTH = 480
 /** Weight of the newest landmarks in a patch's position: damps the jitter that swaps pixels in and out. */
 const SMOOTHING = 0.35
+/**
+ * Weight of the newest iris radius: the tracker's iris jumps by a few percent from frame to frame, and
+ * the eye patch is cut (so the pupil measured) by it, which would read as the pupil changing size.
+ */
+const IRIS_SMOOTHING = 0.25
 
 interface Box {
   cx: number
@@ -101,6 +106,9 @@ export class FaceTracker {
   private eyesCache: (EyePatch | null)[] = [null, null]
   private marksOfVideoTime = -1
   private marksCache: EyeMark[] = []
+  /** Each eye's iris radius in camera pixels, smoothed over frames; null until seen, and after the face is lost. */
+  private irisRadii: (number | null)[] = [null, null]
+  private irisOfVideoTime = -1
   private eyeCanvas = document.createElement('canvas')
   private eyeCtx = this.eyeCanvas.getContext('2d', { willReadFrequently: true })!
 
@@ -161,6 +169,7 @@ export class FaceTracker {
     this.lastPoints = points ?? null
     if (!points || !shapes) {
       this.boxes = null
+      this.irisRadii = [null, null]
       return { t: nowMs, found: false, blink: 0, gazeX: 0, yaw: 0, pitch: 0, roll: 0, red: 0, green: 0, blue: 0 }
     }
 
@@ -259,11 +268,12 @@ export class FaceTracker {
       this.eyeCanvas.height = EYE_PATCH_PX
     }
     this.eyesOfVideoTime = this.lastVideoTime
-    return (this.eyesCache = IRISES.map(({ centre, edge }) => {
+    const radii = this.smoothIrisRadii(points, vw, vh)
+    return (this.eyesCache = IRISES.map(({ centre }, eye) => {
       const cx = points[centre].x * vw
       const cy = points[centre].y * vh
-      const radius = edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - cx, points[i].y * vh - cy), 0) / edge.length
-      if (!(radius > 1)) return null
+      const radius = radii[eye]
+      if (!(radius !== null && radius > 1)) return null
       const span = radius * EYE_SPAN_RADII
       const sx = cx - span / 2
       const sy = cy - span / 2
@@ -276,6 +286,21 @@ export class FaceTracker {
       for (let i = 0; i < red.length; i++) red[i] = image.data[i * 4]
       return { red, image, irisRadius: (radius * EYE_PATCH_PX) / span, irisRadiusCameraPx: radius }
     }))
+  }
+
+  /** Each eye's iris radius in camera pixels for the frame `read` last looked at, smoothed once per frame. */
+  private smoothIrisRadii(points: { x: number; y: number }[], vw: number, vh: number): (number | null)[] {
+    if (this.irisOfVideoTime === this.lastVideoTime) return this.irisRadii
+    this.irisOfVideoTime = this.lastVideoTime
+    this.irisRadii = IRISES.map(({ centre, edge }, eye) => {
+      const cx = points[centre].x * vw
+      const cy = points[centre].y * vh
+      const raw = edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - cx, points[i].y * vh - cy), 0) / edge.length
+      if (!(raw > 1)) return null
+      const before = this.irisRadii[eye]
+      return before === null ? raw : before + IRIS_SMOOTHING * (raw - before)
+    })
+    return this.irisRadii
   }
 
   /**
@@ -293,13 +318,16 @@ export class FaceTracker {
     const vw = video.videoWidth
     const vh = video.videoHeight
     const patches = this.eyes(video)
+    const radii = this.smoothIrisRadii(points, vw, vh)
     return (this.marksCache = IRISES.map(({ centre, edge }, eye) => {
       const x = points[centre].x * vw
       const y = points[centre].y * vh
-      const irisPx = edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - x, points[i].y * vh - y), 0) / edge.length
+      const irisPx = radii[eye] ?? edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - x, points[i].y * vh - y), 0) / edge.length
       const patch = patches[eye]
       const open = this.lastBlinkEyes[eye] < MARK_BLINK_MAX
-      const measured = patch && open ? pupilSize(patch.red, EYE_PATCH_PX, patch.irisRadius) : null
+      // As the check measures it: the edge fit when it holds, else the area.
+      const fit = patch && open ? pupilEdgeFit(patch.red, EYE_PATCH_PX, patch.irisRadius) : null
+      const measured = fit && fit.size !== null && fit.residualPx <= 1.2 ? fit : patch && open ? pupilSize(patch.red, EYE_PATCH_PX, patch.irisRadius) : null
       return {
         outline: EYE_OUTLINES[eye].map((i) => ({ x: points[i].x * vw, y: points[i].y * vh })),
         x,

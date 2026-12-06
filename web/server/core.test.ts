@@ -143,6 +143,45 @@ describe('quick level', () => {
     expect(verify(undefined as never, LATER).ok).toBe(false)
     expect(verify({ challenge: newChallenge({}, T0), level: 'root' } as never, LATER).ok).toBe(false)
   })
+
+  it('excludes pulse from quorum and score when pulseMeasured is false (camera pulse disabled)', () => {
+    const challenge = newChallenge({}, T0)
+    const camOnly: Evidence = {
+      pulseMeasured: false,
+      pulsePresent: false,
+      bpm: null,
+      rhythm: 'none',
+      reactions: 2,
+      stimulusCount: 2,
+      hrJumps: 0,
+      tasksDone: 2,
+      taskCount: 2,
+    }
+    const r = verify({ challenge, level: 'quick', evidence: camOnly }, LATER)
+    if (!r.ok) throw new Error(r.error)
+    expect(siteVerify(r.token, LATER)).toMatchObject({
+      success: true,
+      human: true,
+      score: 100,
+      axes: { cardio: 'na', reflex: 'pass', physical: 'na', stimulusLocked: true },
+    })
+
+    // Still fails closed when reactions or tasks are missed
+    const noReflex = verify({ challenge, level: 'quick', evidence: { ...camOnly, reactions: 0 } }, LATER)
+    if (!noReflex.ok) throw new Error(noReflex.error)
+    expect(siteVerify(noReflex.token, LATER)).toMatchObject({ success: true, human: false, score: 50 })
+
+    // Fast level scores 100 without pulse penalty when pulseMeasured is false
+    const fast = verify({ challenge, level: 'fast', evidence: { ...camOnly, reactions: 1, stimulusCount: 1, tasksDone: 0, taskCount: 0 } }, T0 + 3)
+    if (!fast.ok) throw new Error(fast.error)
+    expect(siteVerify(fast.token, T0 + 3)).toMatchObject({ success: true, human: true, score: 100, axes: { cardio: 'na', reflex: 'pass' } })
+
+    // Invalid pulseMeasured type is refused
+    expect(verify({ challenge, level: 'quick', evidence: { ...camOnly, pulseMeasured: 'no' as never } }, LATER)).toEqual({
+      ok: false,
+      error: 'bad-evidence',
+    })
+  })
 })
 
 describe('fast level', () => {
@@ -170,6 +209,86 @@ describe('Android phone', () => {
     expect(siteVerify(r.token, LATER)).toMatchObject({ success: true, human: true, deviceId, axes })
     const other = sign(body.challenge.nonce, body.challenge.ctx, deviceId, true, 88, deriveDeviceKey('pulse-pi-01'))
     expect(verify({ ...body, sig: other }, LATER)).toEqual({ ok: false, error: 'bad-signature' })
+  })
+})
+
+describe('composite strong verification', () => {
+  it('mints one composite token for Step 1 (Phone + Camera) and fails closed if camera misses tasks or pupil reflex', () => {
+    const phoneSub = strong({ deviceId: 'pulse-phone-01', score: 100 })
+    const camChallenge = newChallenge({ siteKey: 'meridian-bank', ctx: WIRE }, T0)
+    const camNoPulse: Evidence = { pulsePresent: false, bpm: null, rhythm: 'none', reactions: 2, stimulusCount: 2, hrJumps: 0, tasksDone: 2, taskCount: 2 }
+
+    // Passes on 2-of-3 quorum (signed phone physical + reflex, camera pupil reflex + 2/2 tasks)
+    const r = verify(
+      {
+        challenge: phoneSub.challenge,
+        level: 'strong',
+        composite: true,
+        step1Phone: { ...phoneSub, axes: { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } },
+        step1Camera: { challenge: camChallenge, evidence: camNoPulse },
+      },
+      LATER,
+    )
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(siteVerify({ token: r.token, expectedSiteKey: 'meridian-bank', expectedCtx: WIRE }, LATER)).toMatchObject({
+      success: true,
+      human: true,
+      level: 'strong',
+      deviceId: 'pulse-phone-01',
+    })
+
+    // Fails closed if camera got 0 reactions (even though phone signed pass: true!)
+    const failedCam = verify(
+      {
+        challenge: phoneSub.challenge,
+        level: 'strong',
+        composite: true,
+        step1Phone: { ...phoneSub, axes: { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } },
+        step1Camera: { challenge: camChallenge, evidence: { ...camNoPulse, reactions: 0 } },
+      },
+      LATER,
+    )
+    expect(failedCam.ok).toBe(true)
+    if (!failedCam.ok) return
+    expect(siteVerify({ token: failedCam.token, expectedSiteKey: 'meridian-bank', expectedCtx: WIRE }, LATER)).toMatchObject({
+      success: true,
+      human: false,
+    })
+
+    // Rejects reusing the Step 1 phone as Step 2 hardware
+    const dup = verify(
+      {
+        challenge: phoneSub.challenge,
+        level: 'strong',
+        composite: true,
+        step1Phone: { ...phoneSub, axes: { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } },
+        step1Camera: { challenge: camChallenge, evidence: camNoPulse },
+        step2: strong({ deviceId: 'pulse-phone-01', score: 95 }),
+      },
+      LATER,
+    )
+    expect(dup).toEqual({ ok: false, error: 'duplicate-device' })
+
+    // With camera pulse disabled (pulseMeasured: false), Step 1 reports cardio: 'na' and full 100 score
+    const noCamPulse = verify(
+      {
+        challenge: phoneSub.challenge,
+        level: 'strong',
+        composite: true,
+        step1Phone: { ...phoneSub, axes: { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true } },
+        step1Camera: { challenge: camChallenge, evidence: { ...camNoPulse, pulseMeasured: false } },
+      },
+      LATER,
+    )
+    expect(noCamPulse.ok).toBe(true)
+    if (!noCamPulse.ok) return
+    expect(siteVerify({ token: noCamPulse.token, expectedSiteKey: 'meridian-bank', expectedCtx: WIRE }, LATER)).toMatchObject({
+      success: true,
+      human: true,
+      score: 100,
+      axes: { cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true },
+    })
   })
 })
 

@@ -155,9 +155,12 @@ interface RecordedPost {
   body: Record<string, unknown>
 }
 
-function stubServer(opts: { rejectForge?: boolean } = {}) {
+function stubServer(opts: { rejectForge?: boolean; rejectComposite?: string; siteverify?: 'throw' | 'missing-site-secret' } = {}) {
   const challengeUrls: string[] = []
   const posts: RecordedPost[] = []
+  const siteChecks: Record<string, unknown>[] = []
+  /** token -> whether the server would call it human (a single-step token, or a composite). */
+  const humans = new Map<string, boolean>()
   let challengeSeq = 0
 
   vi.stubGlobal(
@@ -183,16 +186,37 @@ function stubServer(opts: { rejectForge?: boolean } = {}) {
         posts.push({ url, body })
         if (opts.rejectForge && body.level === 'strong' && body.score === 99 && body.sig !== 'forged-ok') {
           answer = { ok: false, error: 'bad-signature' }
+        } else if (body.composite === true && opts.rejectComposite) {
+          answer = { ok: false, error: opts.rejectComposite }
         } else {
-          answer = { ok: true, token: `tok-${posts.length}` }
+          const token = `tok-${posts.length}`
+          if (body.composite === true) {
+            // Mirrors core.ts: the phone signed pass, the camera followed every task and got a reaction, and step 2 (if any) signed pass.
+            const cam = (body.step1Camera as { evidence?: { reactions: number; tasksDone: number; taskCount: number } } | undefined)?.evidence
+            const camOk = !!cam && cam.taskCount >= 2 && cam.tasksDone === cam.taskCount && cam.reactions >= 1
+            const phone = body.step1Phone as { pass?: boolean } | undefined
+            const hw = body.step2 as { pass?: boolean } | undefined
+            humans.set(token, !!phone?.pass && camOk && (hw === undefined || !!hw.pass))
+          } else if (body.level === 'strong') humans.set(token, body.pass === true)
+          else {
+            const ev = body.evidence as { reactions: number; tasksDone: number; taskCount: number }
+            humans.set(token, ev.reactions >= 1 && ev.tasksDone === ev.taskCount)
+          }
+          answer = { ok: true, token }
         }
+      } else if (path.endsWith('/api/siteverify')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        siteChecks.push(body)
+        if (opts.siteverify === 'throw') throw new Error('network down')
+        if (opts.siteverify === 'missing-site-secret') answer = { success: false, error: 'missing-site-secret' }
+        else answer = humans.has(String(body.token)) ? { success: true, human: humans.get(String(body.token)) } : { success: false, error: 'bad-token' }
       }
       const text = JSON.stringify(answer)
       return { status: 200, text: async () => text } as unknown as Response
     }),
   )
 
-  return { challengeUrls, posts }
+  return { challengeUrls, posts, siteChecks }
 }
 
 interface FakePhoneOptions {
@@ -333,6 +357,10 @@ describe('combineStep1 & combineTwoSteps', () => {
     level: 'quick',
     phase: 'done',
     pipeline: initialPipeline(),
+    tasks: [
+      { kind: 'nod', atMs: 1500, done: true, latencyMs: 1200, detail: 'nodded' },
+      { kind: 'left', atMs: 5900, done: true, latencyMs: 1100, detail: 'turned' },
+    ],
     verdict: {
       level: 'quick',
       pass,
@@ -431,6 +459,55 @@ describe('combineStep1 & combineTwoSteps', () => {
     expect(out.reasons.some((r) => r.includes('bad-signature'))).toBe(true)
   })
 
+  it('combineStep1 passes on 2-of-3 quorum (pupil reflex + tasks + signed phone physicality) when webcam rPPG misses', () => {
+    const cam = makeCamSnap(false, 55, 'fail', 'pass', true)
+    cam.tasks = [
+      { kind: 'nod', atMs: 1500, done: true, latencyMs: 1200, detail: 'nodded' },
+      { kind: 'left', atMs: 5900, done: true, latencyMs: 1100, detail: 'turned' },
+    ]
+    const out = combineStep1(cam, {
+      ...IDLE_PHONE_STATE,
+      verdict: makePhoneVerdict(true, 100, 'pass', 'pass'),
+      server: { ok: true, token: 'phone-tok' },
+    })
+    expect(out.pass).toBe(true)
+    expect(out.cameraPass).toBe(true)
+    expect(out.phonePass).toBe(true)
+    expect(out.score).toBe(85)
+    expect(out.axes).toMatchObject({
+      cardio: 'fail',
+      reflex: 'pass',
+      physical: 'pass',
+      stimulusLocked: true,
+    })
+
+    // Missing even one face task still fails closed!
+    const missedTaskCam = makeCamSnap(false, 35, 'fail', 'pass', true)
+    missedTaskCam.tasks = [
+      { kind: 'nod', atMs: 1500, done: false, latencyMs: null, detail: 'did not nod' },
+      { kind: 'left', atMs: 5900, done: true, latencyMs: 1100, detail: 'turned' },
+    ]
+    const failed = combineStep1(missedTaskCam, {
+      ...IDLE_PHONE_STATE,
+      verdict: makePhoneVerdict(true, 100, 'pass', 'pass'),
+      server: { ok: true, token: 'phone-tok' },
+    })
+    expect(failed.pass).toBe(false)
+    expect(failed.cameraPass).toBe(false)
+  })
+
+  it('combineStep1 never passes on zero or too few face instructions (no vacuous tasksDone === taskCount)', () => {
+    const phone = { ...IDLE_PHONE_STATE, verdict: makePhoneVerdict(true, 90), server: { ok: true, token: 'phone-tok' } }
+    const none = makeCamSnap(true, 91)
+    none.tasks = []
+    expect(combineStep1(none, phone).pass).toBe(false)
+    expect(combineStep1(none, phone).cameraPass).toBe(false)
+    const one = makeCamSnap(true, 91)
+    one.tasks = one.tasks.slice(0, 1)
+    expect(combineStep1(one, phone).pass).toBe(false)
+    expect(combineStep1(makeCamSnap(true, 91), phone).pass).toBe(true)
+  })
+
   it('combineTwoSteps merges pass+pass, pass+fail, and fail+pass fail-closed', () => {
     const step1Pass: Step1Outcome = {
       pass: true,
@@ -477,13 +554,17 @@ describe('combineStep1 & combineTwoSteps', () => {
     expect(pPlusF.verdict.pass).toBe(false)
     expect(pPlusF.verdict.score).toBe(12)
     expect(pPlusF.verdict.axes).toMatchObject({ cardio: 'warn', reflex: 'fail', physical: 'fail', stimulusLocked: false })
-    expect(pPlusF.server).toEqual({ ok: false, token: 'phone-tok', error: 'device-revoked' })
+    expect(pPlusF.server).toEqual({ ok: false, error: 'device-revoked' })
+    expect(pPlusF.server.token).toBeUndefined()
 
     const step1Fail: Step1Outcome = { ...step1Pass, pass: false, score: 30, axes: { cardio: 'fail', reflex: 'fail', physical: 'pass', stimulusLocked: false } }
     const fPlusP = combineTwoSteps(step1Fail, step2Pass)
     expect(fPlusP.verdict.pass).toBe(false)
     expect(fPlusP.verdict.score).toBe(30)
     expect(fPlusP.verdict.axes).toMatchObject({ cardio: 'pass', reflex: 'fail', physical: 'pass', stimulusLocked: false })
+    // Neither step's own (possibly human) token may stand for a failed combination
+    expect(fPlusP.server.token).toBeUndefined()
+    expect(pPlusF.server.token).toBeUndefined()
   })
 })
 
@@ -558,11 +639,15 @@ describe('StrongFlow, step1 mode', { timeout: 30_000 }, () => {
     // Challenge URLs include siteKey & ctx
     expect(server.challengeUrls).toHaveLength(2)
     expect(server.challengeUrls.every((u) => u.includes('siteKey=bank-app') && u.includes(`ctx=${'a'.repeat(64)}`))).toBe(true)
-    // Both camera & phone posted to /api/verify
-    expect(server.posts).toHaveLength(2)
+    // Camera, phone and the ONE composite posted to /api/verify
+    expect(server.posts).toHaveLength(3)
+    expect(server.posts.filter((p) => p.body.composite === true)).toHaveLength(1)
     expect(snapshots.length).toBeGreaterThan(5)
     // No duplicate net entries
-    expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify')).toHaveLength(2)
+    expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify')).toHaveLength(3)
+    // The token shown is the composite's, and the site called it human
+    const compositePostIndex = server.posts.findIndex((p) => p.body.composite === true)
+    expect(s.combinedServer?.token).toBe(`tok-${compositePostIndex + 1}`)
   })
 
   it('fails closed when Android phone fails (e.g. fabric/table) even if camera passes', async () => {
@@ -702,8 +787,240 @@ describe('StrongFlow, step1 mode', { timeout: 30_000 }, () => {
     expect(s.phone.server).toEqual({ ok: false, error: 'bad-signature' })
     expect(s.phone.status).toBe('fail')
     expect(s.step1?.pass).toBe(false)
+    // The server refused the phone's signature: step 4 failed (not skipped), and no token is shown
+    expect(s.pipeline.find((p) => p.stage === 'verify')).toMatchObject({ status: 'fail', detail: 'bad-signature' })
+    expect(s.combinedServer?.token).toBeUndefined()
     const strongPost = server.posts.find((p) => p.body.level === 'strong')
     expect(strongPost?.body).toMatchObject({ pass: true, score: 99 })
+  })
+})
+
+describe('StrongFlow, Step 1 sequencing, composite token and siteverify', { timeout: 60_000 }, () => {
+  const opts = (tracker: FaceTracker, phoneDevice: PulseDevice, phoneSeries: Series, onChange: (s: StrongFlowSnapshot) => void, mode: 'step1' | 'both' = 'step1') => ({
+    mode,
+    contestant: 'human' as const,
+    pulseSource: 'phone' as const,
+    video: {} as HTMLVideoElement,
+    tracker,
+    phoneSeries,
+    phoneDevice,
+    hwDevice: null,
+    forge: false,
+    replay: null,
+    siteKey: 'bank-app',
+    ctx: 'b'.repeat(64),
+    onChange,
+  })
+
+  it('(a) waits for the camera to finish both face instructions before the phone gets a challenge and buzzes', async () => {
+    seedRandomness(11)
+    const server = stubServer()
+    const { face, act, tracker } = makeTracker(11)
+    const phoneSeries = new Series()
+    const stopPulse = feedPhonePulse(phoneSeries, 59)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90, verdictDelayMs: 9_000 })
+
+    const atPhoneStart: { tasks: number; lookHere: boolean; challenges: number }[] = []
+    const realStart = phoneDevice.start.bind(phoneDevice)
+    phoneDevice.start = (nonce, ctx) => {
+      const sess = flow.snapshot.session
+      atPhoneStart.push({ tasks: sess.tasks.length, lookHere: sess.lookHere, challenges: server.challengeUrls.length })
+      realStart(nonce, ctx)
+    }
+    const waiting: { challenges: number; tasks: number; message: string }[] = []
+
+    const flow: StrongFlow = new StrongFlow(
+      opts(tracker, phoneDevice, phoneSeries, (s) => {
+        act(s.session, performance.now(), face)
+        if (s.phase === 'step1' && s.phone.status === 'starting' && s.phone.message.startsWith('Waiting')) {
+          waiting.push({ challenges: server.challengeUrls.length, tasks: s.session.tasks.length, message: s.phone.message })
+        }
+      }),
+    )
+
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 50_000)
+      await p
+    } finally {
+      stopPulse()
+      await phoneDevice.close()
+    }
+
+    // The phone was told to start exactly once, only after the camera's 2 instructions (or "look at the dot") were over
+    expect(atPhoneStart).toHaveLength(1)
+    expect(atPhoneStart[0].tasks >= CONFIG.taskCount || atPhoneStart[0].lookHere).toBe(true)
+    // While the face instructions ran, the phone showed a clear status and had NOT asked for a challenge (at most the camera's)
+    expect(waiting.length).toBeGreaterThan(0)
+    expect(waiting.every((w) => w.challenges <= 1 && w.message === 'Waiting for face instructions to finish…')).toBe(true)
+    expect(waiting.some((w) => w.tasks < CONFIG.taskCount)).toBe(true)
+    // The phone's challenge was fetched right when it started, so it is the second one
+    expect(atPhoneStart[0].challenges).toBe(2)
+    // Combination still waited for BOTH halves
+    expect(flow.snapshot.step1State).toBe('pass')
+    expect(flow.snapshot.phone.status).toBe('pass')
+    expect(flow.snapshot.session.phase).toBe('done')
+  })
+
+  it('(a) fails closed: if the camera ends before its face instructions finish, the phone is never started', async () => {
+    seedRandomness(12)
+    const server = stubServer()
+    const { tracker } = makeTracker(12)
+    ;(tracker as unknown as { init: () => Promise<void> }).init = async () => {
+      throw new Error('face tracker unavailable')
+    }
+    const phoneSeries = new Series()
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90 })
+    let started = 0
+    phoneDevice.start = () => {
+      started++
+    }
+
+    const flow = new StrongFlow(opts(tracker, phoneDevice, phoneSeries, () => {}))
+    const p = flow.start()
+    await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 20_000)
+    await p
+
+    const s = flow.snapshot
+    expect(started).toBe(0)
+    expect(s.phase).toBe('done')
+    expect(s.step1State).toBe('fail')
+    expect(s.phone.status).toBe('error')
+    expect(s.combinedVerdict?.pass).toBe(false)
+    expect(s.combinedServer?.ok).toBe(false)
+    expect(s.combinedServer?.token).toBeUndefined()
+    // Only the camera ever asked for a challenge, and no composite was sent
+    expect(server.challengeUrls).toHaveLength(1)
+    expect(server.posts.some((p) => p.body.composite === true)).toBe(false)
+  })
+
+  it('(b) a failed Step 1 never leaks a human token: camera misses a task while the phone signed a human token', async () => {
+    seedRandomness(13)
+    const server = stubServer()
+    const { face, act, tracker } = makeTracker(13, { ignore: [0] })
+    const phoneSeries = new Series()
+    const stopPulse = feedPhonePulse(phoneSeries, 61)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 95 })
+
+    const flow = new StrongFlow(opts(tracker, phoneDevice, phoneSeries, (s) => act(s.session, performance.now(), face)))
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 50_000)
+      await p
+    } finally {
+      stopPulse()
+      await phoneDevice.close()
+    }
+
+    const s = flow.snapshot
+    expect(s.step1State).toBe('fail')
+    // The phone's own single-step token is "human" and its server answer is ok ...
+    expect(s.phone.server?.ok).toBe(true)
+    expect(s.phone.server?.token).toBeTruthy()
+    // ... but it is never exposed as the combined result
+    expect(s.combinedVerdict?.pass).toBe(false)
+    expect(s.combinedServer?.token).toBeUndefined()
+    expect(server.posts.some((p) => p.body.composite === true)).toBe(false)
+    // Step 5 is not shown as a green "human"
+    expect(s.pipeline.find((p) => p.stage === 'siteverify')?.status).not.toBe('done')
+  })
+
+  it('(b) a composite the server refuses leaves no token and fails the step', async () => {
+    seedRandomness(14)
+    stubServer({ rejectComposite: 'bad-signature' })
+    const { face, act, tracker } = makeTracker(14)
+    const phoneSeries = new Series()
+    const stopPulse = feedPhonePulse(phoneSeries, 67)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90 })
+
+    const flow = new StrongFlow(opts(tracker, phoneDevice, phoneSeries, (s) => act(s.session, performance.now(), face)))
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 50_000)
+      await p
+    } finally {
+      stopPulse()
+      await phoneDevice.close()
+    }
+
+    const s = flow.snapshot
+    expect(s.step1State).toBe('fail')
+    expect(s.step1?.pass).toBe(false)
+    expect(s.combinedVerdict?.pass).toBe(false)
+    expect(s.combinedServer).toEqual({ ok: false, error: 'bad-signature' })
+    expect(s.pipeline.find((p) => p.stage === 'verify')).toMatchObject({ status: 'fail', detail: 'bad-signature' })
+    expect(s.pipeline.find((p) => p.stage === 'siteverify')?.status).toBe('skipped')
+  })
+
+  it('(c) pipeline step 5 (siteverify) turns done on a Step 1 pass, even when the camera token alone is not human', async () => {
+    seedRandomness(15)
+    const server = stubServer()
+    const { face, act, tracker } = makeTracker(15)
+    const phoneSeries = new Series()
+    const stopPulse = feedPhonePulse(phoneSeries, 71)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90 })
+
+    const flow = new StrongFlow(opts(tracker, phoneDevice, phoneSeries, (s) => act(s.session, performance.now(), face)))
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 50_000)
+      await p
+    } finally {
+      stopPulse()
+      await phoneDevice.close()
+    }
+
+    const s = flow.snapshot
+    expect(s.step1State).toBe('pass')
+    const site = s.pipeline.find((p) => p.stage === 'siteverify')
+    expect(site).toMatchObject({ status: 'done', detail: 'valid token, verdict: human' })
+    expect(s.pipeline.find((p) => p.stage === 'verify')?.status).toBe('done')
+    // The composite carried every signed part, and siteverify was asked about THAT token with the site and context
+    const composite = server.posts.find((p) => p.body.composite === true)
+    expect(composite?.body).toMatchObject({ level: 'strong', composite: true })
+    expect(composite?.body.step1Phone).toMatchObject({ deviceId: 'pulse-phone-01' })
+    expect(composite?.body.step1Camera).toMatchObject({ evidence: { taskCount: 2, tasksDone: 2 } })
+    expect(server.siteChecks.at(-1)).toMatchObject({ token: s.combinedServer?.token, expectedSiteKey: 'bank-app', expectedCtx: 'b'.repeat(64) })
+  })
+
+  const runStep1Only = async (seed: number, siteverify: 'throw' | 'missing-site-secret') => {
+    seedRandomness(seed)
+    stubServer({ siteverify })
+    const { face, act, tracker } = makeTracker(seed)
+    const phoneSeries = new Series()
+    const stopPulse = feedPhonePulse(phoneSeries, seed * 3)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90 })
+    const flow = new StrongFlow(opts(tracker, phoneDevice, phoneSeries, (s) => act(s.session, performance.now(), face)))
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 50_000)
+      await p
+    } finally {
+      stopPulse()
+      await phoneDevice.close()
+    }
+    return flow.snapshot
+  }
+
+  it('fails closed when /api/siteverify cannot be reached: no token, step 5 fail', async () => {
+    const s = await runStep1Only(16, 'throw')
+    expect(s.step1State).toBe('fail')
+    expect(s.combinedVerdict?.pass).toBe(false)
+    expect(s.combinedServer?.ok).toBe(false)
+    expect(s.combinedServer?.token).toBeUndefined()
+    expect(s.pipeline.find((p) => p.stage === 'siteverify')).toMatchObject({ status: 'fail', detail: 'network down' })
+  })
+
+  it('keeps the verified token when /api/siteverify wants the site secret: step 5 skipped', async () => {
+    const s = await runStep1Only(17, 'missing-site-secret')
+    expect(s.step1State).toBe('pass')
+    expect(s.combinedVerdict?.pass).toBe(true)
+    expect(s.combinedServer?.ok).toBe(true)
+    expect(s.combinedServer?.token).toBeTruthy()
+    expect(s.pipeline.find((p) => p.stage === 'siteverify')).toMatchObject({
+      status: 'skipped',
+      detail: 'site secret required — check on your server',
+    })
   })
 })
 
@@ -802,7 +1119,7 @@ describe('StrongFlow, step2 mode', { timeout: 40_000 }, () => {
   })
 })
 
-describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
+describe('StrongFlow, both mode & cancellation', { timeout: 120_000 }, () => {
   it('runs Step 1 -> awaiting-step2 -> continueToStep2(hwDevice) -> combined PASS with merged net entries', async () => {
     seedRandomness(7)
     const server = stubServer()
@@ -860,10 +1177,19 @@ describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
     expect(s.combinedVerdict?.pass).toBe(true)
     expect(s.combinedServer?.ok).toBe(true)
     expect(s.error).toBeNull()
-    // 3 challenges + 3 verifies (Step 1 camera + Step 1 phone + Step 2 hardware)
+    // 3 challenges + 5 verifies (Step 1 camera + phone + composite, Step 2 hardware, final composite)
     expect(server.challengeUrls).toHaveLength(3)
-    expect(server.posts).toHaveLength(3)
-    expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify')).toHaveLength(3)
+    expect(server.posts).toHaveLength(5)
+    const composites = server.posts.filter((p) => p.body.composite === true)
+    expect(composites).toHaveLength(2)
+    expect(composites[0].body.step2).toBeUndefined()
+    expect(composites[1].body).toMatchObject({ level: 'strong', composite: true })
+    expect(composites[1].body.step1Phone).toBeDefined()
+    expect(composites[1].body.step1Camera).toBeDefined()
+    expect(composites[1].body.step2).toBeDefined()
+    expect(s.combinedServer?.token).toBe(`tok-${server.posts.lastIndexOf(composites[1]) + 1}`)
+    expect(s.pipeline.find((p) => p.stage === 'siteverify')).toMatchObject({ status: 'done', detail: 'valid token, verdict: human' })
+    expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify')).toHaveLength(5)
     expect(s.net.filter((n) => n.direction === 'received' && n.what === '/api/challenge')).toHaveLength(3)
   })
 
@@ -906,7 +1232,9 @@ describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
     expect(s.step2State).toBe('skipped')
     expect(s.step2).toBeNull()
     expect(s.combinedVerdict?.pass).toBe(false)
-    expect(s.combinedServer?.ok).toBe(false)
+    // The servers accepted what was sent ("No body detected", not "Rejected by the server"), and no token is shown
+    expect(s.combinedServer?.ok).toBe(true)
+    expect(s.combinedServer?.token).toBeUndefined()
   })
 
   it('stop() cancels cleanly mid-run without lingering timers or late callbacks', async () => {
@@ -942,7 +1270,7 @@ describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
 
     try {
       const p = flow.start()
-      await runUntil(() => flow.snapshot.phone.status === 'running' && flow.snapshot.session.phase === 'running', 10_000)
+      await runUntil(() => flow.snapshot.phone.status === 'running' && flow.snapshot.session.phase === 'running', 30_000)
       flow.stop()
       stoppedAt = true
       await p
@@ -982,7 +1310,7 @@ describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
 
     try {
       const p = flow.start()
-      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 70_000)
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 100_000)
       await p
     } finally {
       stopPulse()
@@ -995,5 +1323,44 @@ describe('StrongFlow, both mode & cancellation', { timeout: 60_000 }, () => {
     expect(s.phone.status).toBe('error')
     expect(s.phone.server?.error).toContain('did not send a verdict')
     expect(s.combinedVerdict?.pass).toBe(false)
+  })
+
+  it('passes Step 1 with camera pulse disabled (pulseSource: face), reporting cardio: na and unpenalized score', async () => {
+    seedRandomness(12)
+    const server = stubServer()
+    const { face, act, tracker } = makeTracker(12)
+    const phoneDevice = fakePhoneDevice({ pass: true, score: 90, verdictDelayMs: 6_000 })
+
+    const flow = new StrongFlow({
+      mode: 'step1',
+      contestant: 'human',
+      pulseSource: 'face',
+      video: {} as HTMLVideoElement,
+      tracker,
+      phoneSeries: null,
+      phoneDevice,
+      hwDevice: null,
+      forge: false,
+      replay: null,
+      onChange: (s) => act(s.session, performance.now(), face),
+    })
+
+    try {
+      const p = flow.start()
+      await runUntil(() => flow.snapshot.phase === 'done' || flow.snapshot.phase === 'error', 30_000)
+      await p
+    } finally {
+      await phoneDevice.close()
+    }
+
+    const s = flow.snapshot
+    expect(s.phase).toBe('done')
+    expect(s.step1State).toBe('pass')
+    expect(s.session.pulse).toBeNull()
+    expect(s.combinedVerdict?.pass).toBe(true)
+    expect(s.combinedVerdict?.score).toBe(95) // avg of camera 100 and phone 90
+    expect(s.combinedVerdict?.axes).toMatchObject({ cardio: 'na', reflex: 'pass', physical: 'pass', stimulusLocked: true })
+    const compositePost = server.posts.find((p) => p.body.composite === true)
+    expect((compositePost?.body.step1Camera as { evidence?: { pulseMeasured?: boolean } })?.evidence?.pulseMeasured).toBe(false)
   })
 })

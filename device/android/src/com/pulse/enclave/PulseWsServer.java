@@ -50,6 +50,8 @@ public class PulseWsServer {
     private final AtomicBoolean checkInFlight = new AtomicBoolean(false);
 
     private volatile boolean running = false;
+    /** False while the host app is paused: Android suppresses vibrator/sensors for background apps. */
+    private volatile boolean foreground = true;
     private volatile int boundPort = -1;
     private ServerSocket serverSocket;
     private Thread acceptThread;
@@ -118,6 +120,10 @@ public class PulseWsServer {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    public void setForeground(boolean value) {
+        this.foreground = value;
     }
 
     public int getBoundPort() {
@@ -562,6 +568,11 @@ public class PulseWsServer {
                 return;
             }
 
+            if (!foreground) {
+                sendText("{\"type\":\"error\",\"reason\":\"app-not-foreground\"}");
+                return;
+            }
+
             if (!checkInFlight.compareAndSet(false, true)) {
                 sendText("{\"type\":\"error\",\"reason\":\"busy\"}");
                 return;
@@ -586,9 +597,7 @@ public class PulseWsServer {
 
                     @Override
                     public void onSample(long deviceMs, float pulse, float motionDps) {
-                        if (!closed.get()) {
-                            sendText(buildSampleJson(deviceMs, pulse, motionDps));
-                        }
+                        // Intentionally a no-op on the wire: 0 bytes of raw sensor data leave this phone.
                     }
 
                     @Override
@@ -747,15 +756,6 @@ public class PulseWsServer {
                 + "\"ir\":false,"
                 + "\"leds\":false,"
                 + "\"sim\":false"
-                + "}";
-    }
-
-    private static String buildSampleJson(long deviceMs, float pulse, float motionDps) {
-        return "{"
-                + "\"type\":\"s\","
-                + "\"t\":" + deviceMs + ","
-                + "\"p\":" + jsonFloat(pulse) + ","
-                + "\"m\":" + jsonFloat(motionDps)
                 + "}";
     }
 

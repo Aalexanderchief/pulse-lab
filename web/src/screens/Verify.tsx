@@ -19,6 +19,7 @@ import {
 } from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
 import { DEFAULT_SIM_CAPS, type DeviceHello, type SimCaps, type SimProfile } from '../sensors/device-types'
+import { lockExposure, unlockExposure } from '../sensors/exposure'
 import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
 import { Series } from '../sensors/series'
@@ -26,7 +27,7 @@ import { CheckSession, IDLE, isAndroidEnclave, type Contestant, type Level, type
 import { StrongFlow, initialStrongFlow, type StrongFlowSnapshot, type StrongMode, type StrongStepState } from '../session/strong-flow'
 import { CONFIG, LEVEL_STIMULI } from '../signal/config'
 import { analysePulse, type PulseReading } from '../signal/peaks'
-import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
+import { TASK_NAME, TASK_TEXT, type TaskKind, type TaskResult } from '../signal/tasks'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
 
@@ -40,6 +41,7 @@ const RESULT_HOLD_MS = 1_500
 const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
 
 const STRONG_MODE_KEY = 'pulse-strong-mode'
+const EPILEPSY_ACK_KEY = 'pulse-epilepsy-ack'
 const STRONG_MODES: { mode: StrongMode; name: string; note: string }[] = [
   { mode: 'both', name: 'Both steps', note: 'Step 1 (phone + camera), then Step 2 (ESP32 + Pi)' },
   { mode: 'step1', name: 'Step 1 only', note: 'Phone + camera' },
@@ -67,9 +69,14 @@ function initialStrongMode(wanted: string | null): StrongMode {
 /** The Strong check's screen state: the live step's check, with the flow's own verdict, errors and network audit laid over it. */
 function strongView(held: Snapshot, flow: StrongFlowSnapshot, holding: boolean): Snapshot {
   let s = held
-  if (!holding && flow.phase === 'awaiting-step2') s = { ...s, verdict: null, server: null }
-  else if (!holding && flow.phase === 'done') s = { ...s, phase: 'done', verdict: flow.combinedVerdict ?? s.verdict, server: flow.combinedServer ?? s.server }
-  else if (flow.phase === 'error') s = { ...s, phase: 'error', message: flow.error ?? flow.message }
+  if (flow.phase === 'step1' || flow.phase === 'step2') {
+    // One half of a step can be done while the rest (the phone, the composite check) is still running:
+    // no verdict, no ending, until the flow itself has the combined answer.
+    if (s.phase === 'done') s = { ...s, phase: 'deciding', message: flow.message || 'Checking the answer', verdict: null, server: null }
+  } else if (!holding && flow.phase === 'awaiting-step2') s = { ...s, axes: flow.step1?.axes ?? s.axes, verdict: null, server: null }
+  else if (!holding && flow.phase === 'done') {
+    s = { ...s, phase: 'done', axes: flow.combinedVerdict?.axes ?? s.axes, verdict: flow.combinedVerdict ?? s.verdict, server: flow.combinedServer ?? s.server }
+  } else if (flow.phase === 'error') s = { ...s, phase: 'error', message: flow.error ?? flow.message }
   // What left this device, across both steps.
   return { ...s, net: flow.net, pipeline: flow.pipeline }
 }
@@ -214,12 +221,22 @@ export function Verify() {
   const [hasFake, setHasFake] = useState(false)
   const [hasReplayVideo, setHasReplayVideo] = useState(false)
   const [snap, setS] = useState<Snapshot>(IDLE)
+  // Step 1's camera check (face instructions, pupil curves), kept for the evidence once Step 2's check replaces it on screen.
+  const [step1Cam, setStep1Cam] = useState<Snapshot | null>(null)
   const [recording, setRecording] = useState<Blob | null>(null)
   const [face, setFace] = useState<{
     state: FaceState
     ready: boolean
     close: boolean
   }>({ state: 'none', ready: false, close: false })
+  const [epilepsyAck, setEpilepsyAck] = useState(() => {
+    try {
+      return sessionStorage.getItem(EPILEPSY_ACK_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const [pendingStart, setPendingStart] = useState<'start' | 'step2' | null>(null)
 
   const video = useRef<HTMLVideoElement>(null)
   const stream = useRef<MediaStream | null>(null)
@@ -230,6 +247,30 @@ export function Verify() {
   const phoneHost = useRef<PhoneHost | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const mounted = useRef(true)
+  const exposureTrack = useRef<MediaStreamTrack | null>(null)
+  // Each start (or continue) takes a number; one that finds a newer number after waiting for the lock gives way.
+  const launchId = useRef(0)
+
+  // A bright flash must not make the camera re-adjust its brightness (that can look like a smaller pupil):
+  // hold its exposure while a check runs on this laptop's camera, and give it back when the check ends.
+  const holdExposure = useCallback(async (launch: number) => {
+    const track = stream.current?.getVideoTracks()[0]
+    if (!track || track.readyState !== 'live') return
+    const status = await lockExposure(track, video.current)
+    if (status.state !== 'locked') return
+    if (mounted.current && launch === launchId.current) {
+      // Only a lock that took is remembered, so only that is ever given back.
+      exposureTrack.current = track
+    } else if (!exposureTrack.current && track.readyState === 'live') {
+      // Superseded or left behind while the camera was being held, and nobody else holds it: let it go.
+      void unlockExposure(track)
+    }
+  }, [])
+  const releaseExposure = useCallback(() => {
+    const track = exposureTrack.current
+    exposureTrack.current = null
+    if (track && track.readyState === 'live') void unlockExposure(track)
+  }, [])
 
   // When a check ends, the screen stays as it was for a moment before the result (and, for a human,
   // the ending) takes it over, so the last flash is not cut short.
@@ -255,6 +296,28 @@ export function Verify() {
   const stage: 1 | 2 =
     strongMode === 'step2' || flow.phase === 'step2' || flow.phase === 'awaiting-step2' || (flow.phase === 'done' && strongMode === 'both' && !!flow.step2) ? 2 : 1
   const hwSeesFace = strong && stage === 2 && !!hwDevice?.hello.camera
+
+  // Both steps done: Step 1's camera evidence (face instructions, pupil curves) stays beside Step 2's, not replaced by it.
+  const step1Evidence = strong && strongMode === 'both' && stage === 2 && s.phase === 'done' ? step1Cam : null
+  const evTasks: { task: TaskResult; from: 1 | 2 }[] = [
+    ...(step1Evidence?.tasks ?? []).map((task) => ({ task, from: 1 as const })),
+    ...s.tasks.map((task) => ({ task, from: stage })),
+  ]
+  const evStimuli: { e: StimulusEvidence; from: 1 | 2 }[] = [
+    ...(step1Evidence?.stimuli ?? []).map((e) => ({ e, from: 1 as const })),
+    ...s.stimuli.map((e) => ({ e, from: stage })),
+  ]
+  // How many flashes this stage gives: Step 1's camera runs the quick check's, not the Strong device's.
+  const expectedStimuli = strong && stage === 1 ? CONFIG.quickFlashCount : LEVEL_STIMULI[level]
+  // One ratio over the flashes that are listed: the camera's own reactions in Step 1 plus the device's in Step 2.
+  const reactionTotals = step1Evidence
+    ? {
+        total: evStimuli.length,
+        reacted: Math.min(evStimuli.length, step1Evidence.stimuli.filter(reacted).length + (s.deviceVerdict ? s.deviceVerdict.reactions : s.stimuli.filter(reacted).length)),
+      }
+    : undefined
+  // The phone's signed verdict stands for Step 1; Step 2's device is the session's own.
+  const signedVerdict = s.deviceVerdict ?? (strong && strongMode !== 'step2' ? flow.phone.verdict : null)
 
   // Between checks the device keeps streaming: show whether its pulse sensor reads a heartbeat right
   // now, so a check is not started while the finger's pulse has faded. A hint only; it blocks nothing.
@@ -302,8 +365,11 @@ export function Verify() {
     if (!el) return
     let cancelled = false
     const stopCamera = () => {
+      // Give the exposure back while the track is still live; a stopped track cannot be changed.
+      releaseExposure()
       for (const t of stream.current?.getTracks() ?? []) t.stop()
       stream.current = null
+      exposureTrack.current = null
     }
     if (contestant === 'human') {
       setCameraError('')
@@ -345,7 +411,7 @@ export function Verify() {
       cancelled = true
       stopCamera()
     }
-  }, [contestant, cameraId, hasReplayVideo])
+  }, [contestant, cameraId, hasReplayVideo, releaseExposure])
 
   // Pair a phone when it is chosen as the pulse sensor.
   useEffect(() => {
@@ -381,10 +447,11 @@ export function Verify() {
       mounted.current = false
       session.current?.stop()
       flowRun.current?.stop()
+      releaseExposure()
       void phoneRef.current?.close()
       void hwRef.current?.close()
     }
-  }, [])
+  }, [releaseExposure])
 
   // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
   // The Step 1 camera is always this laptop's; Step 2 may use the board's own.
@@ -435,10 +502,13 @@ export function Verify() {
 
   const start = useCallback(async () => {
     if (!video.current) return
+    launchId.current++
     session.current?.stop()
     flowRun.current?.stop()
+    releaseExposure()
     tracker.current ??= new FaceTracker()
     setRecording(null)
+    setStep1Cam(null)
 
     // Keep the picture of a human run, so it can become the replay attacker.
     recorder.current = null
@@ -452,8 +522,12 @@ export function Verify() {
     }
     const finished = (phase: string) => {
       if ((phase === 'done' || phase === 'error') && recorder.current?.state === 'recording') recorder.current.stop()
+      // The camera adjusts itself again between checks (and while the flow waits for the Step 2 board).
+      if (phase === 'done' || phase === 'error' || phase === 'awaiting-step2') releaseExposure()
     }
 
+    // Lock exposure only after .lights-down has been active for ~1.8 s so the camera adjusts to the dark
+    // screen first (locking on the bright white page makes the dark check pitch-black).
     const source: PulseSourceKind = contestant !== 'human' ? (contestant === 'replay' && replay ? replay.source : 'face') : pulseSource
 
     if (level === 'strong') {
@@ -473,6 +547,7 @@ export function Verify() {
         ctx,
         onChange: (snapshot) => {
           setFlow(snapshot)
+          if (snapshot.step1) setStep1Cam(run.step1Camera)
           finished(snapshot.phase)
         },
       })
@@ -501,16 +576,59 @@ export function Verify() {
     })
     session.current = run
     await run.start()
-  }, [contestant, phoneDevice, hwDevice, forge, level, pulseSource, replay, siteKey, ctx, strongMode])
+  }, [contestant, phoneDevice, hwDevice, forge, level, pulseSource, replay, siteKey, ctx, strongMode, releaseExposure])
 
   // Step 1 passed: carry on with the ESP32 / Pi.
-  const continueToStep2 = () => void flowRun.current?.continueToStep2(hwDevice)
+  const continueToStep2 = () => {
+    launchId.current++
+    void flowRun.current?.continueToStep2(hwDevice)
+  }
+
+  // Always show a photosensitivity / epilepsy warning confirmation before the first flashing check in this session.
+  const requestStart = (kind: 'start' | 'step2') => {
+    if (!epilepsyAck) {
+      setPendingStart(kind)
+      return
+    }
+    if (kind === 'step2') continueToStep2()
+    else void start()
+  }
+
+  const confirmEpilepsy = () => {
+    const action = pendingStart
+    setEpilepsyAck(true)
+    setPendingStart(null)
+    try {
+      sessionStorage.setItem(EPILEPSY_ACK_KEY, '1')
+    } catch {
+      // Storage blocked: acceptance still holds for this page view.
+    }
+    if (action === 'step2') continueToStep2()
+    else if (action === 'start') void start()
+  }
+
+  // Lock camera exposure once the dark check screen has settled (~1.8 s into countdown), and always unlock when idle.
+  useEffect(() => {
+    if (!running || contestant !== 'human' || hwSeesFace) {
+      releaseExposure()
+      return
+    }
+    const launch = launchId.current
+    const timer = window.setTimeout(() => void holdExposure(launch), 1_800)
+    return () => {
+      window.clearTimeout(timer)
+      releaseExposure()
+    }
+  }, [running, contestant, hwSeesFace, holdExposure, releaseExposure])
 
   // The mode is kept for next time, and picking one starts the flow over (the toggle is off while a check runs).
   const chooseMode = (mode: StrongMode) => {
     if (mode === strongMode) return
     flowRun.current?.stop()
     flowRun.current = null
+    launchId.current++
+    releaseExposure()
+    setStep1Cam(null)
     if (recorder.current?.state === 'recording') recorder.current.stop()
     setStrongMode(mode)
     setFlow(initialStrongFlow(mode))
@@ -716,7 +834,16 @@ export function Verify() {
   // Nothing else in the way: the face must be ready before the check can start.
   const faceHint = !blocked && !running && needsFace && !face.ready ? FACE_HINT[face.state] : ''
 
-  const pulseUnmeasured = !!s.deviceVerdict && s.deviceVerdict.axes?.cardio === 'na'
+  const activePulseSource: PulseSourceKind =
+    strong && stage === 2 && hwDevice?.hello.pulse
+      ? 'device'
+      : contestant === 'replay' && replay
+        ? replay.source
+        : contestant === 'human'
+          ? pulseSource
+          : 'face'
+  const pulseDisabled = activePulseSource === 'face' && !CONFIG.cameraPulseEnabled
+  const pulseUnmeasured = pulseDisabled || (!!s.deviceVerdict && s.deviceVerdict.axes?.cardio === 'na')
   // Once the device has decided, its own reading is the one that counts.
   const shownBpm = pulseUnmeasured ? 0 : s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
 
@@ -783,12 +910,18 @@ export function Verify() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [drawer])
+  useEffect(() => {
+    if (!pendingStart) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setPendingStart(null)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pendingStart])
 
   // The room goes dark while the check runs, so the white flash lands hard.
   const lightsDown = s.phase === 'starting' || s.phase === 'running' || s.phase === 'deciding'
   const step = STEP_OF[s.phase]
   // After a check the list of what was seen replaces the live chips and the pulse wave, so it all fits the window.
-  const showEvidence = s.phase === 'done' && (s.stimuli.length > 0 || s.tasks.length > 0)
+  const showEvidence = s.phase === 'done' && (evStimuli.length > 0 || evTasks.length > 0)
   const head = HEAD[s.phase]
   // Read the clock while drawing: a surprise is "watching" until its reaction window closes. The
   // session redraws several times a second while a check runs, so this stays current.
@@ -910,22 +1043,26 @@ export function Verify() {
             <div className="cam-evidence">
               <h2>What the check saw</h2>
               <ol className="evidence">
-                <li className={shownBpm ? 'hit' : pulseUnmeasured ? '' : 'miss'}>
-                  <strong>Pulse</strong>
-                  <span>
-                    {shownBpm ? `${Math.round(shownBpm)} beats per minute` : pulseUnmeasured ? 'not read by this device' : (s.pulse?.reason ?? 'no pulse found')}
-                  </span>
-                </li>
-                {s.tasks.map((t, i) => (
+                {(!pulseDisabled || shownBpm > 0) && (
+                  <li className={shownBpm ? 'hit' : pulseUnmeasured ? '' : 'miss'}>
+                    <strong>Pulse</strong>
+                    <span>
+                      {shownBpm ? `${Math.round(shownBpm)} beats per minute` : pulseUnmeasured ? 'not read by this device' : (s.pulse?.reason ?? 'no pulse found')}
+                    </span>
+                  </li>
+                )}
+                {evTasks.map(({ task: t, from }, i) => (
                   <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
                     <strong>{TASK_NAME[t.kind]}</strong>
                     <span>{t.detail}</span>
-                    {strong && <span>{stage === 2 && hwDevice?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                    {strong && <span>{from === 2 && hwDevice?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                    {step1Evidence && <span className="muted">Step {from}</span>}
                   </li>
                 ))}
-                {s.stimuli.map((e, i) => (
+                {evStimuli.map(({ e, from }, i) => (
                   <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
                     <strong>Surprise flash</strong>
+                    {step1Evidence && <span className="muted">Step {from}</span>}
                     {e.eyesWatched === false && e.blinkMs === null ? (
                       <span>eyes not watched here</span>
                     ) : (
@@ -944,10 +1081,9 @@ export function Verify() {
                         {Math.round(e.flashStrength * 100)}%{e.flashStrength < CONFIG.flashWeakBelow ? ' (too weak)' : ''}
                       </span>
                     )}
-                    {e.pupil?.lit.seen && <span title="The white screen reflected in the curved surface of a living eye">eye reflected the light</span>}
                     {e.deviceMs !== null && (
                       <span>
-                        {strong && stage === 1 ? 'phone' : 'device'} {Math.round(e.deviceMs)} ms
+                        {strong && from === 1 ? 'phone' : 'device'} {Math.round(e.deviceMs)} ms
                       </span>
                     )}
                     {e.heartRateDelta !== null && (
@@ -997,9 +1133,9 @@ export function Verify() {
                 ))}
               </ul>
               {strong && <StrongBreakdown flow={flow} mode={strongMode} phoneId={flow.phone.deviceId ?? phoneDevice?.hello.id ?? null} hwId={hwDevice?.hello.id ?? null} />}
-              {forge && level === 'strong' && s.deviceVerdict && (
+              {forge && level === 'strong' && signedVerdict && (
                 <p className="forge-note">
-                  The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99" with that
+                  The device signed "{signedVerdict.pass ? 'pass' : 'fail'}, score {signedVerdict.score}". The browser sent "pass, score 99" with that
                   signature.
                 </p>
               )}
@@ -1046,45 +1182,49 @@ export function Verify() {
                           : QUICK_INTRO
                       : strong && running && flow.message
                         ? flow.message
-                        : head.sub}
+                        : s.phase === 'deciding' && pulseDisabled
+                          ? 'Weighing your moves and your reflexes.'
+                          : head.sub}
               </p>
             </div>
           )}
 
-          <div className={`pulse ${showEvidence ? 'pulse-compact' : ''}`}>
-            <div className="pulse-head">
-              <span className="label">{pulseLabel}</span>
-              <span className={`pulse-state ${s.pulse?.present || shownBpm ? 'on' : ''}`}>
-                <span className="chip-dot" aria-hidden="true" />
-                {s.pulse?.present || shownBpm ? 'Reading' : running ? 'Waiting for a beat' : 'Ready'}
-              </span>
+          {!pulseDisabled && (
+            <div className={`pulse ${showEvidence ? 'pulse-compact' : ''}`}>
+              <div className="pulse-head">
+                <span className="label">{pulseLabel}</span>
+                <span className={`pulse-state ${s.pulse?.present || shownBpm ? 'on' : ''}`}>
+                  <span className="chip-dot" aria-hidden="true" />
+                  {s.pulse?.present || shownBpm ? 'Reading' : running ? 'Waiting for a beat' : 'Ready'}
+                </span>
+              </div>
+              <div className="bpm-row">
+                <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>
+                  {shownBpm ? Math.round(shownBpm) : '--'}
+                  {shownBpm > 0 && <span className="bpm-heart" style={{ animationDuration: `${60 / shownBpm}s` }} aria-hidden="true" />}
+                </span>
+                <span className="bpm-unit">
+                  beats per
+                  <br />
+                  minute
+                </span>
+              </div>
+              {!showEvidence && <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />}
+              <p className="caption">
+                {pulseUnmeasured
+                  ? 'This device does not read a pulse'
+                  : s.deviceVerdict
+                  ? s.deviceVerdict.bpm
+                    ? 'Pulse read and signed by the device'
+                    : 'The device found no pulse'
+                  : s.pulse?.present
+                    ? 'Pulse found'
+                    : s.phase === 'idle'
+                      ? 'Your pulse will appear here'
+                      : (s.pulse?.reason ?? 'Reading')}
+              </p>
             </div>
-            <div className="bpm-row">
-              <span className={`bpm ${shownBpm ? 'bpm-on' : ''}`}>
-                {shownBpm ? Math.round(shownBpm) : '--'}
-                {shownBpm > 0 && <span className="bpm-heart" style={{ animationDuration: `${60 / shownBpm}s` }} aria-hidden="true" />}
-              </span>
-              <span className="bpm-unit">
-                beats per
-                <br />
-                minute
-              </span>
-            </div>
-            {!showEvidence && <Wave values={s.pulse?.wave ?? []} alive={!!s.pulse?.present} />}
-            <p className="caption">
-              {pulseUnmeasured
-                ? 'This device does not read a pulse'
-                : s.deviceVerdict
-                ? s.deviceVerdict.bpm
-                  ? 'Pulse read and signed by the device'
-                  : 'The device found no pulse'
-                : s.pulse?.present
-                  ? 'Pulse found'
-                  : s.phase === 'idle'
-                    ? 'Your pulse will appear here'
-                    : (s.pulse?.reason ?? 'Reading')}
-            </p>
-          </div>
+          )}
 
           {!showEvidence && (
             <ol className="checks" aria-label="Checks">
@@ -1104,7 +1244,7 @@ export function Verify() {
               })}
               {Array.from(
                 {
-                  length: Math.max(s.stimuli.length, LEVEL_STIMULI[level]),
+                  length: Math.max(s.stimuli.length, expectedStimuli),
                 },
                 (_, i) => {
                   const e = s.stimuli[i]
@@ -1123,6 +1263,15 @@ export function Verify() {
           )}
 
           <div className="actions">
+            {!running && (
+              <div className="epilepsy-banner" role="note" aria-label="Photosensitivity and epilepsy warning">
+                <WarningIcon />
+                <p>
+                  <strong>Photosensitivity &amp; epilepsy warning:</strong> This check darkens the screen and triggers sudden bright white flashes. Do not
+                  continue if you have photosensitive epilepsy or sensitivity to flashing light.
+                </p>
+              </div>
+            )}
             {running ? (
               <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(s.progress * 100)}>
                 <span style={{ width: `${s.progress * 100}%` }} />
@@ -1130,7 +1279,7 @@ export function Verify() {
             ) : awaiting ? (
               <>
                 {hwDevice ? (
-                  <button className="primary big" disabled={!!faceHint || (needsFace && !!cameraError)} onClick={continueToStep2}>
+                  <button className="primary big" disabled={!!faceHint || (needsFace && !!cameraError)} onClick={() => requestStart('step2')}>
                     Continue to Step 2 (ESP32 + Pi)
                   </button>
                 ) : (
@@ -1141,7 +1290,7 @@ export function Verify() {
                 )}
               </>
             ) : (
-              <button className="primary big" disabled={!!blocked || !!faceHint} onClick={() => void start()}>
+              <button className="primary big" disabled={!!blocked || !!faceHint} onClick={() => requestStart('start')}>
                 {s.phase === 'done' || s.phase === 'error' ? 'Run again' : strong ? STRONG_START[strongMode] : 'Start the check'}
               </button>
             )}
@@ -1173,10 +1322,13 @@ export function Verify() {
       <div className="foot-panels">
         <AxesPanel
           level={level}
-          axes={s.axes ?? s.verdict?.axes ?? null}
+          axes={s.verdict?.axes ?? s.axes ?? null}
           pulse={s.pulse}
-          stimuli={s.stimuli}
+          stimuli={step1Evidence ? evStimuli.map((x) => x.e) : s.stimuli}
           deviceVerdict={s.deviceVerdict}
+          expectedStimuli={expectedStimuli}
+          reactionTotals={reactionTotals}
+          pulseDisabled={pulseDisabled}
           physicalSensors={
             strong
               ? [
@@ -1187,7 +1339,7 @@ export function Verify() {
               : []
           }
         />
-        <DataPanel s={s} />
+        <DataPanel s={s} deviceId={signedVerdict?.deviceId ?? (strong && strongMode !== 'step2' ? (flow.phone.deviceId ?? undefined) : undefined)} />
       </div>
 
       <div className={`scrim ${drawer ? 'open' : ''}`} onClick={() => setDrawer(false)} aria-hidden="true" />
@@ -1229,7 +1381,7 @@ export function Verify() {
         <label className="field">
           Pulse from
           <select value={pulseSource} disabled={running || contestant !== 'human'} onChange={(e) => setPulseSource(e.target.value as PulseSourceKind)}>
-            <option value="face">The face, through this camera</option>
+            <option value="face">{CONFIG.cameraPulseEnabled ? 'The face, through this camera' : 'The face, through this camera (disabled)'}</option>
             <option value="phone">A fingertip on a phone camera</option>
           </select>
         </label>
@@ -1415,6 +1567,38 @@ export function Verify() {
           </button>
         </div>
       </aside>
+
+      {pendingStart && (
+        <div className="modal-backdrop" onClick={() => setPendingStart(null)}>
+          <div
+            className="modal-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="epilepsy-modal-title"
+            aria-describedby="epilepsy-modal-desc"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <span className="modal-icon" aria-hidden="true">
+                <WarningIcon />
+              </span>
+              <h2 id="epilepsy-modal-title">Photosensitivity &amp; epilepsy warning</h2>
+            </div>
+            <p id="epilepsy-modal-desc">
+              This check darkens the screen and triggers sudden, full-screen bright white flashes to measure involuntary eye reflexes. If you or anyone watching
+              the screen has photosensitive epilepsy or a history of seizures triggered by flashing lights, please stop and do not run this test.
+            </p>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setPendingStart(null)}>
+                Cancel
+              </button>
+              <button type="button" className="primary" onClick={confirmEpilepsy}>
+                I understand, start the check
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -1448,7 +1632,7 @@ const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
 const FAST_INTRO =
   'Face the camera and look at the dot under it. One surprise flash, a few seconds in, and only your reflex is judged. About 5 seconds. For low-risk pages.'
 const QUICK_INTRO =
-  'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
+  'Face the camera in even light. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
 const STRONG_INTRO: Record<StrongMode, string> = {
   both: 'Two steps. First the camera and the Android phone in your hand, then the ESP32 + Pi. Each signs its own verdict; nothing you show the camera leaves this device.',
   step1:
@@ -1503,6 +1687,7 @@ function PhoneChip({ phone, device, live }: { phone: StrongFlowSnapshot['phone']
   const id = phone.deviceId ?? device?.hello.id
   if (phone.status === 'pass') return <span className="chip chip-ok">Phone signed ✓</span>
   if (phone.status === 'fail' || phone.status === 'error') return <span className="chip chip-warn">Phone failed</span>
+  if (live && phone.status === 'starting' && phone.buzzIndex === 0) return <span className="chip chip-ok">Phone · waiting for face tasks</span>
   if (live && (phone.status === 'running' || phone.status === 'starting' || phone.status === 'verifying')) {
     const n = Math.min(Math.max(phone.buzzIndex, 1), phone.buzzTotal)
     return <span className="chip chip-ok">{phone.status === 'verifying' ? 'Phone · verifying' : `Phone · pulse ${n}/${phone.buzzTotal}`}</span>
@@ -1562,20 +1747,41 @@ function pupilText(e: StimulusEvidence): string {
   return after.drop! > 0 ? `pupil only ${pct(after.drop!)} smaller` : 'pupil did not shrink'
 }
 
+/** A gap between two camera frames longer than this is a blink or a lost frame: the line breaks there instead of bridging it. */
+const CURVE_GAP_MS = 160
+
 /** The pupil's size around one flash: the white band is the flash, the line its size before. */
 function PupilCurve({ evidence }: { evidence: StimulusEvidence }) {
   const W = 220
   const H = 44
   const from = -500
   const to = CONFIG.flashMs + CONFIG.pupilLateToMs
+  const curve = evidence.pupilCurve ?? []
   const x = (d: number) => ((d - from) / (to - from)) * W
-  const y = (v: number) => Math.min(H, Math.max(0, ((1.08 - v) / 0.28) * H)) // 108% at the top, 80% at the bottom
-  const points = (evidence.pupilCurve ?? []).map(([d, v]) => `${x(d).toFixed(1)},${y(v).toFixed(1)}`).join(' ')
+  // Scaled to what was measured (never less than 80% to 108%), so a spike or a deep drop is drawn, not clipped flat.
+  const values = curve.map(([, v]) => v).filter(Number.isFinite)
+  const lo = Math.min(0.8, ...values.map((v) => v - 0.03))
+  const hi = Math.max(1.08, ...values.map((v) => v + 0.03))
+  const y = (v: number) => ((hi - v) / (hi - lo)) * H
+  // Frames with no gap over CURVE_GAP_MS between them are one stretch of line.
+  const segments: [number, number][][] = []
+  for (const point of curve) {
+    const last = segments[segments.length - 1]
+    if (last && point[0] - last[last.length - 1][0] <= CURVE_GAP_MS) last.push(point)
+    else segments.push([point])
+  }
+  const lineClass = pupilReacted(evidence) ? 'pupil-curve-line hit' : 'pupil-curve-line'
   return (
     <svg className="pupil-curve" viewBox={`0 0 ${W} ${H}`} width={W} height={H} preserveAspectRatio="none" role="img" aria-label="Pupil size around the flash">
       <rect className="pupil-curve-flash" x={x(0)} y={0} width={x(CONFIG.flashMs) - x(0)} height={H} />
       <line className="pupil-curve-base" x1={0} x2={W} y1={y(1)} y2={y(1)} />
-      <polyline className={pupilReacted(evidence) ? 'pupil-curve-line hit' : 'pupil-curve-line'} points={points} />
+      {segments.map((seg, i) =>
+        seg.length > 1 ? (
+          <polyline key={i} className={lineClass} points={seg.map(([d, v]) => `${x(d).toFixed(1)},${y(v).toFixed(1)}`).join(' ')} />
+        ) : (
+          <circle key={i} className={lineClass} cx={x(seg[0][0])} cy={y(seg[0][1])} r={1.2} />
+        ),
+      )}
     </svg>
   )
 }
@@ -1647,6 +1853,16 @@ function SlidersIcon() {
       <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
       <circle cx="16" cy="7" r="2" />
       <circle cx="10" cy="17" r="2" />
+    </svg>
+  )
+}
+
+function WarningIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+      <path d="M12 9v4" />
+      <path d="M12 17h.01" />
     </svg>
   )
 }

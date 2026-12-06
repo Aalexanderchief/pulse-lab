@@ -3,7 +3,7 @@
 //   - time: vitest fake timers drive setTimeout/setInterval and performance.now; requestAnimationFrame
 //     is a 16 ms timer on that same clock, so the session's loop runs at about 60 frames a second.
 //   - the server: fetch answers /api/challenge and /api/verify, and keeps every body sent.
-//   - sound: a do-nothing AudioContext that counts beeps.
+//   - sound: a do-nothing AudioContext that counts beeps (the flashes are silent: there should be none).
 //   - the face: a scripted face (ScriptedFace) read through a fake FaceTracker. A "behaviour" watches
 //     every snapshot the session emits and schedules the face's moves, as a person in front of the
 //     screen would (or, for the attacker, ignores the screen).
@@ -391,7 +391,7 @@ describe('CheckSession, quick level', () => {
     }
     // Both flashes got a reaction, so no third one.
     expect(s.stimuli).toHaveLength(CONFIG.quickFlashCount)
-    expect(r.beeps).toBe(CONFIG.quickFlashCount)
+    expect(r.beeps).toBe(0) // the flash is silent
     for (const e of s.stimuli) {
       expect(e.blinkMs).toBeGreaterThanOrEqual(190)
       expect(e.blinkMs).toBeLessThanOrEqual(230)
@@ -464,7 +464,7 @@ describe('CheckSession, quick level', () => {
     expect(r.final.verdict?.pass).toBe(false)
     // No reaction to either flash: one more chance, never more.
     expect(r.final.stimuli).toHaveLength(CONFIG.quickFlashMax)
-    expect(r.beeps).toBe(CONFIG.quickFlashMax)
+    expect(r.beeps).toBe(0)
     const extra = r.final.stimuli[2].atMs - r.final.stimuli[1].atMs
     expect(extra).toBeGreaterThanOrEqual(Math.max(CONFIG.stimulusGapMinMs, REACTION_WINDOW_MS) - 2 * FRAME_MS)
     expect(extra).toBeLessThanOrEqual(CONFIG.stimulusGapMaxMs + 2 * FRAME_MS)
@@ -588,6 +588,22 @@ describe('CheckSession, quick level', () => {
     expect(Math.min(...lengths)).toBeGreaterThanOrEqual(17_500)
     expect(Math.max(...lengths)).toBeLessThanOrEqual(21_200)
   })
+
+  it('disables camera pulse (face source) and passes on face instructions + eye reflex without pulse score penalty', async () => {
+    expect(CONFIG.cameraPulseEnabled).toBe(false)
+    const r = await runCheck({ seed: 2, pulseSource: 'face', phoneSeries: null })
+    const s = r.final
+    expect(s.phase).toBe('done')
+    expect(s.pulse).toBeNull()
+    expect(s.verdict?.pass, s.verdict?.reasons.join('; ')).toBe(true)
+    expect(s.verdict?.score).toBe(100)
+    expect(s.verdict?.axes.cardio).toBe('na')
+    expect(s.verdict?.axes.reflex).toBe('pass')
+    expect(s.verdict?.reasons.some((reason) => /no pulse/i.test(reason))).toBe(false)
+    const ev = r.posts[0].body.evidence as Evidence
+    expect(ev.pulseMeasured).toBe(false)
+    expect(quickDecision(ev)).toMatchObject({ pass: true, score: 100 })
+  })
 })
 
 // Real time passes too (the device signs with Web Crypto), and the countdown adds three seconds.
@@ -604,7 +620,7 @@ describe('CheckSession, strong level with the simulated device', { timeout: 40_0
     expect(s.phase, s.message).toBe('done')
     expect(s.deviceVerdict).not.toBeNull()
     expect(s.stimuli).toHaveLength(CONFIG.stimulusCount)
-    expect(r.beeps).toBe(CONFIG.stimulusCount)
+    expect(r.beeps).toBe(0)
     expect(s.tasks).toHaveLength(CONFIG.taskCount)
     expect(s.tasks.every((t) => t.done)).toBe(true)
     expect(s.verdict?.pass).toBe(true)
