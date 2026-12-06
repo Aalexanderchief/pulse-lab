@@ -199,9 +199,12 @@ export class CheckSession {
     return this.o.level === 'strong' && !!this.o.device && isAndroidEnclave(this.o.device.hello)
   }
 
-  /** The laptop's face tracker matters, unless the device sees the face itself or the phone does the check. */
+  /**
+   * The laptop's face tracker runs unless the device sees the face itself. With the phone it is extra:
+   * the screen still flashes, so it reads blinks and pupils (shown, not signed), and never stops the check.
+   */
   private get usesTracker(): boolean {
-    return !this.deviceSeesFace && !this.onPhone
+    return !this.deviceSeesFace
   }
 
   /** Must be called from a click, so the browser lets the page make sound. */
@@ -234,7 +237,7 @@ export class CheckSession {
       // When the device gives the tasks, the browser plans none and only shows what the device sends.
       // The fast level is one flash and nothing else; the phone gives its own prompts.
       // A device that sees the face but gives no tasks leaves the laptop nothing to judge them with.
-      if (!this.deviceGivesTasks && this.o.level !== 'fast' && this.usesTracker) this.planTasks()
+      if (!this.deviceGivesTasks && this.o.level !== 'fast' && this.usesTracker && !this.onPhone) this.planTasks()
       const taskTotal = this.deviceGivesTasks ? CONFIG.taskCount : this.taskPlan.length
       this.step('sensors', 'active', this.o.level === 'strong' ? 'the device is measuring' : 'camera and pulse, analysed here')
       if (this.o.level === 'strong') this.startDevice()
@@ -437,7 +440,7 @@ export class CheckSession {
         if (frame.found !== this.s.faceFound) this.set({ faceFound: frame.found })
         // The check needs the face the whole time: a face that leaves for long stops it.
         if (frame.found) this.lastFaceAt = now
-        else if (now - this.lastFaceAt > CONFIG.faceLostMaxMs && !this.deviceSeesFace) {
+        else if (now - this.lastFaceAt > CONFIG.faceLostMaxMs && !this.deviceSeesFace && !this.onPhone) {
           this.fail(new Error('Your face left the camera, so the check stopped. Keep your face in the oval and run again.'))
           return
         }
@@ -591,6 +594,7 @@ export class CheckSession {
       pupil: pupil.base === null ? null : pupil,
       pupilCurve: pupil.base === null ? [] : this.pupilCurve(st.atMs, pupil.base),
       flashStrength: Number.isFinite(strength) ? strength : null,
+      eyesWatched: f.t.some((t) => t >= st.atMs - 300 && t <= st.atMs + CONFIG.reactionMaxMs),
     }
   }
 

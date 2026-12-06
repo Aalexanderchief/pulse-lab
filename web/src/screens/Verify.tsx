@@ -24,8 +24,8 @@ const REPLAY_VIDEO = '/attackers/replay.webm'
 const REPLAY_DATA = '/attackers/replay.json'
 /** The Android app listens on the phone itself; adb forwards this laptop's port to it over USB. */
 const ANDROID_URL = 'ws://localhost:8765'
-/** How long a passed verdict shows before the ending plays over it. */
-const OUTRO_DELAY_MS = 1_500
+/** How long the check screen stays after the check ends, before its result or the ending. */
+const RESULT_HOLD_MS = 1_500
 const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
 
 const LEVELS: { level: Level; name: string; time: string }[] = [
@@ -148,7 +148,7 @@ export function Verify() {
   const [replay, setReplay] = useState<ReplayData | null>(null)
   const [hasFake, setHasFake] = useState(false)
   const [hasReplayVideo, setHasReplayVideo] = useState(false)
-  const [s, setS] = useState<Snapshot>(IDLE)
+  const [snap, setS] = useState<Snapshot>(IDLE)
   const [recording, setRecording] = useState<Blob | null>(null)
   const [face, setFace] = useState<{
     state: FaceState
@@ -164,6 +164,18 @@ export function Verify() {
   const phoneHost = useRef<PhoneHost | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const mounted = useRef(true)
+
+  // When a check ends, the screen stays as it was for a moment before the result (and, for a human,
+  // the ending) takes it over, so the last flash is not cut short.
+  const [released, setReleased] = useState<Snapshot['verdict']>(null)
+  useEffect(() => {
+    if (snap.phase !== 'done' || !snap.verdict) return
+    const verdict = snap.verdict
+    const wait = window.setTimeout(() => setReleased(verdict), RESULT_HOLD_MS)
+    return () => window.clearTimeout(wait)
+  }, [snap.phase, snap.verdict])
+  const holding = snap.phase === 'done' && !!snap.verdict && snap.verdict !== released
+  const s: Snapshot = holding ? { ...snap, phase: 'deciding', message: 'Checking the answer', verdict: null, server: null } : snap
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
 
@@ -360,16 +372,22 @@ export function Verify() {
     void gone.close()
   }
 
+  const attach = (found: PulseDevice) => {
+    watchForLoss(found, () => dropDevice(found))
+    found.onPreview = setPreview
+    setDeviceError('')
+    setDevice(found)
+  }
+
   const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
     setDeviceError('')
+    if (link === 'android') setAutoPhone(true)
     try {
       const found =
         link === 'android' ? await connectDeviceOverNetwork(ANDROID_URL) : link === 'network' ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
       if (!mounted.current) return void found.close()
       if (link === 'network') localStorage.setItem('pulse-device-url', deviceUrl)
-      watchForLoss(found, () => dropDevice(found))
-      found.onPreview = setPreview
-      setDevice(found)
+      attach(found)
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       setDeviceError(link === 'android' ? `${message} Open the Pulse app on the phone, plug it in by USB, then run: ${ANDROID_FORWARD}` : message)
@@ -377,6 +395,41 @@ export function Verify() {
   }
 
   const useSimulated = () => setDevice(simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks }))
+
+  // Strong check: an Android phone plugged in by USB connects by itself. The dev server forwards its port
+  // (vite.config.ts, androidLink) and says at /__android when one is there. Off once the phone is
+  // disconnected by hand, until "Connect the Android phone" is pressed again.
+  const [autoPhone, setAutoPhone] = useState(true)
+  const attachRef = useRef(attach)
+  useEffect(() => {
+    attachRef.current = attach
+  })
+  useEffect(() => {
+    if (!import.meta.env.DEV || level !== 'strong' || device || running || !autoPhone) return
+    let stopped = false
+    let trying = false
+    const look = async () => {
+      if (trying || stopped) return
+      trying = true
+      try {
+        const link = await fetch('/__android', { cache: 'no-store' })
+        if (!link.ok || !(await link.json()).forwarded || stopped) return
+        const found = await connectDeviceOverNetwork(ANDROID_URL)
+        if (stopped || !mounted.current) return void found.close()
+        attachRef.current(found)
+      } catch {
+        // No phone app answering yet: look again shortly.
+      } finally {
+        trying = false
+      }
+    }
+    void look()
+    const timer = window.setInterval(() => void look(), 2_500)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [level, device, running, autoPhone])
 
   const saveReplay = () => {
     if (!session.current) return
@@ -441,17 +494,10 @@ export function Verify() {
 
   // A check that found a human ends the way the site opened: the mark comes at you, with its own line.
   // It plays once per verdict: the one it last played for is kept.
-  // It waits a moment first, so the verdict is seen before the mark covers it.
+  // It plays as soon as the hold above ends, and the result shows as it fades.
   const [celebrated, setCelebrated] = useState<Snapshot['verdict']>(null)
-  const [celebrateDue, setCelebrateDue] = useState<Snapshot['verdict']>(null)
   const verdict = s.verdict
-  const passed = banner?.tone === 'good'
-  useEffect(() => {
-    if (!passed || !verdict) return
-    const wait = window.setTimeout(() => setCelebrateDue(verdict), OUTRO_DELAY_MS)
-    return () => window.clearTimeout(wait)
-  }, [passed, verdict])
-  const celebrate = passed && verdict === celebrateDue && verdict !== celebrated
+  const celebrate = banner?.tone === 'good' && verdict !== celebrated
   // To see it without a check (no camera or no sensor at hand): Demo controls, or #/verify?outro.
   const outro = params.has('outro')
   const endCelebrate = useCallback(() => {
@@ -522,7 +568,8 @@ export function Verify() {
             <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
           </div>
           <div className="cam-tags">
-            {deviceSeesFace ? null : running || !needsFace ? (
+            {/* With the phone the face is optional: only say so once it is seen. */}
+            {deviceSeesFace && !(onPhone && s.faceFound) ? null : running || !needsFace ? (
               <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
                 <span className="chip-dot" aria-hidden="true" />
                 {s.faceFound ? 'Face found' : 'Looking for a face'}
@@ -572,9 +619,11 @@ export function Verify() {
             <div className="cam-evidence">
               <h2>What the check saw</h2>
               <ol className="evidence">
-                <li className={shownBpm ? 'hit' : 'miss'}>
+                <li className={shownBpm ? 'hit' : pulseUnmeasured ? '' : 'miss'}>
                   <strong>Pulse</strong>
-                  <span>{shownBpm ? `${Math.round(shownBpm)} beats per minute` : (s.pulse?.reason ?? 'no pulse found')}</span>
+                  <span>
+                    {shownBpm ? `${Math.round(shownBpm)} beats per minute` : pulseUnmeasured ? 'not read by this device' : (s.pulse?.reason ?? 'no pulse found')}
+                  </span>
                 </li>
                 {s.tasks.map((t, i) => (
                   <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
@@ -585,9 +634,15 @@ export function Verify() {
                 ))}
                 {s.stimuli.map((e, i) => (
                   <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                    <strong>Surprise flash</strong>
-                    <span>{pupilText(e)}</span>
-                    <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                    <strong>{onPhone ? 'Surprise' : 'Surprise flash'}</strong>
+                    {e.eyesWatched === false && e.blinkMs === null ? (
+                      <span>eyes not watched here</span>
+                    ) : (
+                      <>
+                        <span>{pupilText(e)}</span>
+                        <span>{e.blinkMs !== null ? `blink ${Math.round(e.blinkMs)} ms` : 'no blink'}</span>
+                      </>
+                    )}
                     {e.flashStrength != null && (
                       <span title="How much brighter your face got while the screen was white. A lit room gives about +15% to +25%; much less and the pupils barely react.">
                         flash {e.flashStrength >= 0 ? '+' : ''}
@@ -595,7 +650,7 @@ export function Verify() {
                       </span>
                     )}
                     {e.pupil?.lit.seen && <span title="The white screen reflected in the curved surface of a living eye">eye reflected the light</span>}
-                    {e.deviceMs !== null && <span>device {Math.round(e.deviceMs)} ms</span>}
+                    {e.deviceMs !== null && <span>{onPhone ? 'hand' : 'device'} {Math.round(e.deviceMs)} ms</span>}
                     {e.heartRateDelta !== null && (
                       <span>
                         heart {e.heartRateDelta >= 0 ? '+' : ''}
@@ -864,12 +919,14 @@ export function Verify() {
                 </span>
                 <button
                   disabled={running}
-                  onClick={() =>
+                  onClick={() => {
+                    // Disconnected by hand: the phone is not taken back on its own.
+                    if (isAndroidEnclave(device.hello)) setAutoPhone(false)
                     void device.close().then(() => {
                       setDevice(null)
                       setPreview('')
                     })
-                  }
+                  }}
                 >
                   Disconnect
                 </button>
@@ -885,7 +942,13 @@ export function Verify() {
                 </div>
                 <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
                 <span className="small muted">
-                  Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
+                  {import.meta.env.DEV ? (
+                    <>Plug the phone in by USB and open the Pulse app: on the Strong check it connects by itself.</>
+                  ) : (
+                    <>
+                      Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
+                    </>
+                  )}
                 </span>
                 {import.meta.env.DEV && (
                   <div className="sim-box">

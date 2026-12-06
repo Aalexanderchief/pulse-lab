@@ -24,6 +24,8 @@ export interface StimulusEvidence {
   pupilCurve?: [number, number][]
   /** How much brighter the face got while the screen was white (0.2 = +20%); null when not measured. */
   flashStrength?: number | null
+  /** Whether this laptop saw the face around the flash; false when only a device watched. */
+  eyesWatched?: boolean
 }
 
 /** The typical flash strength over the flashes, or null when none was measured. */

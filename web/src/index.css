@@ -326,8 +326,9 @@ input.address {
 
 /* The same moment at the end of a check that found a human: it rises out of the dark room, and the heart in the mark beats twice. */
 
+/* No fade in: it replaces the check screen at once, so the result is never seen before it. */
 .intro-human {
-  animation: intro-human-in 0.35s var(--ease) both;
+  animation: none;
 }
 
 .intro-human .wordmark-beat {
@@ -339,11 +340,6 @@ input.address {
   color: #17181c;
 }
 
-@keyframes intro-human-in {
-  from {
-    opacity: 0;
-  }
-}
 
 @keyframes beat-twice {
   0%,

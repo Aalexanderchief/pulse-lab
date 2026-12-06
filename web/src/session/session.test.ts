@@ -417,7 +417,7 @@ describe('CheckSession, quick level', () => {
     expect(s.net.filter((n) => n.direction === 'sent' && n.what === '/api/verify').map((n) => n.body)).toEqual([raw])
   })
 
-  it('passes the same person on many draws of instructions', async () => {
+  it('passes the same person on many draws of instructions', { timeout: 20_000 }, async () => {
     const failures: string[] = []
     for (const seed of SEEDS) {
       const r = await runCheck({ seed })

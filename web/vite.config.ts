@@ -1,4 +1,5 @@
 import react from '@vitejs/plugin-react'
+import { execFile } from 'node:child_process'
 import type { IncomingMessage } from 'node:http'
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 
@@ -38,6 +39,50 @@ function localApi(): Plugin {
   }
 }
 
+/**
+ * Links an Android phone plugged in by USB, so nobody has to run adb by hand: while the dev server runs,
+ * it forwards this laptop's port 8765 to the Pulse app on any phone adb sees (again after a replug), and
+ * tells the page at /__android whether a phone is there. Without adb it does nothing.
+ */
+function androidLink(): Plugin {
+  const PORT = 'tcp:8765'
+  const adb = (args: string[]) =>
+    new Promise<string | null>((resolve) => execFile('adb', args, { timeout: 4_000, windowsHide: true }, (error, out) => resolve(error ? null : out)))
+  let state = { adb: false, phone: false, forwarded: false }
+  let busy = false
+  const check = async () => {
+    if (busy) return
+    busy = true
+    try {
+      const devices = await adb(['devices'])
+      if (devices === null) return void (state = { adb: false, phone: false, forwarded: false })
+      const phone = devices.split('\n').some((line) => /\tdevice\s*$/.test(line))
+      let forwarded = false
+      if (phone) {
+        forwarded = (await adb(['forward', '--list']))?.includes(`${PORT} ${PORT}`) ?? false
+        if (!forwarded) forwarded = (await adb(['forward', PORT, PORT])) !== null
+      }
+      state = { adb: true, phone, forwarded }
+    } finally {
+      busy = false
+    }
+  }
+  return {
+    name: 'android-link',
+    configureServer(server) {
+      if (process.env.VITEST) return // the test runner starts servers of its own
+      void check()
+      const timer = setInterval(() => void check(), 2_000)
+      server.httpServer?.on('close', () => clearInterval(timer))
+      server.middlewares.use('/__android', (_req, res) => {
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('cache-control', 'no-store')
+        res.end(JSON.stringify(state))
+      })
+    },
+  }
+}
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = ''
@@ -49,6 +94,6 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), localApi()],
+  plugins: [react(), localApi(), androidLink()],
   server: { host: true },
 })
