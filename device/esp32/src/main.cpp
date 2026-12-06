@@ -129,7 +129,8 @@ struct BeatDetector {
     // The size of the wave is forgotten within a few seconds, so a jolt does not hide the beats
     // after it for long; and a wave under 4 counts is the sensor's own noise, not a beat.
     envelope = max(envelope * 0.995f, fabsf(smooth));
-    const float threshold = max(0.4f * envelope, 4.0f);
+    // The floor was 4 counts; 2 reads the faint pulses this sensor often gives (see pi/signal_math.py).
+    const float threshold = max(0.4f * envelope, 2.0f);
     if (!above && smooth > threshold && now - lastBeatMs > 330) {
       above = true;
       lastBeatMs = now;

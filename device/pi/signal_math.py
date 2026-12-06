@@ -164,7 +164,10 @@ def analyse_pulse(t_ms, v) -> PulseReading:
 CONTACT_WINDOW_MS = 12_000
 CONTACT_MIN_BEATS = 6
 CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
-CONTACT_MIN_WAVE = 4.0  # sensor counts; a smaller wave is the sensor's own noise
+# Sensor counts. Was 4.0: this sensor's pulse wanders between about 3 and 10 counts on some fingers, and
+# those were refused. Measured at 2.0 on 2026-12-06: no window accepted from made-up sensor noise of five
+# sizes, nor from the nine recordings without a pulse; the evenness and repeat tests do that work.
+CONTACT_MIN_WAVE = 2.0
 CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
 # How fast the sensor's resting level is followed, per step: in about a third of a second. At 0.01
 # (a full second) a level that drifts, as it does for a while after the finger settles, left the
