@@ -30,6 +30,7 @@ export type {
   ReplayData,
   ServerAnswer,
   SessionOptions,
+  SignedVerdict,
   Snapshot,
 } from './types'
 
@@ -371,9 +372,12 @@ export class CheckSession {
     this.beep()
     const count = this.stimulusTimes.length
     this.step('sensors', 'active', `flash ${count} of ${Math.max(count, this.o.level === 'strong' ? LEVEL_STIMULI.strong : this.plan.length)}`)
+    // A device with its own side lamps is the flash. A white screen on top would light both sides
+    // at once and leave nothing for the eyes to turn toward.
+    const ownLamps = !!this.o.device?.hello.lamps
     this.set({
-      flash: side,
-      message: this.onPhone ? 'Keep holding the phone' : 'Keep looking at the dot',
+      flash: ownLamps ? null : side,
+      message: this.onPhone ? 'Keep holding the phone' : ownLamps ? 'Keep looking at the camera' : 'Keep looking at the dot',
       stimuli: [...this.s.stimuli, this.emptyEvidence(now, side)],
     })
   }
@@ -685,6 +689,12 @@ export class CheckSession {
       } else if (v.held === true) {
         reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
       }
+      if (v.looked !== undefined) {
+        reasons.push(
+          `Eyes turned toward the lit lamp on ${v.looked} flash${v.looked === 1 ? '' : 'es'} and away from it on ${v.lookedAway ?? 0} ` +
+            (v.gazeRequired ? '(required for a pass)' : '(reported; the eye direction is not required yet)'),
+        )
+      }
       if (v.buzz !== undefined) {
         reasons.push(
           v.vibration
@@ -716,13 +726,14 @@ export class CheckSession {
       this.step('sign', 'done', `${deviceId} signed ${v.pass ? 'pass' : 'fail'} ${v.score}, sig ${shortHash(v.sig, 8)}`)
       // The forge switch plays an attacker who controls the browser: it rewrites the verdict
       // but cannot produce the device's signature for the new one.
-      const sent = this.o.forge ? { pass: true, score: 99 } : { pass: v.pass, score: v.score }
+      const old = this.o.oldVerdict
+      const sent = old ? { pass: old.pass, score: old.score } : this.o.forge ? { pass: true, score: 99 } : { pass: v.pass, score: v.score }
       const answer = await this.submit({
         challenge: this.challenge,
         level: 'strong',
         deviceId,
         ...sent,
-        sig: v.sig,
+        sig: old ? old.sig : v.sig,
         ...(v.axes ? { axes: v.axes } : {}),
       })
       this.finish(answer)

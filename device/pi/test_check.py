@@ -62,8 +62,10 @@ class ScriptedBody:
 
     def __init__(
         self, clock, pulse: bool, reacts: bool, blink_at_ms=(), seed=1, follows=None, skip=(), moves=(),
-        hand=None, sensor=False,
+        hand=None, sensor=False, looks=None,
     ):
+        self.looks = looks  # None = eyes stay put; "toward" or "away" = they turn after each lamp
+        self.sides: list[str] = []
         self.sensor = sensor  # False = camera only; True = a contact pulse sensor as well
         self.last_sensor = 0.0
         self.hand = hand  # None = no gyroscope; "flinch", "still", "shaking", or "table" (nobody holds the unit)
@@ -110,7 +112,7 @@ class ScriptedBody:
                     t=t,
                     found=True,
                     blink=0.9 if shut else 0.05,
-                    gaze_x=0.0,
+                    gaze_x=self.gaze(t),
                     yaw=yaw,
                     pitch=pitch,
                     roll=roll,
@@ -120,6 +122,14 @@ class ScriptedBody:
                 )
             )
         return out
+
+    def gaze(self, t: float) -> float:
+        """Where the eyes point: 0 at rest; after each lamp, toward or away from its side for a moment."""
+        for at, side in zip(self.stimuli, self.sides):
+            if self.looks and at + 200 <= t < at + 500:
+                toward = 0.3 * sm.GAZE_SIGN * (1 if side == "R" else -1)
+                return toward if self.looks == "toward" else -toward
+        return 0.0
 
     def pulse_samples(self):
         """The contact pulse sensor, when there is one."""
@@ -145,6 +155,7 @@ class ScriptedBody:
 
     def stimulus(self, index: int, side: str) -> None:
         self.stimuli.append(self.clock.t)
+        self.sides.append(side)
 
     def instruction(self, index: int, kind: str) -> None:
         self.instructions.append((self.clock.t, kind))
@@ -350,6 +361,60 @@ def test_the_stillest_second_leaves_out_the_first_three_and_seconds_with_few_rea
     # No gyroscope, or a check shorter than the three seconds: nothing to judge.
     assert sm.stillest_second([], [], 0) is None
     assert sm.stillest_second(*stream(lambda x: 1.0, 2500), 0) is None
+
+
+def test_with_side_lamps_eyes_turning_toward_the_lit_lamp_are_a_reaction():
+    # It never blinks at the flash; its eyes go to the lamp that lit, whichever side that was.
+    verdict, sent, _ = run(
+        lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="toward"), side_lamps=True
+    )
+    assert verdict["reactions"] == 3 and verdict["pass"] is True
+    assert verdict["looked"] == 3 and verdict["lookedAway"] == 0
+    assert all(180 <= m["ms"] <= 280 for m in sent if m["type"] == "react")
+
+
+def test_with_side_lamps_eyes_turning_away_are_not_a_reaction():
+    # A recording that happens to move its eyes cannot know the side: here it is wrong every time.
+    verdict, _, _ = run(
+        lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="away"), side_lamps=True
+    )
+    assert verdict["reactions"] == 0 and verdict["pass"] is False
+    assert verdict["looked"] == 0 and verdict["lookedAway"] == 3
+
+
+def test_without_side_lamps_an_eye_movement_proves_nothing():
+    verdict, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=False, follows=True, looks="toward"))
+    assert verdict["reactions"] == 0 and verdict["pass"] is False
+    assert "looked" not in verdict and "lookedAway" not in verdict
+
+
+def test_requiring_the_gaze_fails_blinks_alone_and_eyes_that_turn_the_wrong_way():
+    def strict(looks):
+        verdict, _, _ = run(
+            lambda clock: ScriptedBody(clock, pulse=True, reacts=True, looks=looks), side_lamps=True, require_gaze=True
+        )
+        return verdict
+
+    toward, still, away = strict("toward"), strict(None), strict("away")
+    assert toward["pass"] is True and toward["gazeRequired"] is True
+    assert still["reactions"] == 3 and still["pass"] is False  # it blinked every time, and that is not enough
+    assert away["reactions"] == 3 and away["pass"] is False
+    assert away["sig"] == sign(KEY, NONCE, CTX, "pulse-pi-01", False, away["score"])
+    # Not required (the default): the same blinks pass, and the direction is only reported.
+    lenient, _, _ = run(lambda clock: ScriptedBody(clock, pulse=True, reacts=True, looks="away"), side_lamps=True)
+    assert lenient["pass"] is True and lenient["lookedAway"] == 3 and lenient["gazeRequired"] is False
+
+
+def test_where_a_shut_eye_seems_to_point_is_not_an_eye_movement():
+    t = list(range(0, 2000, 33))
+    blinking = [0.9 if 1200 <= x < 1400 else 0.05 for x in t]
+    jumpy = [0.4 * sm.GAZE_SIGN if 1200 <= x < 1400 else 0.0 for x in t]  # the tracker's guess while the lid is down
+    assert sm.gaze_shift(t, jumpy, 1000, "L") == (pytest.approx(221, abs=34), False)  # read as "away" without the lids
+    assert sm.gaze_shift(t, jumpy, 1000, "L", blinking) == (None, False)
+    # A real turn of open eyes is still seen, with the lids given.
+    turning = [0.3 * sm.GAZE_SIGN if 1200 <= x < 1500 else 0.0 for x in t]
+    delay, toward = sm.gaze_shift(t, turning, 1000, "R", [0.05] * len(t))
+    assert toward is True and 180 <= delay <= 260
 
 
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():

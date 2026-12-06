@@ -18,6 +18,8 @@ export interface DeviceHello {
   sim?: boolean
   /** True when the device gives and judges the face tasks itself (Raspberry Pi). */
   tasks?: boolean
+  /** True when the device flashes its own lamp, on one side. Then the screen must not flash: it would drown the side. */
+  lamps?: boolean
 }
 
 /** One face task as the device judged it, in its verdict. */
@@ -39,6 +41,11 @@ export interface DeviceVerdict {
   reactions: number
   /** Every face task the device gave, in order. Display only: pass and score already include them. */
   tasks?: DeviceTask[]
+  /** With side lamps: on how many flashes the eyes turned toward the lit lamp, and away from it. */
+  looked?: number
+  lookedAway?: number
+  /** True when the device was started so that a pass needs the eyes to turn toward the lamp more often than away. */
+  gazeRequired?: boolean
   /** False when the hand unit lay still at some point of the check, as on a table: then its pulse was not counted. Absent with no gyroscope. */
   held?: boolean
   /** The stillest second of the check: the unit's average turning rate in it, degrees a second. */

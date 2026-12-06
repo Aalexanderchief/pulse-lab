@@ -9,7 +9,15 @@ import type { StimulusEvidence, Verdict } from '../signal/verdict'
 
 export type { AxesSummary, Challenge, Level } from '../../server/protocol'
 
-export type Contestant = 'human' | 'fake' | 'replay'
+/** 'photo' is a still picture of whoever sits at the camera: a face with no pulse that never blinks. */
+export type Contestant = 'human' | 'fake' | 'replay' | 'photo'
+
+/** What a device signed in an earlier check: enough to try sending it again. */
+export interface SignedVerdict {
+  pass: boolean
+  score: number
+  sig: string
+}
 export type PulseSourceKind = 'face' | 'phone' | 'device'
 export type Phase = 'idle' | 'starting' | 'running' | 'deciding' | 'done' | 'error'
 
@@ -120,6 +128,11 @@ export interface SessionOptions {
   device: PulseDevice | null
   /** Strong level demo: edit the device's verdict in the browser before sending it. */
   forge: boolean
+  /**
+   * Strong level demo: an attacker who recorded an earlier accepted verdict sends it again in place
+   * of this check's. Its signature was made over the earlier check's one-time code, so it cannot fit.
+   */
+  oldVerdict?: SignedVerdict | null
   replay: ReplayData | null
   /** Which site asked for the check; the server uses "pulse-demo" when absent. */
   siteKey?: string

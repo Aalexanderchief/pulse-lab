@@ -40,7 +40,17 @@ react. Single flashes only, never a rapid strobe. Start the service with `--gpio
 gain), its base fed from GPIO 27 through 5 kΩ, which is enough for that transistor at 30 mA; two
 220 Ω end to end in its place if the right lamp looks dimmer. Each LED has four 220 Ω side by
 side to 5 V (about 30 mA). Start the service with `--gpio 17,27,22`. The lamp on the side the
-check picked flashes; the check does not yet judge whether the eyes followed that side.
+check picked flashes, and the screen does not flash (it still beeps).
+
+**What the side is used for.** With `--gpio`, the eyes turning toward the lit lamp within 0.12 to
+0.7 s counts as a reaction, beside a blink and a hand flinch; turning away does not. The verdict
+reports how often they turned toward it and away from it (`looked`, `lookedAway`). Frames with
+the eyes shut are left out, since the tracker's guess jumps during a blink. By default the
+direction is not required. `--require-gaze` makes it so: no pass unless the eyes turned toward
+the lamp more often than away. **Do not use that flag before the direction is confirmed on real
+faces:** `GAZE_SIGN` in `pi/signal_math.py` comes from the tracker's documentation, and if it is
+the wrong way round every honest person fails. To confirm it, run a few checks and read `looked`
+against `lookedAway`: an honest subject should score toward, and if it is the reverse, flip the sign.
 
 **With only one transistor:** hang both LEDs on it, feed its base from GPIO 17 alone through
 330 Ω to 2 kΩ, and start the service with `--gpio 17,17,22` (the same pin for both sides, so
@@ -202,7 +212,7 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   **It has not been built or flashed yet** (no PlatformIO on the laptop that did the merge): build
   it, flash it, and run a check before trusting any number below for it. With `DEVICE_MASTER_KEY`
   on the server the board needs its own key (see "Device keys").
-- The check logic, signing and the network link are tested with the scripted body (27 tests in
+- The check logic, signing and the network link are tested with the scripted body (34 tests in
   `pi/test_check.py`: face tasks, the random first stimulus, the contact pulse sensor, flinch and the
   tremor rule; one of them, the spread of the first stimulus, fails about one run in six by chance);
   one full run through the browser with the fake device, including its face tasks, was accepted
