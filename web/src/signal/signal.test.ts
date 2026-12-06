@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CONFIG } from './config'
 import { resample } from './filters'
-import { analysePulse, findPeaks, heartRateBetween, intervalStats, spectrum, winsorize } from './peaks'
+import { analysePulse, findPeaks, heartRateBetween, intervalStats, roughBpm, spectrum, winsorize } from './peaks'
 import { blinkOnsets, blinkOnsetsEyes, gazeShift, latencyAfter, outside } from './reactions'
 import { decide, type StimulusEvidence } from './verdict'
 
@@ -508,5 +508,20 @@ describe('skinPulse overlap-add', () => {
     const middle = size(135, 165)
     expect(size(0, 30)).toBeGreaterThan(0.8 * middle)
     expect(size(270, 300)).toBeGreaterThan(0.8 * middle)
+  })
+})
+
+describe('roughBpm (the display estimate)', () => {
+  const wave = (bpm: number, seconds: number, fs = 30) =>
+    Array.from({ length: seconds * fs }, (_, i) => Math.sin((2 * Math.PI * bpm * i) / (60 * fs)) + 0.2 * Math.sin(i * 1.7))
+
+  it('gives the rate of a wave within a few seconds, long before a pulse reading would', () => {
+    expect(Math.abs(roughBpm(wave(72, 4)) - 72)).toBeLessThanOrEqual(6)
+    expect(Math.abs(roughBpm(wave(96, 8)) - 96)).toBeLessThanOrEqual(3)
+  })
+
+  it('gives nothing for too little wave or a flat one', () => {
+    expect(roughBpm(wave(72, 2))).toBe(0)
+    expect(roughBpm(Array.from({ length: 300 }, () => 0))).toBe(0)
   })
 })

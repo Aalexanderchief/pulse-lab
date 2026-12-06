@@ -242,6 +242,23 @@ export function analysePulse(t: readonly number[], v: readonly number[], masked:
   return { ...base, present: true, reason: '', rhythm: 'variable' }
 }
 
+/**
+ * A quick guess at the heart rate, for the display only: the strongest rhythm in the latest 8 s of an
+ * already filtered wave. It asks far less than a pulse reading does (no count of beats, no test of how
+ * even they are), so it appears within a few seconds and can be wrong. Never used in a verdict.
+ * 0 when there is under 3 s of wave, when the wave is flat, or when no rhythm stands out at all.
+ */
+export function roughBpm(wave: readonly number[], fs: number = CONFIG.sampleRateHz): number {
+  if (wave.length < 3 * fs) return 0
+  const recent = wave.slice(-8 * fs)
+  if (std(recent) === 0) return 0
+  const spec = spectrum(recent, fs, 0.75, CONFIG.bandHighHz)
+  return spec.snr >= ROUGH_MIN_SNR ? Math.round(spec.peakHz * 60) : 0
+}
+
+/** Half of what a pulse reading asks (CONFIG.minSnr). */
+const ROUGH_MIN_SNR = 0.2
+
 /** Mean heart rate from the beats that fall inside [fromMs, toMs]; null with fewer than 3 beats. */
 export function heartRateBetween(beatTimesMs: readonly number[], fromMs: number, toMs: number): number | null {
   const inside = beatTimesMs.filter((b) => b >= fromMs && b <= toMs)
