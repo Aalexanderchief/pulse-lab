@@ -23,6 +23,7 @@ import { FaceTracker } from '../sensors/face'
 import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-link'
 import { Series } from '../sensors/series'
 import { CheckSession, IDLE, isAndroidEnclave, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
+import { StrongFlow, initialStrongFlow, type StrongFlowSnapshot, type StrongMode, type StrongStepState } from '../session/strong-flow'
 import { CONFIG, LEVEL_STIMULI } from '../signal/config'
 import { analysePulse, type PulseReading } from '../signal/peaks'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
@@ -37,6 +38,55 @@ const ANDROID_URL = 'ws://localhost:8765'
 /** How long the check screen stays after the check ends, before its result or the ending. */
 const RESULT_HOLD_MS = 1_500
 const ANDROID_FORWARD = 'adb forward tcp:8765 tcp:8765'
+
+const STRONG_MODE_KEY = 'pulse-strong-mode'
+const STRONG_MODES: { mode: StrongMode; name: string; note: string }[] = [
+  { mode: 'both', name: 'Both steps', note: 'Step 1 (phone + camera), then Step 2 (ESP32 + Pi)' },
+  { mode: 'step1', name: 'Step 1 only', note: 'Phone + camera' },
+  { mode: 'step2', name: 'Step 2 only', note: 'ESP32 + Pi' },
+]
+const PHONE_HINT = 'Open the Pulse app on your Android phone and plug it in by USB.'
+const HW_HINT = 'Connect the ESP32/Pi board (or use a simulated device in Demo controls).'
+
+function isStrongMode(x: string | null | undefined): x is StrongMode {
+  return x === 'step1' || x === 'step2' || x === 'both'
+}
+
+/** The first choice wins: the address (?steps=), then what was picked last time, then the full 2-step check. */
+function initialStrongMode(wanted: string | null): StrongMode {
+  if (isStrongMode(wanted)) return wanted
+  try {
+    const saved = localStorage.getItem(STRONG_MODE_KEY)
+    if (isStrongMode(saved)) return saved
+  } catch {
+    // Storage blocked: the default stands.
+  }
+  return 'both'
+}
+
+/** The Strong check's screen state: the live step's check, with the flow's own verdict, errors and network audit laid over it. */
+function strongView(held: Snapshot, flow: StrongFlowSnapshot, holding: boolean): Snapshot {
+  let s = held
+  if (!holding && flow.phase === 'awaiting-step2') s = { ...s, verdict: null, server: null }
+  else if (!holding && flow.phase === 'done') s = { ...s, phase: 'done', verdict: flow.combinedVerdict ?? s.verdict, server: flow.combinedServer ?? s.server }
+  else if (flow.phase === 'error') s = { ...s, phase: 'error', message: flow.error ?? flow.message }
+  // What left this device, across both steps.
+  return { ...s, net: flow.net, pipeline: flow.pipeline }
+}
+
+/** The Android phone app on the other end of the link (not the simulated one). */
+function isPhoneLink(h: DeviceHello): boolean {
+  return isAndroidEnclave(h) && !h.sim
+}
+
+const STEP_STATE_TEXT: Record<StrongStepState, string> = {
+  idle: 'Ready',
+  waiting: 'Waiting',
+  running: 'Running',
+  pass: 'Passed ✓',
+  fail: 'Failed ✕',
+  skipped: 'Skipped',
+}
 
 const LEVELS: { level: Level; name: string; time: string }[] = [
   { level: 'fast', name: 'Fast', time: '5 s' },
@@ -151,8 +201,13 @@ export function Verify() {
   const [phoneStatus, setPhoneStatus] = useState<PhoneStatus | null>(null)
   const [phoneQr, setPhoneQr] = useState('')
   const [phoneUrl, setPhoneUrl] = useState('')
-  const [device, setDevice] = useState<PulseDevice | null>(null)
-  const [deviceError, setDeviceError] = useState('')
+  // Two independent slots: Step 1's Android phone and Step 2's ESP32 / Raspberry Pi (or its simulation).
+  const [phoneDevice, setPhoneDevice] = useState<PulseDevice | null>(null)
+  const [hwDevice, setHwDevice] = useState<PulseDevice | null>(null)
+  const [phoneError, setPhoneError] = useState('')
+  const [hwError, setHwError] = useState('')
+  const [strongMode, setStrongMode] = useState<StrongMode>(() => initialStrongMode(params.get('steps')))
+  const [flow, setFlow] = useState<StrongFlowSnapshot>(() => initialStrongFlow(initialStrongMode(params.get('steps'))))
   const [deviceUrl, setDeviceUrl] = useState(() => localStorage.getItem('pulse-device-url') ?? 'ws://raspberrypi.local:8765')
   const [preview, setPreview] = useState('')
   const [replay, setReplay] = useState<ReplayData | null>(null)
@@ -170,6 +225,7 @@ export function Verify() {
   const stream = useRef<MediaStream | null>(null)
   const tracker = useRef<FaceTracker | null>(null)
   const session = useRef<CheckSession | null>(null)
+  const flowRun = useRef<StrongFlow | null>(null)
   const phoneSeries = useRef(new Series())
   const phoneHost = useRef<PhoneHost | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
@@ -177,23 +233,34 @@ export function Verify() {
 
   // When a check ends, the screen stays as it was for a moment before the result (and, for a human,
   // the ending) takes it over, so the last flash is not cut short.
+  // The Strong check is a flow of two steps: its screen shows whichever step's check is live.
+  const strong = level === 'strong'
+  const base = strong ? flow.session : snap
   const [released, setReleased] = useState<Snapshot['verdict']>(null)
   useEffect(() => {
-    if (snap.phase !== 'done' || !snap.verdict) return
-    const verdict = snap.verdict
+    if (base.phase !== 'done' || !base.verdict) return
+    const verdict = base.verdict
     const wait = window.setTimeout(() => setReleased(verdict), RESULT_HOLD_MS)
     return () => window.clearTimeout(wait)
-  }, [snap.phase, snap.verdict])
-  const holding = snap.phase === 'done' && !!snap.verdict && snap.verdict !== released
-  const s: Snapshot = holding ? { ...snap, phase: 'deciding', message: 'Checking the answer', verdict: null, server: null } : snap
+  }, [base.phase, base.verdict])
+  const holding = base.phase === 'done' && !!base.verdict && base.verdict !== released
+  const held: Snapshot = holding ? { ...base, phase: 'deciding', message: 'Checking the answer', verdict: null, server: null } : base
+  const s: Snapshot = strong ? strongView(held, flow, holding) : held
 
-  const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
+  const flowLive = strong && (flow.phase === 'step1' || flow.phase === 'step2')
+  const running = flowLive || (s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error')
+  // Step 1 passed: the flow waits here until the ESP32 / Pi is ready for Step 2.
+  const awaiting = strong && flow.phase === 'awaiting-step2' && !running
+  // Which step's hardware the screen is about. Step 2 can use the board's own camera instead of this laptop's.
+  const stage: 1 | 2 =
+    strongMode === 'step2' || flow.phase === 'step2' || flow.phase === 'awaiting-step2' || (flow.phase === 'done' && strongMode === 'both' && !!flow.step2) ? 2 : 1
+  const hwSeesFace = strong && stage === 2 && !!hwDevice?.hello.camera
 
   // Between checks the device keeps streaming: show whether its pulse sensor reads a heartbeat right
   // now, so a check is not started while the finger's pulse has faded. A hint only; it blocks nothing.
   const [devicePulse, setDevicePulse] = useState<PulseReading | null>(null)
   useEffect(() => {
-    if (!device || running || !device.hello.pulse || device.simulated) return
+    if (!hwDevice || running || !hwDevice.hello.pulse || hwDevice.simulated) return
     const series = new Series()
     let lastRead = 0
     let watching = true
@@ -210,14 +277,14 @@ export function Verify() {
     }
     // The device object is a live link, not React state to copy: its handlers are swapped in place (a check does the same).
     // oxlint-disable-next-line react/immutability
-    device.handlers = mine
+    hwDevice.handlers = mine
     return () => {
       // The handlers stay where they are until a check puts its own there: the link wraps whatever it
       // is given (watchForLoss), so these cannot be recognised and taken out again. They only go quiet.
       watching = false
       setDevicePulse(null)
     }
-  }, [device, running])
+  }, [hwDevice, running])
 
   // Which attacker recordings has the team put in public/attackers?
   useEffect(() => {
@@ -300,26 +367,28 @@ export function Verify() {
   }, [pulseSource])
 
   // Leaving the screen ends the run and lets go of the device.
-  const deviceRef = useRef<PulseDevice | null>(null)
+  const phoneRef = useRef<PulseDevice | null>(null)
+  const hwRef = useRef<PulseDevice | null>(null)
   useEffect(() => {
-    deviceRef.current = device
-  }, [device])
+    phoneRef.current = phoneDevice
+  }, [phoneDevice])
+  useEffect(() => {
+    hwRef.current = hwDevice
+  }, [hwDevice])
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
       session.current?.stop()
-      void deviceRef.current?.close()
+      flowRun.current?.stop()
+      void phoneRef.current?.close()
+      void hwRef.current?.close()
     }
   }, [])
 
-  // The Android phone does the check in the hand: no face, no camera on this laptop.
-  const onPhone = level === 'strong' && !!device && isAndroidEnclave(device.hello)
-  // Then this laptop's camera does not look for the face: the device does, or no face is needed.
-  const deviceSeesFace = level === 'strong' && !!device && (onPhone || !!device.hello.camera)
-
   // Before a check: the face must be in the oval, close enough to see the pupils, and stay there a moment.
-  const needsFace = contestant === 'human' && !(level === 'strong' && (device?.hello.camera || onPhone))
+  // The Step 1 camera is always this laptop's; Step 2 may use the board's own.
+  const needsFace = contestant === 'human' && !hwSeesFace
   useEffect(() => {
     const el = video.current
     if (!needsFace || running || cameraError || !el) return
@@ -367,6 +436,7 @@ export function Verify() {
   const start = useCallback(async () => {
     if (!video.current) return
     session.current?.stop()
+    flowRun.current?.stop()
     tracker.current ??= new FaceTracker()
     setRecording(null)
 
@@ -380,50 +450,113 @@ export function Verify() {
       rec.start()
       recorder.current = rec
     }
+    const finished = (phase: string) => {
+      if ((phase === 'done' || phase === 'error') && recorder.current?.state === 'recording') recorder.current.stop()
+    }
 
     const source: PulseSourceKind = contestant !== 'human' ? (contestant === 'replay' && replay ? replay.source : 'face') : pulseSource
+
+    if (level === 'strong') {
+      session.current = null
+      const run = new StrongFlow({
+        mode: strongMode,
+        contestant,
+        pulseSource: source,
+        video: video.current,
+        tracker: tracker.current,
+        phoneSeries: phoneSeries.current,
+        phoneDevice,
+        hwDevice,
+        forge,
+        replay: contestant === 'replay' ? replay : null,
+        siteKey,
+        ctx,
+        onChange: (snapshot) => {
+          setFlow(snapshot)
+          finished(snapshot.phase)
+        },
+      })
+      flowRun.current = run
+      await run.start()
+      return
+    }
+
+    flowRun.current = null
     const run = new CheckSession({
       level,
       contestant,
-      pulseSource: level === 'strong' && device?.hello.pulse ? 'device' : source,
+      pulseSource: source,
       video: video.current,
       tracker: tracker.current,
       phoneSeries: phoneSeries.current,
-      device,
+      device: null,
       forge,
       replay: contestant === 'replay' ? replay : null,
       siteKey,
       ctx,
       onChange: (snapshot) => {
         setS(snapshot)
-        if ((snapshot.phase === 'done' || snapshot.phase === 'error') && recorder.current?.state === 'recording') {
-          recorder.current.stop()
-        }
+        finished(snapshot.phase)
       },
     })
     session.current = run
     await run.start()
-  }, [contestant, device, forge, level, pulseSource, replay, siteKey, ctx])
+  }, [contestant, phoneDevice, hwDevice, forge, level, pulseSource, replay, siteKey, ctx, strongMode])
 
-  const dropDevice = (gone: PulseDevice) => {
-    setDevice((d) => (d === gone ? null : d))
-    setPreview('')
-    setDeviceError('The Pulse device disconnected.')
+  // Step 1 passed: carry on with the ESP32 / Pi.
+  const continueToStep2 = () => void flowRun.current?.continueToStep2(hwDevice)
+
+  // The mode is kept for next time, and picking one starts the flow over (the toggle is off while a check runs).
+  const chooseMode = (mode: StrongMode) => {
+    if (mode === strongMode) return
+    flowRun.current?.stop()
+    flowRun.current = null
+    if (recorder.current?.state === 'recording') recorder.current.stop()
+    setStrongMode(mode)
+    setFlow(initialStrongFlow(mode))
+    try {
+      localStorage.setItem(STRONG_MODE_KEY, mode)
+    } catch {
+      // Storage blocked: the choice still holds until the page closes.
+    }
+  }
+
+  // Each slot drops on its own: losing the phone never drops the board, nor the other way round.
+  const dropPhoneDevice = (gone: PulseDevice) => {
+    setPhoneDevice((d) => (d === gone ? null : d))
+    setPhoneError('The Android phone disconnected.')
     void gone.close()
   }
 
+  const dropHwDevice = (gone: PulseDevice) => {
+    setHwDevice((d) => (d === gone ? null : d))
+    setPreview('')
+    setHwError('The Pulse device disconnected.')
+    void gone.close()
+  }
+
+  /** The phone belongs to Step 1, a board to Step 2: a link goes to the slot it fits, whichever button found it. */
   const attach = (found: PulseDevice) => {
-    // Two links can answer at about the same moment (a board on USB and the phone): the first one stays.
-    if (deviceRef.current && deviceRef.current !== found) return void found.close()
-    deviceRef.current = found
-    watchForLoss(found, () => dropDevice(found))
-    found.onPreview = setPreview
-    setDeviceError('')
-    setDevice(found)
+    const phone = isPhoneLink(found.hello)
+    const slot = phone ? phoneRef : hwRef
+    // Two links can answer at about the same moment: the first one stays.
+    if (slot.current && slot.current !== found) return void found.close()
+    slot.current = found
+    if (phone) {
+      watchForLoss(found, () => dropPhoneDevice(found))
+      setPhoneError('')
+      setPhoneDevice(found)
+    } else {
+      watchForLoss(found, () => dropHwDevice(found))
+      found.onPreview = setPreview
+      setHwError('')
+      setHwDevice(found)
+    }
   }
 
   const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
-    setDeviceError('')
+    const setError = link === 'android' ? setPhoneError : setHwError
+    setError('')
     if (link === 'android') setAutoPhone(true)
     if (link === 'usb') {
       // Asked for by hand: a port that stayed silent before is tried again, and found by itself from now on.
@@ -434,15 +567,25 @@ export function Verify() {
       const found =
         link === 'android' ? await connectDeviceOverNetwork(ANDROID_URL) : link === 'network' ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
       if (!mounted.current) return void found.close()
+      if (link === 'android' && !isPhoneLink(found.hello)) {
+        void found.close()
+        return setError(`${found.hello.id} answered, and it is not the Android phone.`)
+      }
       if (link === 'network') localStorage.setItem('pulse-device-url', deviceUrl)
       attach(found)
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      setDeviceError(link === 'android' ? `${message} Open the Pulse app on the phone, plug it in by USB, then run: ${ANDROID_FORWARD}` : message)
+      setError(link === 'android' ? `${message} Open the Pulse app on the phone, plug it in by USB, then run: ${ANDROID_FORWARD}` : message)
     }
   }
 
-  const useSimulated = () => setDevice(simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks }))
+  // Step 2 in a simulated body: a simulated ESP32 / Pi, labelled as simulated on screen.
+  const useSimulated = () => {
+    const sim = simulatedDevice({ profile: simProfile, caps: simCaps, tasks: simTasks })
+    hwRef.current = sim
+    setHwError('')
+    setHwDevice(sim)
+  }
 
   // Strong check: an Android phone plugged in by USB connects by itself. The dev server forwards its port
   // (vite.config.ts, androidLink) and says at /__android when one is there. Off once the phone is
@@ -453,7 +596,7 @@ export function Verify() {
     attachRef.current = attach
   })
   useEffect(() => {
-    if (!import.meta.env.DEV || level !== 'strong' || device || running || !autoPhone) return
+    if (!import.meta.env.DEV || level !== 'strong' || strongMode === 'step2' || phoneDevice || running || !autoPhone) return
     let stopped = false
     let trying = false
     const look = async () => {
@@ -477,7 +620,7 @@ export function Verify() {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [level, device, running, autoPhone])
+  }, [level, strongMode, phoneDevice, running, autoPhone])
 
   // Strong check: a board on a USB port connects by itself, as the phone does. A page may open only
   // the ports its user chose once ("Connect over USB"); the browser remembers them, and tells the page
@@ -491,7 +634,7 @@ export function Verify() {
   })
   const silentPorts = useRef(new WeakSet<object>())
   useEffect(() => {
-    if (!serialSupported || level !== 'strong' || device || running) return
+    if (!serialSupported || level !== 'strong' || strongMode === 'step1' || hwDevice || running) return
     let stopped = false
     let trying = false
     const look = async () => {
@@ -537,39 +680,43 @@ export function Verify() {
       navigator.serial.removeEventListener('connect', plugged)
       window.clearInterval(timer)
     }
-  }, [level, device, running, autoUsb])
+  }, [level, strongMode, hwDevice, running, autoUsb])
   // A board is plugged in but this page was never allowed to open a port: one press is needed, once.
-  const usbNeedsAllowing = level === 'strong' && !device && usb.plugged.length > 0 && usb.allowed === 0
+  const usbNeedsAllowing = level === 'strong' && strongMode !== 'step1' && !hwDevice && usb.plugged.length > 0 && usb.allowed === 0
 
   const saveReplay = () => {
-    if (!session.current) return
+    const data = strong ? flowRun.current?.exportReplay() : session.current?.exportReplay()
+    if (!data) return
     download(
       'replay.json',
-      new Blob([JSON.stringify(session.current.exportReplay())], {
+      new Blob([JSON.stringify(data)], {
         type: 'application/json',
       }),
     )
     if (recording) download('replay.webm', recording)
   }
 
+  // What a Strong check still lacks: Step 1 needs the phone, Step 2 the board. After Step 1 only the board.
+  const missing: 'phone' | 'hw' | '' = !strong ? '' : awaiting || strongMode === 'step2' ? (hwDevice ? '' : 'hw') : phoneDevice ? '' : 'phone'
   const blocked =
-    level === 'strong' && !device
-      ? usb.trying
-        ? 'Connecting to the board on USB'
-        : usbNeedsAllowing
-          ? `A board is plugged in on ${usb.plugged.join(', ')}: allow it once`
-          : 'Connect the Pulse device first'
-      : contestant === 'replay' && !replay
-        ? 'No replay recorded yet'
-        : contestant === 'human' && cameraError && !device?.hello.camera && !onPhone
-          ? cameraError
-          : ''
+    missing === 'phone'
+      ? PHONE_HINT
+      : missing === 'hw'
+        ? usb.trying
+          ? 'Connecting to the board on USB.'
+          : usbNeedsAllowing
+            ? `A board is plugged in on ${usb.plugged.join(', ')}: allow it once.`
+            : HW_HINT
+        : contestant === 'replay' && !replay
+          ? 'No replay recorded yet'
+          : contestant === 'human' && cameraError && !hwSeesFace
+            ? cameraError
+            : ''
 
   // Nothing else in the way: the face must be ready before the check can start.
   const faceHint = !blocked && !running && needsFace && !face.ready ? FACE_HINT[face.state] : ''
 
-  // A device with no pulse sensor (the phone) must not borrow this camera's reading.
-  const pulseUnmeasured = s.deviceVerdict ? s.deviceVerdict.axes?.cardio === 'na' : onPhone && !device?.hello.pulse
+  const pulseUnmeasured = !!s.deviceVerdict && s.deviceVerdict.axes?.cardio === 'na'
   // Once the device has decided, its own reading is the one that counts.
   const shownBpm = pulseUnmeasured ? 0 : s.deviceVerdict ? s.deviceVerdict.bpm : s.pulse?.present ? s.pulse.bpm : 0
 
@@ -598,7 +745,11 @@ export function Verify() {
           ? {
               tone: 'good',
               title: level === 'strong' ? "You're human. Signed." : "You're human.",
-              sub: 'A living body answered in real time.',
+              sub: !strong
+                ? 'A living body answered in real time.'
+                : strongMode === 'both'
+                  ? 'Phone + camera, then the ESP32 + Pi: a living body answered both, in real time.'
+                  : 'A living body answered in real time.',
             }
           : {
               tone: 'bad',
@@ -644,11 +795,29 @@ export function Verify() {
   // oxlint-disable-next-line react/purity
   const now = performance.now()
   const pulseLabel =
-    level === 'strong' && device?.hello.pulse
+    strong && stage === 2 && hwDevice?.hello.pulse
       ? 'Pulse sensor'
       : pulseSource === 'phone' && contestant === 'human'
         ? 'Pulse · phone fingertip'
         : 'Pulse · from the camera'
+
+  // Step 2's board, a click away wherever it is missing: no hunting in the drawer.
+  const hwQuickConnect = (
+    <span className="quick-connect">
+      <button className="small-btn" disabled={!serialSupported || usb.trying} onClick={() => void plugIn('usb')}>
+        {usb.trying ? 'Connecting over USB' : 'Connect ESP32 over USB'}
+      </button>
+      <button className="small-btn" onClick={() => void plugIn('network')}>
+        Connect Pi
+      </button>
+      {import.meta.env.DEV && (
+        <button className="small-btn" onClick={useSimulated}>
+          Use simulated ESP32/Pi
+        </button>
+      )}
+      {hwError && <span className="small warn">{hwError}</span>}
+    </span>
+  )
 
   return (
     <div className={`verify phase-${s.phase} ${lightsDown ? 'lights-down' : ''} ${showEvidence ? 'results' : ''} ${s.lookHere ? 'look-here' : ''}`}>
@@ -677,15 +846,15 @@ export function Verify() {
       <main className="stage">
         <section className="cam" aria-label="Camera">
           <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
-          {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
+          {hwSeesFace && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
           {/* What the reflex test is looking at: each eye, its iris and the pupil it measures. */}
           {!showEvidence && <EyeMarks video={video} tracker={tracker} mirrored={contestant === 'human'} />}
           <div className="cam-oval" aria-hidden="true">
             <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
           </div>
           <div className="cam-tags">
-            {/* With the phone the face is optional: only say so once it is seen. */}
-            {deviceSeesFace && !(onPhone && s.faceFound) ? null : running || !needsFace ? (
+            {/* The board's own camera does the looking in Step 2: then this laptop says nothing about the face. */}
+            {hwSeesFace ? null : running || !needsFace ? (
               <span className={`chip ${s.faceFound ? 'chip-ok' : ''}`}>
                 <span className="chip-dot" aria-hidden="true" />
                 {s.faceFound ? 'Face found' : 'Looking for a face'}
@@ -697,16 +866,20 @@ export function Verify() {
               </span>
             )}
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
-            {level === 'strong' && device?.simulated && (
-              <span className="chip chip-warn">Simulated device{device.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}</span>
+            {strong && strongMode !== 'step2' && stage === 1 && <PhoneChip phone={flow.phone} device={phoneDevice} live={flow.phase === 'step1'} />}
+            {strong && stage === 2 && hwDevice && (
+              <span className={`chip ${hwDevice.simulated ? 'chip-warn' : 'chip-ok'}`}>
+                {hwDevice.simulated
+                  ? `Simulated device${hwDevice.hello.id === 'pulse-sim-pi-01' ? `: ${PROFILES.find((p) => p.id === simProfile)?.name.replace('Simulated attacker: ', '').replace('Simulated ', '')}` : ''}`
+                  : `${hwDevice.hello.id} · ${sensorNames(hwDevice.hello)}`}
+              </span>
             )}
-            {onPhone && <span className="chip chip-ok">Android phone · {sensorNames(device!.hello)}</span>}
-            {level === 'strong' && !running && devicePulse && (
+            {strong && stage === 2 && !running && devicePulse && (
               <span className={`chip ${devicePulse.present ? 'chip-ok' : 'chip-warn'}`}>
                 {devicePulse.present ? `Pulse sensor ready: ${Math.round(devicePulse.bpm)} beats per minute` : 'Pulse sensor: no steady pulse yet, wait'}
               </span>
             )}
-            {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
+            {hwSeesFace && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
           </div>
           {s.countdown !== null && (
@@ -747,12 +920,12 @@ export function Verify() {
                   <li key={`t${i}`} className={t.done ? 'hit' : 'miss'}>
                     <strong>{TASK_NAME[t.kind]}</strong>
                     <span>{t.detail}</span>
-                    {level === 'strong' && <span>{device?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
+                    {strong && <span>{stage === 2 && hwDevice?.hello.tasks ? 'judged by the device' : 'checked on this laptop'}</span>}
                   </li>
                 ))}
                 {s.stimuli.map((e, i) => (
                   <li key={i} className={reacted(e) ? 'hit' : 'miss'}>
-                    <strong>{onPhone ? 'Surprise' : 'Surprise flash'}</strong>
+                    <strong>Surprise flash</strong>
                     {e.eyesWatched === false && e.blinkMs === null ? (
                       <span>eyes not watched here</span>
                     ) : (
@@ -768,7 +941,11 @@ export function Verify() {
                       </span>
                     )}
                     {e.pupil?.lit.seen && <span title="The white screen reflected in the curved surface of a living eye">eye reflected the light</span>}
-                    {e.deviceMs !== null && <span>{onPhone ? 'hand' : 'device'} {Math.round(e.deviceMs)} ms</span>}
+                    {e.deviceMs !== null && (
+                      <span>
+                        {strong && stage === 1 ? 'phone' : 'device'} {Math.round(e.deviceMs)} ms
+                      </span>
+                    )}
                     {e.heartRateDelta !== null && (
                       <span>
                         heart {e.heartRateDelta >= 0 ? '+' : ''}
@@ -784,13 +961,20 @@ export function Verify() {
         </section>
 
         <section className="panel" aria-live="polite">
-          <ol className="steps" aria-label="Progress">
-            {STEPS.map((name, i) => (
-              <li key={name} className={i < step ? 'done' : i === step ? 'on' : ''} aria-current={i === step ? 'step' : undefined}>
-                {name}
-              </li>
-            ))}
-          </ol>
+          {strong ? (
+            <>
+              <StrongModeToggle mode={strongMode} disabled={running} onChoose={chooseMode} />
+              <StepStrip flow={flow} mode={strongMode} />
+            </>
+          ) : (
+            <ol className="steps" aria-label="Progress">
+              {STEPS.map((name, i) => (
+                <li key={name} className={i < step ? 'done' : i === step ? 'on' : ''} aria-current={i === step ? 'step' : undefined}>
+                  {name}
+                </li>
+              ))}
+            </ol>
+          )}
 
           {banner ? (
             <div className={`verdict verdict-${banner.tone}`} role="status">
@@ -808,12 +992,27 @@ export function Verify() {
                   <li key={r}>{r}</li>
                 ))}
               </ul>
+              {strong && <StrongBreakdown flow={flow} mode={strongMode} phoneId={flow.phone.deviceId ?? phoneDevice?.hello.id ?? null} hwId={hwDevice?.hello.id ?? null} />}
               {forge && level === 'strong' && s.deviceVerdict && (
                 <p className="forge-note">
                   The device signed "{s.deviceVerdict.pass ? 'pass' : 'fail'}, score {s.deviceVerdict.score}". The browser sent "pass, score 99" with that
                   signature.
                 </p>
               )}
+            </div>
+          ) : awaiting && flow.step1 ? (
+            <div className="step1-pass" role="status">
+              <span className="verdict-icon" aria-hidden="true">
+                <CheckIcon />
+              </span>
+              <div>
+                <h1>Step 1 passed ✓</h1>
+                <p>Camera + Android phone verified.</p>
+                <p className="verdict-score">
+                  Score {flow.step1.score} of 100 · signed by {flow.phone.deviceId ?? phoneDevice?.hello.id ?? 'the phone'}
+                  {flow.phone.verdict?.sig ? ` · ${flow.phone.verdict.sig.slice(0, 12)}…` : ''}
+                </p>
+              </div>
             </div>
           ) : (
             <div className="headline">
@@ -822,31 +1021,27 @@ export function Verify() {
                   ? TASK_TEXT[s.task.kind]
                   : s.lookHere
                     ? 'Look at the dot'
-                    : s.phase === 'idle' && level === 'strong'
+                    : s.phase === 'idle' && strong
                       ? 'Strong check'
                       : s.phase === 'idle' && level === 'fast'
                         ? 'Fast check'
-                        : onPhone && running
-                          ? 'Hold the phone'
-                          : head.title}
+                        : head.title}
               </h1>
               <p>
                 {s.task
-                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. ${level === 'strong' ? 'Keep your finger on the sensor.' : 'Keep your face in the oval.'}`
+                  ? `Instruction ${s.task.index + 1} of ${s.taskTotal}. ${strong && stage === 2 && hwDevice?.hello.pulse ? 'Keep your finger on the sensor.' : 'Keep your face in the oval.'}`
                   : s.lookHere
                     ? "It's under the camera, at the top of the screen. Keep your eyes open and your head still."
                     : s.phase === 'error'
                     ? s.message
                     : s.phase === 'idle'
-                      ? level === 'strong'
-                        ? onPhone
-                          ? PHONE_INTRO
-                          : STRONG_INTRO
+                      ? strong
+                        ? STRONG_INTRO[strongMode]
                         : level === 'fast'
                           ? FAST_INTRO
                           : QUICK_INTRO
-                      : onPhone && running
-                        ? s.message
+                      : strong && running && flow.message
+                        ? flow.message
                         : head.sub}
               </p>
             </div>
@@ -889,7 +1084,7 @@ export function Verify() {
 
           {!showEvidence && (
             <ol className="checks" aria-label="Checks">
-              {Array.from({ length: level === 'fast' || onPhone ? s.taskTotal : s.taskTotal || CONFIG.taskCount }, (_, i) => {
+              {Array.from({ length: level === 'fast' ? s.taskTotal : s.taskTotal || CONFIG.taskCount }, (_, i) => {
                 const done = s.tasks[i]
                 const live = s.task?.index === i
                 const state = done ? (done.done ? 'hit' : 'miss') : live ? 'live' : 'wait'
@@ -928,15 +1123,40 @@ export function Verify() {
               <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(s.progress * 100)}>
                 <span style={{ width: `${s.progress * 100}%` }} />
               </div>
+            ) : awaiting ? (
+              <>
+                {hwDevice ? (
+                  <button className="primary big" disabled={!!faceHint || (needsFace && !!cameraError)} onClick={continueToStep2}>
+                    Continue to Step 2 (ESP32 + Pi)
+                  </button>
+                ) : (
+                  <>
+                    <p className="blocked">{blocked}</p>
+                    {hwQuickConnect}
+                  </>
+                )}
+              </>
             ) : (
               <button className="primary big" disabled={!!blocked || !!faceHint} onClick={() => void start()}>
-                {s.phase === 'done' || s.phase === 'error' ? 'Run again' : 'Start the check'}
+                {s.phase === 'done' || s.phase === 'error' ? 'Run again' : strong ? STRONG_START[strongMode] : 'Start the check'}
               </button>
             )}
             {faceHint && <p className="blocked">{faceHint}</p>}
-            {blocked && !running && (
+            {strong && strongMode === 'both' && !hwDevice && !running && !awaiting && flow.phase !== 'done' && (
+              <p className="blocked">The ESP32 + Pi is not connected yet: you can plug it in after Step 1.</p>
+            )}
+            {blocked && !running && !awaiting && (
               <p className="blocked">
-                {blocked}.{' '}
+                {missing ? blocked : `${blocked}.`}{' '}
+                {missing === 'phone' && (
+                  <>
+                    <button className="small-btn" onClick={() => void plugIn('android')}>
+                      Connect Android phone
+                    </button>
+                    {phoneError && <span className="small warn"> {phoneError}</span>}
+                  </>
+                )}{' '}
+                {missing === 'hw' && hwQuickConnect}{' '}
                 <button className="link" onClick={() => setDrawer(true)}>
                   Open demo controls
                 </button>
@@ -954,10 +1174,12 @@ export function Verify() {
           stimuli={s.stimuli}
           deviceVerdict={s.deviceVerdict}
           physicalSensors={
-            level === 'strong' && device
-              ? [device.hello.ir && 'infrared camera', device.hello.gyro && 'motion sensor', onPhone && !device.hello.sim && 'magnetometer'].filter(
-                  (x): x is string => !!x,
-                )
+            strong
+              ? [
+                  strongMode !== 'step1' && hwDevice?.hello.ir && 'infrared camera',
+                  strongMode !== 'step1' && hwDevice?.hello.gyro && 'motion sensor',
+                  strongMode !== 'step2' && phoneDevice && !phoneDevice.hello.sim && 'phone magnetometer',
+                ].filter((x): x is string => !!x)
               : []
           }
         />
@@ -1023,26 +1245,73 @@ export function Verify() {
           </div>
         )}
 
-        {level === 'strong' && (
+        {strong && (
           <div className="field">
-            Pulse device
-            {device ? (
+            Strong check steps
+            <StrongModeToggle mode={strongMode} disabled={running} onChoose={chooseMode} />
+          </div>
+        )}
+
+        {strong && (
+          <div className="field">
+            Step 1 · Android phone
+            {phoneDevice ? (
               <div className="device-on">
                 <span>
-                  <strong>{device.hello.id}</strong> connected
+                  <strong>{phoneDevice.hello.id}</strong> connected
                   <span className="muted">
                     {' '}
-                    ({sensorNames(device.hello)})
+                    ({sensorNames(phoneDevice.hello)})
                   </span>
                 </span>
                 <button
                   disabled={running}
                   onClick={() => {
                     // Disconnected by hand: the phone is not taken back on its own.
-                    if (isAndroidEnclave(device.hello)) setAutoPhone(false)
-                    if (device.link === 'usb') setAutoUsb(false)
-                    void device.close().then(() => {
-                      setDevice(null)
+                    setAutoPhone(false)
+                    void phoneDevice.close().then(() => setPhoneDevice(null))
+                  }}
+                >
+                  Disconnect
+                </button>
+              </div>
+            ) : (
+              <div className="device-connect">
+                <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
+                <span className="small muted">
+                  {import.meta.env.DEV ? (
+                    <>Plug the phone in by USB and open the Pulse app: on the Strong check it connects by itself.</>
+                  ) : (
+                    <>
+                      Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
+                    </>
+                  )}
+                </span>
+              </div>
+            )}
+            {phoneError && <span className="small warn">{phoneError}</span>}
+          </div>
+        )}
+
+        {strong && (
+          <div className="field">
+            Step 2 · ESP32 / Raspberry Pi
+            {hwDevice ? (
+              <div className="device-on">
+                <span>
+                  <strong>{hwDevice.hello.id}</strong> {hwDevice.simulated ? 'simulated' : 'connected'}
+                  <span className="muted">
+                    {' '}
+                    ({sensorNames(hwDevice.hello)})
+                  </span>
+                </span>
+                <button
+                  disabled={running}
+                  onClick={() => {
+                    // Disconnected by hand: the board is not taken back on its own.
+                    if (hwDevice.link === 'usb') setAutoUsb(false)
+                    void hwDevice.close().then(() => {
+                      setHwDevice(null)
                       setPreview('')
                     })
                   }}
@@ -1069,19 +1338,9 @@ export function Verify() {
                   </span>
                 )}
                 <div className="row">
-                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
+                  <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Raspberry Pi address on the network" />
                   <button onClick={() => void plugIn('network')}>Connect</button>
                 </div>
-                <button onClick={() => void plugIn('android')}>Connect the Android phone</button>
-                <span className="small muted">
-                  {import.meta.env.DEV ? (
-                    <>Plug the phone in by USB and open the Pulse app: on the Strong check it connects by itself.</>
-                  ) : (
-                    <>
-                      Open the Pulse app on the phone, plug it in by USB and run <code>{ANDROID_FORWARD}</code> on this laptop.
-                    </>
-                  )}
-                </span>
                 {import.meta.env.DEV && (
                   <div className="sim-box">
                     <label className="field">
@@ -1113,7 +1372,7 @@ export function Verify() {
               </div>
             )}
             {!serialSupported && <span className="small muted">USB devices need Chrome or Edge on a computer.</span>}
-            {deviceError && <span className="small warn">{deviceError}</span>}
+            {hwError && <span className="small warn">{hwError}</span>}
           </div>
         )}
 
@@ -1184,12 +1443,95 @@ const HEAD: Record<Snapshot['phase'], { title: string; sub: string }> = {
 }
 const FAST_INTRO =
   'Face the camera and look at the dot under it. One surprise flash, a few seconds in, and only your reflex is judged. About 5 seconds. For low-risk pages.'
-const PHONE_INTRO =
-  'Hold the Android phone in your hand. It buzzes and listens to how your hand answers, then signs its verdict. Nothing it measures leaves the phone.'
 const QUICK_INTRO =
   'Face the camera in even light and turn the sound on. Two quick instructions, then two surprise flashes while you look at a dot under the camera. About 20 seconds. Nothing you show the camera leaves this device.'
-const STRONG_INTRO =
-  'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. About 25 seconds. The device reads your pulse and signs its verdict.'
+const STRONG_INTRO: Record<StrongMode, string> = {
+  both: 'Two steps. First the camera and the Android phone in your hand, then the ESP32 + Pi. Each signs its own verdict; nothing you show the camera leaves this device.',
+  step1:
+    'Face the camera and hold the Android phone in your hand. It buzzes and listens to how your hand answers, then signs its verdict. Nothing it measures leaves the phone.',
+  step2: 'Rest a fingertip on the Pulse sensor and face the camera. Follow two quick instructions. The ESP32 + Pi reads your pulse and signs its verdict.',
+}
+const STRONG_START: Record<StrongMode, string> = {
+  both: 'Start 2-Step Strong check',
+  step1: 'Start Step 1 (Phone + Camera)',
+  step2: 'Start Step 2 (ESP32 + Pi)',
+}
+
+/** One tap to choose which steps of the Strong check run. */
+function StrongModeToggle({ mode, disabled, onChoose }: { mode: StrongMode; disabled: boolean; onChoose(m: StrongMode): void }) {
+  return (
+    <div className="seg strong-modes" role="group" aria-label="Strong check steps">
+      {STRONG_MODES.map((m) => (
+        <button key={m.mode} className={mode === m.mode ? 'on' : ''} aria-pressed={mode === m.mode} disabled={disabled} title={m.note} onClick={() => onChoose(m.mode)}>
+          {m.name}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** The two steps as calm pills: what each is, and where it stands. */
+function StepStrip({ flow, mode }: { flow: StrongFlowSnapshot; mode: StrongMode }) {
+  const steps: { n: 1 | 2; name: string; state: StrongStepState; active: boolean; off: string }[] = [
+    { n: 1, name: 'Step 1 · Phone + Camera', state: flow.step1State, active: flow.phase === 'step1' || (flow.phase === 'idle' && mode !== 'step2'), off: 'Skipped (Step 2 only)' },
+    {
+      n: 2,
+      name: 'Step 2 · ESP32 + Pi',
+      state: flow.phase === 'awaiting-step2' && flow.step2State === 'idle' ? 'waiting' : flow.step2State,
+      active: flow.phase === 'step2' || flow.phase === 'awaiting-step2' || (flow.phase === 'idle' && mode === 'step2'),
+      off: 'Skipped (Step 1 only)',
+    },
+  ]
+  return (
+    <ol className="strong-strip" aria-label="Strong check steps">
+      {steps.map((st) => (
+        <li key={st.n} className={`strong-step state-${st.state} ${st.active ? 'on' : ''}`} aria-current={st.active ? 'step' : undefined}>
+          <strong>{st.name}</strong>
+          <span>{st.state === 'skipped' ? st.off : STEP_STATE_TEXT[st.state]}</span>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+/** The phone's live line on the camera: connected, which of its pulses, then signed or failed. */
+function PhoneChip({ phone, device, live }: { phone: StrongFlowSnapshot['phone']; device: PulseDevice | null; live: boolean }) {
+  const id = phone.deviceId ?? device?.hello.id
+  if (phone.status === 'pass') return <span className="chip chip-ok">Phone signed ✓</span>
+  if (phone.status === 'fail' || phone.status === 'error') return <span className="chip chip-warn">Phone failed</span>
+  if (live && (phone.status === 'running' || phone.status === 'starting' || phone.status === 'verifying')) {
+    const n = Math.min(Math.max(phone.buzzIndex, 1), phone.buzzTotal)
+    return <span className="chip chip-ok">{phone.status === 'verifying' ? 'Phone · verifying' : `Phone · pulse ${n}/${phone.buzzTotal}`}</span>
+  }
+  return device ? <span className="chip chip-ok">Android phone · {id}</span> : <span className="chip">Android phone · not connected</span>
+}
+
+/** Each step's result next to the combined one. */
+function StrongBreakdown({ flow, mode, phoneId, hwId }: { flow: StrongFlowSnapshot; mode: StrongMode; phoneId: string | null; hwId: string | null }) {
+  const rows = [
+    { name: 'Step 1 · Phone + Camera', state: flow.step1State, outcome: flow.step1, device: phoneId, off: mode === 'step2' },
+    { name: 'Step 2 · ESP32 + Pi', state: flow.step2State, outcome: flow.step2, device: hwId, off: mode === 'step1' },
+  ]
+  return (
+    <dl className="breakdown" aria-label="2-step breakdown">
+      {rows.map((r) => (
+        <div key={r.name} className={`breakdown-row ${r.off || r.state === 'skipped' ? 'off' : r.outcome ? (r.outcome.pass ? 'pass' : 'fail') : ''}`}>
+          <dt>{r.name}</dt>
+          <dd>
+            {r.off || !r.outcome ? (
+              'Skipped'
+            ) : (
+              <>
+                {r.outcome.pass ? 'Pass ✓' : 'Fail ✕'} · score {r.outcome.score}
+                {r.device ? ` · ${r.device}` : ''}
+              </>
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
 /** The three kinds of evidence, each with its state and, on hover, its line. */
 function AxesChips({ axes }: { axes: AxesSummary }) {
   return (

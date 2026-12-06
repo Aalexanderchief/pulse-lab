@@ -2831,3 +2831,187 @@ input.address {
     display: none;
   }
 }
+
+/* Strong check: the 2-step flow (Step 1 phone + camera, Step 2 ESP32 + Pi) */
+
+.strong-modes {
+  display: flex;
+  width: 100%;
+}
+
+.strong-modes button {
+  flex: 1;
+  padding: 0 10px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.field .strong-modes {
+  font-weight: 600;
+}
+
+.strong-strip {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.strong-step {
+  display: grid;
+  gap: 2px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  border: 1.5px solid var(--line);
+  background: var(--bg);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  transition:
+    border-color 0.3s var(--ease),
+    background-color 0.3s var(--ease);
+}
+
+.strong-step strong {
+  font-weight: 700;
+  color: var(--ink-2);
+}
+
+.strong-step span {
+  font-weight: 600;
+}
+
+.strong-step.on {
+  border-color: var(--ink);
+  background: var(--card);
+}
+
+.strong-step.on strong {
+  color: var(--ink);
+}
+
+.strong-step.state-running span,
+.strong-step.state-waiting span {
+  color: var(--pulse-ink);
+}
+
+.strong-step.state-pass {
+  border-color: var(--good);
+  background: var(--good-soft);
+}
+
+.strong-step.state-pass span {
+  color: var(--good-ink);
+}
+
+.strong-step.state-fail {
+  border-color: var(--pulse);
+  background: var(--pulse-soft);
+}
+
+.strong-step.state-fail span {
+  color: var(--pulse-ink);
+}
+
+.strong-step.state-skipped {
+  opacity: 0.6;
+  border-style: dashed;
+}
+
+/* Step 1 passed, waiting for Step 2 */
+
+.step1-pass {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 18px 20px;
+  border-radius: 20px;
+  background: var(--good-soft);
+  animation: rise 0.45s var(--ease) both;
+}
+
+.step1-pass .verdict-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--good);
+  color: #fff;
+  font-size: 1.4rem;
+}
+
+.step1-pass h1 {
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--good-ink);
+}
+
+.step1-pass p {
+  color: var(--ink-2);
+  font-size: 0.92rem;
+}
+
+.step1-pass .verdict-score {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* The combined verdict's 2-step breakdown */
+
+.breakdown {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  grid-column: 1 / -1;
+}
+
+.breakdown-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgb(127 127 127 / 10%);
+  font-size: 0.85rem;
+}
+
+.breakdown-row dt {
+  font-weight: 700;
+}
+
+.breakdown-row dd {
+  margin: 0;
+  font-weight: 600;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
+.breakdown-row.pass dd {
+  color: var(--good-ink);
+}
+
+.breakdown-row.fail dd {
+  color: var(--pulse-ink);
+}
+
+.breakdown-row.off {
+  opacity: 0.6;
+}
+
+.quick-connect {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.actions .blocked .small-btn {
+  vertical-align: middle;
+}
