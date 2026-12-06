@@ -348,6 +348,61 @@ static void burst(int taps, int hz) {
   Serial.print("]}\n");
 }
 
+// Buzz: the relay switches `hz` times a second for `ms`, like a small vibration motor, and the
+// plate's average shake over that whole time is measured (hundreds of hits, so far steadier than
+// one tap's peak). x and y only, see knock(). `still` is the same measure over the 200 ms before,
+// with the relay off: the sensor's noise plus whatever the hand does by itself.
+struct Shake {
+  double sum[2] = {0, 0};
+  double sumSq[2] = {0, 0};
+  long n = 0;
+
+  void add(const float a[3]) {
+    for (int i = 0; i < 2; i++) {
+      sum[i] += a[i];
+      sumSq[i] += (double)a[i] * a[i];
+    }
+    n++;
+  }
+
+  // Root mean square around the mean, both axes together, in mg.
+  float rms() const {
+    if (n < 2) return 0;
+    double var = 0;
+    for (int i = 0; i < 2; i++) var += sumSq[i] / n - (sum[i] / n) * (sum[i] / n);
+    return var > 0 ? (float)sqrt(var) : 0;
+  }
+};
+
+static void buzz(int hz, int ms) {
+  if (PIN_RELAY < 0 || !hasGyro) return;
+  hz = constrain(hz, 1, 80);
+  ms = constrain(ms, 100, 5000);
+  const uint32_t halfUs = 500000UL / hz;
+  float a[3];
+  Shake still;
+  uint32_t t0 = micros();
+  while (micros() - t0 < 200000) {
+    if (readAccel(a)) still.add(a);
+  }
+  const float restX = still.n ? still.sum[0] / still.n : 0;
+  const float restY = still.n ? still.sum[1] / still.n : 0;
+  Shake shaking;
+  float peak = 0;
+  t0 = micros();
+  for (;;) {
+    const uint32_t passed = micros() - t0;
+    if (passed >= (uint32_t)ms * 1000UL) break;
+    digitalWrite(PIN_RELAY, (passed / halfUs) % 2 == 0 ? HIGH : LOW);
+    if (!readAccel(a)) continue;
+    shaking.add(a);
+    peak = max(peak, hypotf(a[0] - restX, a[1] - restY));
+  }
+  digitalWrite(PIN_RELAY, LOW);
+  Serial.printf("{\"type\":\"buzz\",\"hz\":%d,\"ms\":%d,\"rms\":%.1f,\"still\":%.1f,\"peak\":%d,\"n\":%ld}\n",
+                hz, ms, shaking.rms(), still.rms(), (int)lroundf(peak), shaking.n);
+}
+
 // ---- Signing --------------------------------------------------------------------------------
 
 // HMAC-SHA256 over "<nonce>|<1 or 0>|<score>", as 64 hex characters.
@@ -506,6 +561,11 @@ static void handleLine(const String &line) {
     const int n = field(line, "n").toInt();
     const int hz = field(line, "hz").toInt();
     burst(n > 0 ? n : 20, hz > 0 ? hz : 4);
+  } else if (cmd == "buzz" && !running) {
+    // {"cmd":"buzz","hz":30,"ms":1000}: buzz for a second at 30 switches a second, then the average shake.
+    const int hz = field(line, "hz").toInt();
+    const int ms = field(line, "ms").toInt();
+    buzz(hz > 0 ? hz : 30, ms > 0 ? ms : 1000);
   } else if (cmd == "trace" && !running) {
     // One knock, then every accelerometer reading of it: microseconds after the tap, and x, y, z in mg.
     knock();
