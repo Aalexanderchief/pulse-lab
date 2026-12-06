@@ -683,11 +683,20 @@ export class CheckSession {
         // A device without a camera gives no tasks: they are checked here and are not part of the signature.
         reasons.push(`Followed ${done} of ${tasks.length} instructions (checked on this laptop, not signed)`)
       }
-      if (v.knock !== undefined) {
+      if (v.held === false) {
+        reasons.unshift(
+          `The hand unit lay still (${v.tremor ?? 0} degrees a second in its stillest second), as on a table: no hand held it, so the pulse does not count`,
+        )
+      } else if (v.held === true) {
+        reasons.push(`A hand held the unit: it was never still (${v.tremor} degrees a second in its stillest second)`)
+      }
+      if (v.buzz !== undefined) {
         reasons.push(
-          v.knock > 0
-            ? `Knock test: the plate shook at ${v.knock} mg and ${v.ring}% of that was left shortly after (measured, not judged yet)`
-            : 'Knock test: no knock was measured',
+          v.vibration
+            ? `Vibration test: the held unit shook at ${v.buzz} mg, as it does in a hand (low-trust evidence, 10 of the 100 points)`
+            : v.held === false
+              ? `Vibration test: ${v.buzz} mg, not counted because no hand held the unit`
+              : `Vibration test: the unit shook at only ${v.buzz} mg, less than it does in a hand (low-trust evidence, no points)`,
         )
       }
       // The pupil is read by this laptop's camera, so it is shown but is not part of the device's signature.

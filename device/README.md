@@ -219,6 +219,24 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     - **The shake before the buzz separated a hand from the table in all six readings** (7 to 19 mg
       against 4.3 to 4.7): a hand is never still. Anything hand-held would show it, so it says
       "held by something alive or moving", not "skin". Nothing in the code judges it yet.
+  - **Tremor rule (in the verdict): the unit must be held by a hand.** A hand is never still.
+    One-second averages of the gyroscope's turning rate: lying on a table never above 0.15
+    degrees a second, in a hand never below 0.94 (in the air or resting on the table; 15 s each).
+    The stillest second of a check, counted from 3 s after the start, must be at least 0.4, or
+    the pulse does not count (`held`, `tremor` in the verdict). Checks on the board: table 0.13
+    and 0.14, not held; hand 0.75, 1.0, 1.28 and 1.76, held. One run had the unit picked up late
+    and read "not held", which is why the first 3 s are now left out. It proves "held by something
+    that moves a little", not skin: a unit taped to anything that trembles would pass it.
+  - **Vibration evidence (in the verdict, low trust): 10 of the 100 points, never needed to
+    pass.** Early in a check the relay buzzes for half a second at 60 a second and the average
+    shake is reported (`buzz`). Held in a hand it read 343 to 419 mg; lying on a table 235 to 367,
+    depending on how it lay. **So this number does not tell a hand from a table**, and the points
+    are only given to a unit the tremor rule found held and that shook at 305 mg or more.
+    It adds little beyond the tremor rule; it is there because the team wants the response shown.
+  - **The flinch works with the gyroscope:** in one held check, three jerks of the hand after the
+    flash were caught at 235, 213 and 174 ms with no button pressed. They were deliberate jerks;
+    whether a resting hand flinches enough by itself is still not known.
+  - The Pi service (`pi/check.py`) has neither the tremor rule nor the vibration evidence.
   - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
     taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
     `{"cmd":"trace"}` prints every reading of one knock.

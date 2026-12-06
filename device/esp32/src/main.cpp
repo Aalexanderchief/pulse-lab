@@ -206,6 +206,41 @@ static void readMotion() {
   motionRest += 0.01f * (motion - motionRest);
 }
 
+// ---- Held by a hand (tremor) ----------------------------------------------------------------
+
+// A hand is never still. Measured on 2026-12-06 with one person, in one-second averages of the
+// turning rate: the unit lying alone on a table never read above 0.15 degrees a second, and in a
+// hand never below 0.94, even with that hand resting on the table. So the stillest second of a
+// check must be above this, or the unit was lying somewhere and the pulse does not count.
+static const float HELD_MIN_DPS = 0.4f;
+static const uint32_t HELD_GRACE_MS = 3000; // time to pick the unit up after the check starts
+static float stillest = -1; // lowest one-second average of this check; -1 = none measured yet
+static float tremorSum = 0;
+static int tremorCount = 0;
+static uint32_t tremorWindowEnd = 0;
+
+static void tremorStart(uint32_t now) {
+  stillest = -1;
+  tremorSum = 0;
+  tremorCount = 0;
+  tremorWindowEnd = now + HELD_GRACE_MS + 1000;
+}
+
+// Called after every gyroscope reading while a check runs.
+static void tremorStep(uint32_t now) {
+  if ((int32_t)(now - (tremorWindowEnd - 1000)) < 0) return; // still in the first seconds
+  tremorSum += motion;
+  tremorCount++;
+  if ((int32_t)(now - tremorWindowEnd) < 0) return;
+  if (tremorCount >= 50) { // a second cut short (the knock test pauses the readings) is not judged
+    const float mean = tremorSum / tremorCount;
+    if (stillest < 0 || mean < stillest) stillest = mean;
+  }
+  tremorSum = 0;
+  tremorCount = 0;
+  tremorWindowEnd = now + 1000;
+}
+
 // ---- Knock test (relay + MPU6050) -----------------------------------------------------------
 
 struct Knock {
@@ -374,8 +409,26 @@ struct Shake {
   }
 };
 
-static void buzz(int hz, int ms) {
-  if (PIN_RELAY < 0 || !hasGyro) return;
+struct Buzz {
+  float rmsMg;   // average shake while buzzing
+  float stillMg; // the same measure just before, relay off
+  int peakMg;
+  long readings;
+};
+
+// The vibration response in a check: low-trust evidence, worth 10 of the 100 points and never
+// needed to pass. Measured on 2026-12-06 with one person and this buzz (60 a second for half a
+// second): 343 to 377 mg held in a hand, where the unit is free to swing, and 235 to 337 mg lying
+// on a table, depending on how it happened to lie. So this number alone does NOT tell a hand from
+// a table (337 against 343), and it only counts on top of the tremor rule: a unit that was held
+// and shook as a held unit does. The level also depends on the 9 V battery.
+static const int CHECK_BUZZ_HZ = 60;
+static const int CHECK_BUZZ_MS = 500;
+static const float VIBRATION_HELD_MIN_MG = 305.0f;
+
+static Buzz buzz(int hz, int ms) {
+  Buzz result = {0, 0, 0, 0};
+  if (PIN_RELAY < 0 || !hasGyro) return result;
   hz = constrain(hz, 1, 80);
   ms = constrain(ms, 100, 5000);
   const uint32_t halfUs = 500000UL / hz;
@@ -399,8 +452,8 @@ static void buzz(int hz, int ms) {
     peak = max(peak, hypotf(a[0] - restX, a[1] - restY));
   }
   digitalWrite(PIN_RELAY, LOW);
-  Serial.printf("{\"type\":\"buzz\",\"hz\":%d,\"ms\":%d,\"rms\":%.1f,\"still\":%.1f,\"peak\":%d,\"n\":%ld}\n",
-                hz, ms, shaking.rms(), still.rms(), (int)lroundf(peak), shaking.n);
+  result = {shaking.rms(), still.rms(), (int)lroundf(peak), shaking.n};
+  return result;
 }
 
 // ---- Signing --------------------------------------------------------------------------------
@@ -427,7 +480,7 @@ static bool buttonWasDown = false;
 static float restAtStimulus = 0;
 static uint32_t knockAt = 0;
 static bool knockDone = false;
-static Knock lastKnock = {0, 0};
+static Buzz lastBuzz = {0, 0, 0, 0};
 
 static uint32_t checkStartedAt = 0;
 
@@ -444,9 +497,10 @@ static void startCheck(const String &newNonce, int n) {
   fired = 0;
   green.beatCount = 0;
   checkStartedAt = millis();
+  tremorStart(checkStartedAt);
   knockAt = checkStartedAt + KNOCK_MIN_MS + esp_random() % (KNOCK_MAX_MS - KNOCK_MIN_MS + 1);
   knockDone = false;
-  lastKnock = {0, 0};
+  lastBuzz = {0, 0, 0, 0};
   running = true;
 }
 
@@ -469,20 +523,26 @@ static void finishCheck(uint32_t now) {
   for (int i = 0; i < stimuli; i++) {
     if (reactionMs[i] >= 0) reactions++;
   }
-  if (!pulse) bpm = 0;
-  const bool pass = pulse && reactions >= min(2, stimuli);
-  const int score = (pulse ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli);
-  const String knockField = PIN_RELAY >= 0 && hasGyro
-                                ? String(",\"knock\":") + String(lastKnock.peakMg) + ",\"ring\":" + String(lastKnock.ringPct)
-                                : String("");
+  // With a gyroscope, a pulse only counts when a hand held the unit: no second of the check was still.
+  const bool held = !hasGyro || stillest >= HELD_MIN_DPS;
+  const bool pulseCounts = pulse && held;
+  if (!pulseCounts) bpm = 0;
+  const bool pass = pulseCounts && reactions >= min(2, stimuli);
+  const bool hasBuzz = PIN_RELAY >= 0 && hasGyro;
+  const bool vibration = hasBuzz && held && lastBuzz.rmsMg >= VIBRATION_HELD_MIN_MG;
+  const int score = (pulseCounts ? 50 : 0) + (int)lroundf(40.0f * reactions / stimuli) + (vibration ? 10 : 0);
+  const String heldField = hasGyro ? String(",\"held\":") + (held ? "true" : "false") + ",\"tremor\":" + String(max(stillest, 0.0f), 2)
+                                   : String("");
+  const String knockField = hasBuzz ? String(",\"buzz\":") + String((int)lroundf(lastBuzz.rmsMg)) + ",\"vibration\":" + (vibration ? "true" : "false")
+                                    : String("");
   Serial.printf("{\"type\":\"verdict\",\"nonce\":\"%s\",\"pass\":%s,\"score\":%d,\"bpm\":%d,\"reactions\":%d%s,\"sig\":\"%s\"}\n",
-                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, knockField.c_str(), sign(nonce, pass, score).c_str());
+                nonce.c_str(), pass ? "true" : "false", score, bpm, reactions, (heldField + knockField).c_str(), sign(nonce, pass, score).c_str());
 }
 
 static void stepCheck(uint32_t now) {
   if (!knockDone && (int32_t)(now - knockAt) >= 0) {
     knockDone = true;
-    lastKnock = knock();
+    lastBuzz = buzz(CHECK_BUZZ_HZ, CHECK_BUZZ_MS);
     return; // 0.2 s have passed; carry on with a fresh clock reading
   }
   if (fired < stimuli && (int32_t)(now - planAt[fired]) >= 0) fire(now);
@@ -565,7 +625,9 @@ static void handleLine(const String &line) {
     // {"cmd":"buzz","hz":30,"ms":1000}: buzz for a second at 30 switches a second, then the average shake.
     const int hz = field(line, "hz").toInt();
     const int ms = field(line, "ms").toInt();
-    buzz(hz > 0 ? hz : 30, ms > 0 ? ms : 1000);
+    const Buzz b = buzz(hz > 0 ? hz : 30, ms > 0 ? ms : 1000);
+    Serial.printf("{\"type\":\"buzz\",\"hz\":%d,\"ms\":%d,\"rms\":%.1f,\"still\":%.1f,\"peak\":%d,\"n\":%ld}\n",
+                  constrain(hz > 0 ? hz : 30, 1, 80), constrain(ms > 0 ? ms : 1000, 100, 5000), b.rmsMg, b.stillMg, b.peakMg, b.readings);
   } else if (cmd == "trace" && !running) {
     // One knock, then every accelerometer reading of it: microseconds after the tap, and x, y, z in mg.
     knock();
@@ -617,6 +679,7 @@ void loop() {
     const float pulse = greenReads.take(PIN_PULSE);
     green.feed(now, pulse);
     if (hasGyro) readMotion();
+    if (hasGyro && running) tremorStep(now);
     if ((int32_t)(now - nextSend) >= 0) {
       nextSend = now + SEND_EVERY_MS;
       Serial.printf("{\"type\":\"s\",\"t\":%lu,\"p\":%d,\"m\":%.2f}\n", (unsigned long)now, (int)lroundf(pulse), motion);
