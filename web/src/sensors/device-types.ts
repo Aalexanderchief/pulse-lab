@@ -75,6 +75,8 @@ export interface PulseDevice {
   hello: DeviceHello
   /** True for any simulated stand-in device (must always be labelled as simulated in the UI). */
   simulated: boolean
+  /** 'usb' when the device is on a USB serial port of this computer; absent for a network link or a stand-in. */
+  link?: 'usb'
   /** Replaced by each check with its own handlers. */
   handlers: DeviceHandlers
   /** The device's own picture, for showing on screen only. Set by the screen, kept across checks. */

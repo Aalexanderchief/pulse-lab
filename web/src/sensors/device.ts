@@ -9,6 +9,8 @@ export type { DeviceHandlers, DeviceHello, DeviceTask, DeviceVerdict, PulseDevic
 export const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator
 
 const HELLO_WAIT_MS = 6000
+/** A port tried without being asked for gets less time: it may be some other board, and the next port is waiting. */
+const AUTO_HELLO_WAIT_MS = 4000
 /** Opening a USB port can reset an ESP32, which then misses everything sent while it boots. */
 const HELLO_RETRY_MS = 700
 const CONNECT_WAIT_MS = 5000
@@ -52,13 +54,14 @@ async function introduce(
   what: string,
   sayHello: () => void,
   retryMs?: number,
+  waitMs = HELLO_WAIT_MS,
 ): Promise<PulseDevice> {
   sayHello()
   const retry = retryMs ? setInterval(sayHello, retryMs) : undefined
   let timeout: ReturnType<typeof setTimeout> | undefined
   const hello = await Promise.race([
     helloSeen,
-    new Promise<null>((resolve) => (timeout = setTimeout(() => resolve(null), HELLO_WAIT_MS))),
+    new Promise<null>((resolve) => (timeout = setTimeout(() => resolve(null), waitMs))),
   ])
   clearInterval(retry)
   clearTimeout(timeout)
@@ -78,8 +81,50 @@ function helloMessage(pairingToken?: string): object {
 
 /** Asks the user to pick the device's USB port, opens it, and waits for the device to introduce itself. */
 export async function connectDevice(pairingToken?: string): Promise<PulseDevice> {
-  const port = await navigator.serial.requestPort()
-  await port.open({ baudRate: 115200 })
+  return openSerialDevice(await navigator.serial.requestPort(), pairingToken)
+}
+
+/** Thrown when a port could not be opened at all: something else holds it, or it was just unplugged. */
+export class PortBusyError extends Error {}
+
+/**
+ * Looks for a Pulse device on the USB ports this page was allowed to use before (the browser
+ * remembers each port chosen once with `connectDevice`) and that are plugged in now. No question is
+ * asked. Null when none of them is a Pulse device.
+ *
+ * A port that opens but stays silent goes into `skip` and is not tried again: opening a port
+ * restarts an ESP32, so trying one over and over would keep some other board restarting. A port
+ * that cannot be opened (a serial monitor holds it) is left out of `skip` and tried again next time.
+ */
+export async function connectGrantedDevice(
+  options: { skip?: WeakSet<object>; pairingToken?: string; helloWaitMs?: number; onTrying?: () => void } = {},
+): Promise<PulseDevice | null> {
+  if (typeof navigator === 'undefined' || !('serial' in navigator)) return null
+  for (const port of await navigator.serial.getPorts()) {
+    if (options.skip?.has(port)) continue
+    options.onTrying?.()
+    try {
+      return await openSerialDevice(port, options.pairingToken, options.helloWaitMs ?? AUTO_HELLO_WAIT_MS)
+    } catch (e) {
+      if (!(e instanceof PortBusyError)) options.skip?.add(port)
+    }
+  }
+  return null
+}
+
+/** How many USB ports this page may open without asking and are plugged in now. */
+export async function grantedPortCount(): Promise<number> {
+  if (typeof navigator === 'undefined' || !('serial' in navigator)) return 0
+  return (await navigator.serial.getPorts()).length
+}
+
+/** Opens one USB port and waits for the device on it to introduce itself. */
+async function openSerialDevice(port: SerialPort, pairingToken?: string, helloWaitMs = HELLO_WAIT_MS): Promise<PulseDevice> {
+  try {
+    await port.open({ baudRate: 115200 })
+  } catch (e) {
+    throw new PortBusyError(`The port could not be opened: ${e instanceof Error ? e.message : String(e)}. Is a serial monitor still using it?`)
+  }
   const writer = port.writable!.getWriter()
   const reader = port.readable!.getReader()
   const encoder = new TextEncoder()
@@ -123,7 +168,8 @@ export async function connectDevice(pairingToken?: string): Promise<PulseDevice>
     if (!closed) device.handlers.onLost?.()
   })()
 
-  return introduce(device, helloSeen, 'The port', () => send(helloMessage(pairingToken)), HELLO_RETRY_MS)
+  device.link = 'usb'
+  return introduce(device, helloSeen, 'The port', () => send(helloMessage(pairingToken)), HELLO_RETRY_MS, helloWaitMs)
 }
 
 /**

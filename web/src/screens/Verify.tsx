@@ -4,10 +4,19 @@ import { Link, useSearchParams } from 'react-router-dom'
 import type { AxesSummary, AxisState } from '../../server/protocol'
 import { AxesPanel } from '../components/AxesPanel'
 import { DataPanel } from '../components/DataPanel'
+import { EyeMarks } from '../components/EyeMarks'
 import { Intro } from '../components/Intro'
 import { Wave } from '../components/Wave'
 import { Wordmark } from '../components/Wordmark'
-import { connectDevice, connectDeviceOverNetwork, serialSupported, type DeviceHandlers, type PulseDevice } from '../sensors/device'
+import {
+  connectDevice,
+  connectDeviceOverNetwork,
+  connectGrantedDevice,
+  grantedPortCount,
+  serialSupported,
+  type DeviceHandlers,
+  type PulseDevice,
+} from '../sensors/device'
 import { simulatedDevice } from '../sensors/device-sim'
 import { DEFAULT_SIM_CAPS, type DeviceHello, type SimCaps, type SimProfile } from '../sensors/device-types'
 import { FaceTracker } from '../sensors/face'
@@ -373,6 +382,9 @@ export function Verify() {
   }
 
   const attach = (found: PulseDevice) => {
+    // Two links can answer at about the same moment (a board on USB and the phone): the first one stays.
+    if (deviceRef.current && deviceRef.current !== found) return void found.close()
+    deviceRef.current = found
     watchForLoss(found, () => dropDevice(found))
     found.onPreview = setPreview
     setDeviceError('')
@@ -382,6 +394,11 @@ export function Verify() {
   const plugIn = async (link: 'usb' | 'network' | 'android' = 'usb') => {
     setDeviceError('')
     if (link === 'android') setAutoPhone(true)
+    if (link === 'usb') {
+      // Asked for by hand: a port that stayed silent before is tried again, and found by itself from now on.
+      silentPorts.current = new WeakSet()
+      setAutoUsb(true)
+    }
     try {
       const found =
         link === 'android' ? await connectDeviceOverNetwork(ANDROID_URL) : link === 'network' ? await connectDeviceOverNetwork(deviceUrl) : await connectDevice()
@@ -431,6 +448,68 @@ export function Verify() {
     }
   }, [level, device, running, autoPhone])
 
+  // Strong check: a board on a USB port connects by itself, as the phone does. A page may open only
+  // the ports its user chose once ("Connect over USB"); the browser remembers them, and tells the page
+  // when one is plugged in. Off once the board is disconnected by hand, until that button is pressed again.
+  const [autoUsb, setAutoUsb] = useState(true)
+  const [usb, setUsb] = useState<{ plugged: string[]; allowed: number; trying: boolean; silent: boolean }>({
+    plugged: [],
+    allowed: 0,
+    trying: false,
+    silent: false,
+  })
+  const silentPorts = useRef(new WeakSet<object>())
+  useEffect(() => {
+    if (!serialSupported || level !== 'strong' || device || running) return
+    let stopped = false
+    let trying = false
+    const look = async () => {
+      if (trying || stopped) return
+      trying = true
+      try {
+        // Which ports the computer has (the dev server sees them all) and which of them this page may open.
+        const plugged: string[] = import.meta.env.DEV
+          ? await fetch('/__serial', { cache: 'no-store' })
+              .then((r) => r.json())
+              .then((d) => (Array.isArray(d?.ports) ? d.ports : []))
+              .catch(() => [])
+          : []
+        const allowed = await grantedPortCount()
+        if (stopped) return
+        setUsb((u) => (u.plugged.join() === plugged.join() && u.allowed === allowed ? u : { ...u, plugged, allowed }))
+        if (!autoUsb) return
+        const found = await connectGrantedDevice({ skip: silentPorts.current, onTrying: () => !stopped && setUsb((u) => ({ ...u, trying: true })) })
+        if (!found) {
+          // Allowed ports are there, and none of them answered as a Pulse device.
+          if (!stopped) setUsb((u) => (u.silent === allowed > 0 ? u : { ...u, silent: allowed > 0 }))
+          return
+        }
+        if (stopped || !mounted.current) return void found.close()
+        attachRef.current(found)
+      } catch {
+        // No board answering yet: look again shortly.
+      } finally {
+        trying = false
+        if (!stopped) setUsb((u) => (u.trying ? { ...u, trying: false } : u))
+      }
+    }
+    // A board plugged in again is a new chance, even for a port that stayed silent before.
+    const plugged = () => {
+      silentPorts.current = new WeakSet()
+      void look()
+    }
+    navigator.serial.addEventListener('connect', plugged)
+    void look()
+    const timer = window.setInterval(() => void look(), 3_000)
+    return () => {
+      stopped = true
+      navigator.serial.removeEventListener('connect', plugged)
+      window.clearInterval(timer)
+    }
+  }, [level, device, running, autoUsb])
+  // A board is plugged in but this page was never allowed to open a port: one press is needed, once.
+  const usbNeedsAllowing = level === 'strong' && !device && usb.plugged.length > 0 && usb.allowed === 0
+
   const saveReplay = () => {
     if (!session.current) return
     download(
@@ -444,7 +523,11 @@ export function Verify() {
 
   const blocked =
     level === 'strong' && !device
-      ? 'Connect the Pulse device first'
+      ? usb.trying
+        ? 'Connecting to the board on USB'
+        : usbNeedsAllowing
+          ? `A board is plugged in on ${usb.plugged.join(', ')}: allow it once`
+          : 'Connect the Pulse device first'
       : contestant === 'replay' && !replay
         ? 'No replay recorded yet'
         : contestant === 'human' && cameraError && !device?.hello.camera && !onPhone
@@ -564,6 +647,8 @@ export function Verify() {
         <section className="cam" aria-label="Camera">
           <video ref={video} className={contestant === 'human' ? 'mirrored' : ''} muted playsInline />
           {level === 'strong' && device?.hello.camera && preview && <img className="device-view mirrored" src={preview} alt="What the device's camera sees" />}
+          {/* What the reflex test is looking at: each eye, its iris and the pupil it measures. */}
+          {!showEvidence && <EyeMarks video={video} tracker={tracker} mirrored={contestant === 'human'} />}
           <div className="cam-oval" aria-hidden="true">
             <div className="oval-ring" style={{ '--p': `${s.progress * 360}deg` } as CSSProperties} />
           </div>
@@ -922,6 +1007,7 @@ export function Verify() {
                   onClick={() => {
                     // Disconnected by hand: the phone is not taken back on its own.
                     if (isAndroidEnclave(device.hello)) setAutoPhone(false)
+                    if (device.link === 'usb') setAutoUsb(false)
                     void device.close().then(() => {
                       setDevice(null)
                       setPreview('')
@@ -933,9 +1019,22 @@ export function Verify() {
               </div>
             ) : (
               <div className="device-connect">
-                <button disabled={!serialSupported} onClick={() => void plugIn('usb')}>
-                  Connect over USB
+                <button disabled={!serialSupported || usb.trying} onClick={() => void plugIn('usb')}>
+                  {usb.trying ? 'Connecting over USB' : 'Connect over USB'}
                 </button>
+                {serialSupported && (
+                  <span className={`small ${usbNeedsAllowing ? 'warn' : 'muted'}`} role="status">
+                    {usb.trying
+                      ? 'A board is on a USB port: asking it who it is.'
+                      : usbNeedsAllowing
+                        ? `A board is plugged in on ${usb.plugged.join(', ')}. Press "Connect over USB" and choose it, once: after that it connects by itself.`
+                        : !autoUsb
+                          ? 'Disconnected by hand: press "Connect over USB" to take the board back.'
+                          : usb.silent
+                            ? 'The board on USB did not answer as a Pulse device. Is a serial monitor still open on its port?'
+                            : 'Plug the board in and choose its port here once: from then on it connects by itself.'}
+                  </span>
+                )}
                 <div className="row">
                   <input className="address" value={deviceUrl} onChange={(e) => setDeviceUrl(e.target.value)} aria-label="Device address on the network" />
                   <button onClick={() => void plugIn('network')}>Connect</button>

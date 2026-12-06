@@ -1,4 +1,5 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision'
+import { pupilSize } from '../signal/pupil'
 
 export interface FaceFrame {
   t: number
@@ -48,6 +49,29 @@ const IRISES = [
   { centre: 468, edge: [469, 470, 471, 472] },
   { centre: 473, edge: [474, 475, 476, 477] },
 ] as const
+// The outline of each eye between its lids (the subject's right eye first), in drawing order:
+// along the lower lid from the outer corner to the inner one, then back along the upper lid.
+const EYE_OUTLINES = [
+  [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+  [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+] as const
+/** Marks are only drawn from a frame this recent: an old one would sit where the face no longer is. */
+const MARKS_FRESH_MS = 400
+/** An eye more closed than this has no pupil to show. */
+const MARK_BLINK_MAX = 0.5
+
+/** One eye as the tracker sees it, in camera pixels, for drawing over the picture. */
+export interface EyeMark {
+  /** The eye's outline between the lids. */
+  outline: { x: number; y: number }[]
+  /** The iris: centre and radius. */
+  x: number
+  y: number
+  irisPx: number
+  /** The measured pupil's radius; null when it cannot be measured in this frame (a blink, a reflection). */
+  pupilPx: number | null
+}
+
 /** An eye patch is this many iris radii wide, and drawn at this many pixels square. */
 const EYE_SPAN_RADII = 2.6
 export const EYE_PATCH_PX = 48
@@ -71,6 +95,12 @@ export class FaceTracker {
   private lastVideoTime = -1
   private lastStamp = 0
   private lastPoints: { x: number; y: number }[] | null = null
+  private lastBlinkEyes: [number, number] = [0, 0]
+  private lastSeenAt = -Infinity
+  private eyesOfVideoTime = -1
+  private eyesCache: (EyePatch | null)[] = [null, null]
+  private marksOfVideoTime = -1
+  private marksCache: EyeMark[] = []
   private eyeCanvas = document.createElement('canvas')
   private eyeCtx = this.eyeCanvas.getContext('2d', { willReadFrequently: true })!
 
@@ -137,6 +167,8 @@ export class FaceTracker {
     const score: Record<string, number> = {}
     for (const c of shapes) score[c.categoryName] = c.score
     const blinkEyes: [number, number] = [score.eyeBlinkRight ?? 0, score.eyeBlinkLeft ?? 0]
+    this.lastBlinkEyes = blinkEyes
+    this.lastSeenAt = performance.now()
     const blink = Math.max(...blinkEyes)
     // "Left" and "Right" are the subject's own. The left eye turning in and the right eye
     // turning out both mean a look toward the subject's right: the screen's right side.
@@ -220,11 +252,14 @@ export class FaceTracker {
     if (!points || points.length < 478 || video.videoWidth === 0) return [null, null]
     const vw = video.videoWidth
     const vh = video.videoHeight
+    // Asked twice for one frame (the check, then the marks drawn over the picture): cut once.
+    if (this.eyesOfVideoTime === this.lastVideoTime) return this.eyesCache
     if (this.eyeCanvas.width !== EYE_PATCH_PX) {
       this.eyeCanvas.width = EYE_PATCH_PX
       this.eyeCanvas.height = EYE_PATCH_PX
     }
-    return IRISES.map(({ centre, edge }) => {
+    this.eyesOfVideoTime = this.lastVideoTime
+    return (this.eyesCache = IRISES.map(({ centre, edge }) => {
       const cx = points[centre].x * vw
       const cy = points[centre].y * vh
       const radius = edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - cx, points[i].y * vh - cy), 0) / edge.length
@@ -240,7 +275,39 @@ export class FaceTracker {
       const red = new Float32Array(EYE_PATCH_PX * EYE_PATCH_PX)
       for (let i = 0; i < red.length; i++) red[i] = image.data[i * 4]
       return { red, image, irisRadius: (radius * EYE_PATCH_PX) / span, irisRadiusCameraPx: radius }
-    })
+    }))
+  }
+
+  /**
+   * Both eyes of the frame `read` last looked at, for drawing over the picture: the outline between
+   * the lids, the iris and the pupil as measured for the reflex test. Empty when no face was found
+   * or the last frame read is old (nothing is reading the camera).
+   */
+  marks(video: HTMLVideoElement): EyeMark[] {
+    const points = this.lastPoints
+    if (!points || points.length < 478 || video.videoWidth === 0) return []
+    if (performance.now() - this.lastSeenAt > MARKS_FRESH_MS) return []
+    // The screen redraws more often than the camera delivers frames: measure each frame once.
+    if (this.marksOfVideoTime === this.lastVideoTime) return this.marksCache
+    this.marksOfVideoTime = this.lastVideoTime
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    const patches = this.eyes(video)
+    return (this.marksCache = IRISES.map(({ centre, edge }, eye) => {
+      const x = points[centre].x * vw
+      const y = points[centre].y * vh
+      const irisPx = edge.reduce((sum, i) => sum + Math.hypot(points[i].x * vw - x, points[i].y * vh - y), 0) / edge.length
+      const patch = patches[eye]
+      const open = this.lastBlinkEyes[eye] < MARK_BLINK_MAX
+      const measured = patch && open ? pupilSize(patch.red, EYE_PATCH_PX, patch.irisRadius) : null
+      return {
+        outline: EYE_OUTLINES[eye].map((i) => ({ x: points[i].x * vw, y: points[i].y * vh })),
+        x,
+        y,
+        irisPx,
+        pupilPx: measured?.size != null ? measured.size * irisPx : null,
+      }
+    }))
   }
 
   /** Summed red, green and blue of a rectangle; null when it falls outside the frame. */

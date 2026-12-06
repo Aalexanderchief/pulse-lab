@@ -1,5 +1,6 @@
 import react from '@vitejs/plugin-react'
 import { execFile } from 'node:child_process'
+import { readdir } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 
@@ -83,6 +84,54 @@ function androidLink(): Plugin {
   }
 }
 
+/**
+ * Tells the page at /__serial which USB serial ports this computer has right now (COM5, /dev/ttyUSB0),
+ * so the Strong screen can say that a board is plugged in before the browser was ever allowed to
+ * open it. It only lists names: the page itself opens the port. Bluetooth's serial ports are left out.
+ */
+function serialPorts(): Plugin {
+  const list = async (): Promise<string[]> => {
+    if (process.platform === 'win32') {
+      // Every serial port present now is a value under this key, as "\Device\Silabser0    REG_SZ    COM5".
+      const out = await new Promise<string>((resolve) =>
+        execFile('reg', ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'], { timeout: 4_000, windowsHide: true }, (error, text) => resolve(error ? '' : text)),
+      )
+      return out
+        .split('\n')
+        .map((line) => line.match(/^\s*(\S+)\s+REG_SZ\s+(COM\d+)\s*$/))
+        .filter((m): m is RegExpMatchArray => !!m && !/bth/i.test(m[1]))
+        .map((m) => m[2])
+    }
+    const names = await readdir('/dev').catch(() => [] as string[])
+    return names.filter((n) => /^(ttyUSB|ttyACM|cu\.usb|cu\.SLAB|cu\.wch)/.test(n)).map((n) => `/dev/${n}`)
+  }
+  let ports: string[] = []
+  let busy = false
+  const check = async () => {
+    if (busy) return
+    busy = true
+    try {
+      ports = await list()
+    } finally {
+      busy = false
+    }
+  }
+  return {
+    name: 'serial-ports',
+    configureServer(server) {
+      if (process.env.VITEST) return
+      void check()
+      const timer = setInterval(() => void check(), 2_000)
+      server.httpServer?.on('close', () => clearInterval(timer))
+      server.middlewares.use('/__serial', (_req, res) => {
+        res.setHeader('content-type', 'application/json')
+        res.setHeader('cache-control', 'no-store')
+        res.end(JSON.stringify({ ports }))
+      })
+    },
+  }
+}
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = ''
@@ -94,6 +143,6 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), localApi(), androidLink()],
+  plugins: [react(), localApi(), androidLink(), serialPorts()],
   server: { host: true },
 })

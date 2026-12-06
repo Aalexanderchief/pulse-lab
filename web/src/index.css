@@ -680,6 +680,15 @@ input.address {
   transform: scaleX(-1);
 }
 
+/* The eyes and pupils the tracker found, drawn over the picture (and mirrored with it). */
+.cam .eye-marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .cam-oval {
   position: absolute;
   left: 50%;
