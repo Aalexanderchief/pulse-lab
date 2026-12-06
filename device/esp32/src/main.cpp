@@ -113,8 +113,10 @@ struct BeatDetector {
     if (slowMean == 0) slowMean = raw;
     slowMean += 0.01f * (raw - slowMean);           // about 1 s
     smooth += 0.12f * ((raw - slowMean) - smooth);  // about 80 ms
-    envelope = max(envelope * 0.998f, fabsf(smooth));
-    const float threshold = 0.4f * envelope;
+    // The size of the wave is forgotten within a few seconds, so a jolt does not hide the beats
+    // after it for long; and a wave under 4 counts is the sensor's own noise, not a beat.
+    envelope = max(envelope * 0.995f, fabsf(smooth));
+    const float threshold = max(0.4f * envelope, 4.0f);
     if (!above && smooth > threshold && now - lastBeatMs > 330) {
       above = true;
       lastBeatMs = now;
@@ -127,8 +129,15 @@ struct BeatDetector {
 
 static BeatDetector green;
 
-// A pulse counts when the last 12 s hold at least 6 beats at a human rate, with intervals that
-// vary a little (a heart) but not wildly (noise from a sensor nobody is touching).
+// A pulse is a run of at least 6 beats in the last 12 s, at a human rate, each gap within a quarter
+// of the run's average gap so far, and the gaps varying a little (a heart, not a clock).
+// It used to be all the beats of the 12 s together: then one jolt of the finger, which adds or
+// drops a beat, failed a whole check of 12 to 15 s. Replayed over tonight's recordings
+// (2026-12-06): every recording with a finger at rest still reads a pulse, one that the old rule
+// lost half the time now always does, and none of the six without a pulse reads one.
+static const int PULSE_MIN_BEATS = 6;
+static const float BEAT_GAP_TOLERANCE = 0.25f;
+
 static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
   uint32_t recent[MAX_BEATS];
   int n = 0;
@@ -136,23 +145,42 @@ static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
     if (now - d.beats[i] <= 12000) recent[n++] = d.beats[i];
   }
   bpm = 0;
-  if (n < 6) return false;
-  float sum = 0, sumSq = 0, diffSq = 0;
-  const int m = n - 1;
-  float previous = 0;
-  for (int i = 0; i < m; i++) {
-    const float interval = recent[i + 1] - recent[i];
-    sum += interval;
-    sumSq += interval * interval;
-    if (i > 0) diffSq += (interval - previous) * (interval - previous);
-    previous = interval;
+  if (n < PULSE_MIN_BEATS) return false;
+
+  // The longest run of evenly spaced beats.
+  int bestStart = 0, bestGaps = 0;
+  int i = 0;
+  while (i < n - 1) {
+    float sum = recent[i + 1] - recent[i];
+    int gaps = 1;
+    int j = i + 1;
+    while (j < n - 1) {
+      const float gap = recent[j + 1] - recent[j];
+      const float mean = sum / gaps;
+      if (fabsf(gap - mean) > BEAT_GAP_TOLERANCE * mean) break;
+      sum += gap;
+      gaps++;
+      j++;
+    }
+    if (gaps > bestGaps) {
+      bestGaps = gaps;
+      bestStart = i;
+    }
+    i = j > i + 1 ? j : i + 1;
   }
-  const float mean = sum / m;
-  const float variance = max(0.0f, sumSq / m - mean * mean);
-  const float cv = sqrtf(variance) / mean;
-  const float rmssd = m > 1 ? sqrtf(diffSq / (m - 1)) : 0;
+  if (bestGaps + 1 < PULSE_MIN_BEATS) return false;
+
+  float sum = 0, diffSq = 0, previous = 0;
+  for (int k = 0; k < bestGaps; k++) {
+    const float gap = recent[bestStart + k + 1] - recent[bestStart + k];
+    sum += gap;
+    if (k > 0) diffSq += (gap - previous) * (gap - previous);
+    previous = gap;
+  }
+  const float mean = sum / bestGaps;
+  const float rmssd = bestGaps > 1 ? sqrtf(diffSq / (bestGaps - 1)) : 0;
   const float rate = 60000.0f / mean;
-  if (rate < 45 || rate > 180 || cv > 0.25f || rmssd < 2.0f) return false;
+  if (rate < 45 || rate > 180 || rmssd < 2.0f) return false;
   bpm = (int)lroundf(rate);
   return true;
 }

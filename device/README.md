@@ -237,6 +237,18 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     check it fell inside the 12 s the pulse is read from (a check with one flash lasts only 12 to
     15 s) and the board found no pulse on a finger that read a clean 92 beats a minute when left
     alone. With the buzz after everything else, two checks with one flash found 82 and 84.
+  - **The pulse in a fingertip comes and goes by itself, and that is what fails most checks.**
+    With the finger still, the wave's swing went from 5 counts to 126 over 20 s in one recording,
+    and in another held 160 to 240 for 30 s and then fell to 23 within 3 s, with the level steady
+    and no jolt. Four recordings in a row were flat (swing 13 to 19) on a finger that read a clean
+    92 and 75 beats a minute minutes before and 83 to 88 minutes after. The sensor reacts fully to
+    light (0 to 4092 when the finger is lifted) and the relay buzz does not disturb it (swing 160
+    to 240 before and after a buzz). The likely cause is the finger's own blood flow closing down
+    (cold hands at night); not proven. Warm the hand before a check.
+  - **The board's pulse rule is a run of 6 evenly spaced beats** in the last 12 s, not all the
+    beats of the 12 s together: one jolt used to blind the beat detector for about 10 s. Replayed
+    over eleven recordings of that night: the four with a pulse always pass (one passed half the
+    time before), the six without never pass.
   - **The flinch works with the gyroscope:** in one held check, three jerks of the hand after the
     flash were caught at 235, 213 and 174 ms with no button pressed. They were deliberate jerks;
     whether a resting hand flinches enough by itself is still not known.
