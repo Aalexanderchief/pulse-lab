@@ -211,7 +211,16 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     hand unit or the camera is not plugged in it keeps retrying every 3 s.
   - `pi/run-pulse.sh [--gpio 17,27,22]` restarts it with other arguments and remembers them for
     the next start; its log is `~/pulse-service.log`.
-  - Not yet run: a check with a face, the lamps, the browser against the Pi.
+  - **The two lamps work** on GPIO 17 and 27, one transistor each, and the service runs with
+    `--gpio 17,27,22`. One lamp's group of four 220 ohm resistors was miswired at first; a jumper
+    from the collector column to ground is the quick way to tell an LED-side fault from a
+    transistor-side one.
+  - **First check with a real face on the Pi's camera (07:40, driven by a script, so the person
+    could not see the instructions):** the face was tracked at about 8 frames a second; a nod
+    was seen ("nodded after 1944 ms"); of two blinks asked for, one was seen; one of three lamp
+    flashes drew a reaction (135 ms); no eye turn toward or away from a lamp was seen. No pulse
+    and "not held", because the hand unit lay on the table. Signed, signature valid, fail.
+  - Not yet run: a check through the browser against the Pi, and a pass.
 - The ESP32 firmware's signing code is tested on a PC against the server's vectors
   (`esp32/test/test_hmac.cpp`). **It ran on the real hand unit on 2026-12-06** (one person, over
   USB, driven by a script and not yet through the browser):
