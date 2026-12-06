@@ -42,7 +42,7 @@ no camera over plain http, except on localhost.
 |---|---|
 | `/#/` | Landing page |
 | `/#/verify?level=quick` | Quick check: camera only, verdict decided in the browser |
-| `/#/verify?level=strong` | Strong check: the device measures, decides and signs |
+| `/#/verify?level=strong` | Strong check in two steps: the Android phone with this laptop's camera, then the hand unit (ESP32 or Pi). Each device measures, decides and signs; either step can also run alone |
 | `/#/phone` | Opened on a phone from the QR code: fingertip pulse sensor |
 
 In `npm run dev` the strong check's **Demo controls** drawer offers two stand-in devices ("Simulated device" and "Simulated,
@@ -66,6 +66,15 @@ device/esp32/        firmware for the ESP32 with the analog pulse sensor
 device/README.md     how to set both up
 docs/HAPTIC_AND_HAND_DEVICE.md  2-second phone haptic/magnetic lab & ESP32 handheld enclave approach
 ```
+
+## State of this branch on 2026-12-06, 11:00
+
+This branch joins `main`, `stefan` and `stefan-bogdan`. The tests pass (191 in `web`, 41 in
+`device/pi`) and the page loads. **Not done on this code:** a check with the real phone and the real
+board, and building or flashing the board's firmware (`device/README.md`). The live site still runs
+`main`: the hand unit alone, with the older signature. The two-step check needs `npm run dev` on
+`localhost` (the phone app answers no other address) and `DEVICE_MASTER_KEY` in `.env.local`
+(`device/README.md`, "Device keys"). How to demo it: `pitch/script.md`.
 
 ## State on 2026-12-05, 14:30
 

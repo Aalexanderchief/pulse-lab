@@ -108,7 +108,7 @@ const STEP_STATE_TEXT: Record<StrongStepState, string> = {
 const LEVELS: { level: Level; name: string; time: string }[] = [
   { level: 'fast', name: 'Fast', time: '5 s' },
   { level: 'quick', name: 'Quick', time: '20 s' },
-  { level: 'strong', name: 'Strong', time: '25 s' },
+  { level: 'strong', name: 'Strong', time: '2 steps' },
 ]
 
 /** The simulated device's scripted bodies. Every one is labelled as simulated on screen. */
@@ -586,7 +586,7 @@ export function Verify() {
         phoneDevice,
         hwDevice,
         forge,
-        oldVerdict: resend ? signed : null,
+        oldVerdict: resend && strongMode !== 'step1' ? signed : null,
         replay: contestant === 'replay' ? replay : null,
         siteKey,
         ctx,
@@ -1619,15 +1619,15 @@ export function Verify() {
           <label className="check">
             <input
               type="checkbox"
-              checked={resend}
-              disabled={running || !signed}
+              checked={resend && strongMode !== 'step1'}
+              disabled={running || !signed || strongMode === 'step1'}
               onChange={(e) => {
                 setResend(e.target.checked)
                 if (e.target.checked) setForge(false)
               }}
             />
             Simulated attacker: send the last accepted verdict again
-            {signed ? '' : ' (pass one check first)'}
+            {strongMode === 'step1' ? ' (needs Step 2: it is that device\'s verdict)' : signed ? '' : ' (pass one check with Step 2 first)'}
           </label>
         )}
 
