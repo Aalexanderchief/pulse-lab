@@ -237,7 +237,7 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
     check it fell inside the 12 s the pulse is read from (a check with one flash lasts only 12 to
     15 s) and the board found no pulse on a finger that read a clean 92 beats a minute when left
     alone. With the buzz after everything else, two checks with one flash found 82 and 84.
-  - **First full pass through the browser with a real person (2026-12-06, about 04:00):** Strong
+  - **First full pass through the browser with a real person (2026-12-06, 03:50):** Strong
     check over USB, "You're human. Signed.", score 100. The board read 81 beats a minute, counted
     1 of 1 reactions (474 ms), found the unit held (1.82 degrees a second in its stillest second)
     and gave the vibration points (367 mg); the laptop saw both face instructions followed. One
