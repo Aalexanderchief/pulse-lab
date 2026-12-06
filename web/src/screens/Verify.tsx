@@ -11,6 +11,7 @@ import { hostPhone, type PhoneHost, type PhoneStatus } from '../sensors/phone-li
 import { Series } from '../sensors/series'
 import { CheckSession, IDLE, type Contestant, type Level, type PulseSourceKind, type ReplayData, type Snapshot } from '../session/session'
 import { CONFIG } from '../signal/config'
+import { analysePulse, type PulseReading } from '../signal/peaks'
 import { TASK_NAME, TASK_TEXT, type TaskKind } from '../signal/tasks'
 import { REACTION_WINDOW_MS } from '../signal/pupil'
 import { pupilMeasured, pupilReacted, reacted, type StimulusEvidence } from '../signal/verdict'
@@ -81,6 +82,33 @@ export function Verify() {
   const recorder = useRef<MediaRecorder | null>(null)
 
   const running = s.phase !== 'idle' && s.phase !== 'done' && s.phase !== 'error'
+
+  // Between checks the device keeps streaming: show whether its pulse sensor reads a heartbeat right
+  // now, so a check is not started while the finger's pulse has faded. A hint only; it blocks nothing.
+  const [devicePulse, setDevicePulse] = useState<PulseReading | null>(null)
+  useEffect(() => {
+    if (!device || running || !device.hello.pulse || device.simulated) return
+    const series = new Series()
+    let lastRead = 0
+    const mine = {
+      onSample: (_deviceMs: number, pulse: number) => {
+        const now = performance.now()
+        series.push(now, pulse)
+        if (now - lastRead < 500) return
+        lastRead = now
+        const w = series.last(CONFIG.pulseWindowMs)
+        setDevicePulse(analysePulse(w.t, w.v))
+      },
+    }
+    // The device object is a live link, not React state to copy: its handlers are swapped in place (a check does the same).
+    // oxlint-disable-next-line react/immutability
+    device.handlers = mine
+    return () => {
+      // A check that has just started has put its own handlers there: leave those alone.
+      if (device.handlers === mine) device.handlers = {}
+      setDevicePulse(null)
+    }
+  }, [device, running])
 
   // Which attacker recordings has the team put in public/attackers?
   useEffect(() => {
@@ -378,6 +406,11 @@ export function Verify() {
             )}
             {contestant !== 'human' && <span className="chip chip-warn">Simulated attacker</span>}
             {device?.simulated && <span className="chip chip-warn">Simulated device</span>}
+            {level === 'strong' && !running && devicePulse && (
+              <span className={`chip ${devicePulse.present ? 'chip-ok' : 'chip-warn'}`}>
+                {devicePulse.present ? `Pulse sensor ready: ${Math.round(devicePulse.bpm)} beats per minute` : 'Pulse sensor: no steady pulse yet, wait'}
+              </span>
+            )}
             {level === 'strong' && device?.hello.camera && <span className="chip chip-ok">Device camera</span>}
             {pulseSource === 'phone' && contestant === 'human' && phoneStatus && <span className="chip">{PHONE_TEXT[phoneStatus]}</span>}
           </div>
