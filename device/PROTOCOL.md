@@ -15,6 +15,7 @@ moments (see the rules below).
 |---|---|
 | `{"cmd":"hello"}` | Introduce yourself. |
 | `{"cmd":"knock"}` | ESP32 with the relay only, and only when no check is running: tap once and answer `{"type":"knock","peak":<mg>,"ring":<percent>,"raw":<mg>,"n":<readings>}`. For trying the knock test by hand: `raw` is the largest shake seen even when it is under the 30 mg that counts as a knock (then `peak` is 0), `n` the number of accelerometer readings taken. |
+| `{"cmd":"trace"}` | ESP32 with the relay only, and only when no check is running: one knock, then every accelerometer reading of it as `{"type":"trace","rest":[x,y,z],"us":[...],"x":[...],"y":[...],"z":[...]}` (microseconds after the tap; thousandths of g). For looking at the knock by hand. |
 | `{"cmd":"start","nonce":"<32 hex>","n":3}` | Run one check with `n` stimuli. The nonce comes from the server and must be signed back. |
 
 ## Device to browser

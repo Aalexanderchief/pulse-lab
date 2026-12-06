@@ -184,6 +184,13 @@ the device, and the pulse proves the hand is alive. Say it that way on stage.
   - One check through the browser over USB: connected, run and signed, and the server accepted
     the board's verdict and rejected an edited copy (`bad-signature`). It failed as a human check
     (the finger detector, since removed, saw a finger lift).
-  - **The knock test has measured nothing yet:** the relay was not fixed beside the MPU6050, and
-    three knocks gave 14 to 23 mg, which is sensor noise.
+  - **The knock test measures a knock but does not tell a hand from a table.** With the relay
+    taped beside the MPU6050 on a wooden spoon, five knocks each: lying untouched 442 to 616 mg,
+    held by the far end 457 to 613 mg, a hand resting beside the parts 383 to 479 mg. The ringing
+    left 15 to 80 ms later was 1% in the first two and 1 to 7% with the hand. So a hand lowers the
+    peak by about a fifth, the ranges overlap, and the ringing does not drop (the hypothesis).
+    One person, one run: keep it "measured, not judged".
+  - **Our MPU6050's z axis is faulty:** it sticks at its limit or jumps by a step when the relay
+    taps it, which read as knocks of up to 13 g. The knock is measured on x and y only.
+    `{"cmd":"trace"}` prints every reading of one knock.
   - This board does not enter download mode by itself: hold BOOT while uploading.

@@ -232,11 +232,18 @@ static bool readAccel(float a[3]) {
 // Taps once and listens. Takes about 0.2 s, during which nothing else is read.
 // A soft hand on the plate should leave less ringing than a table does; that is the hypothesis
 // these two numbers let the team test.
+// The raw readings of the last knock, for {"cmd":"trace"}: what the plate did, reading by reading.
+static int16_t traceMg[512][3];
+static uint32_t traceUs[512];
+static int traceCount = 0;
+static int traceRest[3] = {0, 0, 0};
+
 static Knock knock() {
   Knock k = {0, 0, 0, 0};
   if (PIN_RELAY < 0 || !hasGyro) return k;
   static float deviation[512];
   static uint32_t at[512];
+  traceCount = 0;
   float a[3];
   float rest[3] = {0, 0, 0};
   int n = 0;
@@ -248,6 +255,7 @@ static Knock knock() {
   }
   if (n == 0) return k;
   for (int i = 0; i < 3; i++) rest[i] /= n; // gravity, as the plate lies now
+  for (int i = 0; i < 3; i++) traceRest[i] = (int)lroundf(rest[i]);
 
   // The coil stays on for the whole listening time: letting go makes a second knock.
   digitalWrite(PIN_RELAY, HIGH);
@@ -257,9 +265,14 @@ static Knock knock() {
   uint32_t peakAt = 0;
   while (micros() - t0 < KNOCK_LISTEN_US && count < 512) {
     if (!readAccel(a)) continue;
-    const float dx = a[0] - rest[0], dy = a[1] - rest[1], dz = a[2] - rest[2];
-    deviation[count] = sqrtf(dx * dx + dy * dy + dz * dz);
+    // Only x and y: on our MPU6050 the z reading sticks at its limit or jumps by a step when the
+    // relay taps it (a known fault of this chip after shocks), which looked like a 10 g knock.
+    const float dx = a[0] - rest[0], dy = a[1] - rest[1];
+    deviation[count] = sqrtf(dx * dx + dy * dy);
     at[count] = micros() - t0;
+    for (int i = 0; i < 3; i++) traceMg[count][i] = (int16_t)lroundf(a[i]);
+    traceUs[count] = at[count];
+    traceCount = count + 1;
     if (deviation[count] > peak) {
       peak = deviation[count];
       peakAt = at[count];
@@ -437,6 +450,16 @@ static void handleLine(const String &line) {
     // For trying the knock by hand: type {"cmd":"knock"} in the serial monitor.
     const Knock k = knock();
     Serial.printf("{\"type\":\"knock\",\"peak\":%d,\"ring\":%d,\"raw\":%d,\"n\":%d}\n", k.peakMg, k.ringPct, k.rawMg, k.samples);
+  } else if (cmd == "trace" && !running) {
+    // One knock, then every accelerometer reading of it: microseconds after the tap, and x, y, z in mg.
+    knock();
+    Serial.printf("{\"type\":\"trace\",\"rest\":[%d,%d,%d],\"us\":[", traceRest[0], traceRest[1], traceRest[2]);
+    for (int i = 0; i < traceCount; i++) Serial.printf(i ? ",%lu" : "%lu", (unsigned long)traceUs[i]);
+    for (int axis = 0; axis < 3; axis++) {
+      Serial.printf("],\"%c\":[", "xyz"[axis]);
+      for (int i = 0; i < traceCount; i++) Serial.printf(i ? ",%d" : "%d", traceMg[i][axis]);
+    }
+    Serial.print("]}\n");
   }
 }
 
