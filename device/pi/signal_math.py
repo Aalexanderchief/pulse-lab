@@ -150,26 +150,38 @@ def analyse_pulse(t_ms, v) -> PulseReading:
 # the hand unit uses when it decides alone: a run of evenly spaced beats. Replayed over the thirteen
 # recordings of 2026-12-06 it reads a pulse in every window of the six that have one and in none
 # of the six that do not.
+#
+# Evenly spaced beats are not enough by themselves: a noisy sensor with no finger on it fires the
+# detector as fast as it may, about every 0.36 s, which is evenly spaced too (seen on the Pi:
+# "164 beats a minute" from noise). So the wave must also look like itself one beat later. Over
+# the same recordings that likeness is 0.47 to 0.95 for a pulse and 0.14 for the noise.
 CONTACT_WINDOW_MS = 12_000
 CONTACT_MIN_BEATS = 6
 CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
 CONTACT_MIN_WAVE = 4.0  # sensor counts; a smaller wave is the sensor's own noise
 CONTACT_STEP_MS = 10.0  # the firmware's detector takes a step every 10 ms
+CONTACT_MIN_REPEAT = 0.3  # how alike the wave must be to itself one beat later (1 = the same)
 
 
 def contact_beats(t_ms, v) -> list[float]:
-    """Beat times in a contact sensor's samples, found the way the hand unit's firmware finds them.
+    """Beat times in a contact sensor's samples, found the way the hand unit's firmware finds them."""
+    return _contact_detect(t_ms, v)[0]
+
+
+def _contact_detect(t_ms, v) -> tuple[list[float], list[float]]:
+    """(beat times, the smoothed wave at each sample).
 
     The sensor's resting level is followed slowly and removed, the wave is smoothed, and a beat is
     the wave rising through 0.4 of its recent size. That size is forgotten within a few seconds,
     so a jolt does not hide the beats after it for long.
     """
     if len(t_ms) < 2:
-        return []
+        return [], []
     spacing = float(np.median(np.diff(np.asarray(t_ms, dtype=float))))
     steps = max(1, round(spacing / CONTACT_STEP_MS))  # the stream carries every other sample
     slow, smooth, size, above, last = 0.0, 0.0, 1.0, False, -1e12
     beats: list[float] = []
+    wave: list[float] = []
     for t, raw in zip(t_ms, v):
         for _ in range(steps):
             if slow == 0.0:
@@ -182,15 +194,31 @@ def contact_beats(t_ms, v) -> list[float]:
                 beats.append(float(t))
             elif above and smooth < 0:
                 above = False
-    return beats
+        wave.append(smooth)
+    return beats, wave
+
+
+def _repeat(t_ms, wave, run) -> float:
+    """How alike the wave is to itself one beat later, over the run of beats: 1 = the same, 0 = unrelated."""
+    t = np.asarray(t_ms, dtype=float)
+    spacing = float(np.median(np.diff(t)))
+    lag = max(1, round((run[-1] - run[0]) / (len(run) - 1) / spacing))
+    seg = np.asarray(wave, dtype=float)[(t >= run[0]) & (t <= run[-1])]
+    if seg.size <= lag + 4:
+        return 0.0
+    a, b = seg[:-lag] - seg[:-lag].mean(), seg[lag:] - seg[lag:].mean()
+    denom = float(np.sqrt((a * a).sum() * (b * b).sum()))
+    return float((a * b).sum() / denom) if denom > 0 else 0.0
 
 
 def contact_pulse(t_ms, v) -> PulseReading:
     """A pulse from a contact sensor: at least six evenly spaced beats in a row in the latest 12 s,
-    at a human rate, the gaps varying a little (a heart, not a clock)."""
+    at a human rate, the gaps varying a little (a heart, not a clock), and the wave repeating its
+    shape from one beat to the next (noise does not)."""
     if len(t_ms) < 2 or t_ms[-1] - t_ms[0] < 5000:
         return PulseReading(False, "Not enough signal yet")
-    recent = [b for b in contact_beats(t_ms, v) if b >= t_ms[-1] - CONTACT_WINDOW_MS]
+    beats, wave = _contact_detect(t_ms, v)
+    recent = [b for b in beats if b >= t_ms[-1] - CONTACT_WINDOW_MS]
     if len(recent) < CONTACT_MIN_BEATS:
         return PulseReading(False, "Too few beats", beat_times_ms=recent)
     best_start, best_gaps = 0, 0
@@ -213,11 +241,13 @@ def contact_pulse(t_ms, v) -> PulseReading:
     bpm = 60000.0 / mean_iv
     rmssd = float(np.sqrt(np.mean(np.diff(intervals) ** 2))) if intervals.size > 1 else 0.0
     cv = float(np.std(intervals, ddof=1) / mean_iv) if intervals.size > 1 else 0.0
-    r = PulseReading(False, "", bpm, rmssd, cv, 0.0, run)
+    r = PulseReading(False, "", bpm, rmssd, cv, _repeat(t_ms, wave, run), run)  # snr carries the likeness
     if not MIN_BPM <= bpm <= MAX_BPM:
         r.reason = "Rate outside the human range"
     elif rmssd < MIN_RMSSD_MS:
         r.reason = "Rhythm too perfect to be a heart"
+    elif r.snr < CONTACT_MIN_REPEAT:
+        r.reason = "The wave does not repeat from beat to beat"
     else:
         r.present = True
     return r

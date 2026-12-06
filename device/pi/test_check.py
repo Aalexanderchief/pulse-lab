@@ -3,6 +3,7 @@
 import asyncio
 import math
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -441,6 +442,30 @@ def test_a_contact_sensor_with_no_finger_reads_no_pulse():
     wandering = [1840 + 150 * math.sin(x / 2300) + 40 * math.sin(x / 610) + rand.gauss(0, 6) for x in t]
     assert sm.contact_pulse(t, wandering).present is False
     assert sm.contact_pulse(t[:100], wandering[:100]).reason == "Not enough signal yet"
+
+
+def test_noise_that_fires_the_detector_at_an_even_pace_is_not_a_pulse():
+    # Recorded on the Pi on 2026-12-06: the hand unit's sensor with no steady rhythm in it, noisy
+    # enough to trip the detector as fast as it may fire, about every 0.36 s. That is evenly spaced
+    # too, and without the last condition it read as "164 beats a minute".
+    rows = [line.split(",") for line in (Path(__file__).parent / "fixtures" / "sensor-noise.csv").read_text().splitlines()[1:]]
+    t, v = [float(r[0]) for r in rows], [float(r[1]) for r in rows]
+    reasons = set()
+    for end_ms in range(12_000, 24_001, 1_000):
+        keep = [i for i, at in enumerate(t) if at <= end_ms]
+        reading = sm.contact_pulse([t[i] for i in keep], [v[i] for i in keep])
+        assert reading.present is False, (end_ms, reading.bpm)
+        reasons.add(reading.reason)
+    assert "The wave does not repeat from beat to beat" in reasons
+    # Made-up noise of the same kind is refused as well, and a real pulse repeats and says how well.
+    for seed in range(12):
+        rand = random.Random(seed)
+        level, noisy = 0.0, []
+        for _ in range(1200):
+            level += 0.25 * (rand.gauss(0, 30) - level)
+            noisy.append(1840 + level + rand.gauss(0, 5))
+        assert sm.contact_pulse([20.0 * i for i in range(1200)], noisy).present is False, seed
+    assert sm.contact_pulse(*contact_wave()).snr > 0.6
 
 
 def test_a_contact_pulse_sensor_is_the_pulse_that_counts():
