@@ -11,19 +11,26 @@ import android.view.View;
 
 import java.util.Locale;
 
-/** Dark-telemetry palette and the custom Canvas views used by {@link MainActivity}. */
+/** Warm-light Pulse palette (matching web/src/index.css) and custom Canvas views for {@link MainActivity}. */
 public final class EnclaveViews {
     private EnclaveViews() {}
 
-    static final int BG = 0xFF0A0B0D;
-    static final int CARD = 0xFF13151A;
-    static final int INSET = 0xFF0E1014;
-    static final int BORDER = 0xFF232834;
-    static final int ACCENT = 0xFFFF3B4E;
-    static final int PASS = 0xFF35D48A;
-    static final int WARN = 0xFFF2B84B;
-    static final int TEXT = 0xFFE6EAF2;
-    static final int MUTED = 0xFF8B94A6;
+    static final int BG = 0xFFF7F6F3;
+    static final int CARD = 0xFFFFFFFF;
+    static final int INSET = 0xFFF2F1ED;
+    static final int BORDER = 0xFFE6E4DF;
+    static final int INK = 0xFF17181C;
+    static final int INK_2 = 0xFF3F4249;
+    static final int TEXT = INK;
+    static final int MUTED = 0xFF63666E;
+    static final int FAINT = 0xFFA3A5AB;
+    static final int ACCENT = 0xFFFF5A6E;
+    static final int ACCENT_INK = 0xFFC8283D;
+    static final int PASS = 0xFF1FAE6B;
+    static final int PASS_INK = 0xFF12784A;
+    static final int WARN = 0xFF9A5B00;
+    static final int WARN_FILL = 0xFFE59724;
+    static final int WHITE = 0xFFFFFFFF;
 
     static float dp(Context c, float v) {
         return v * c.getResources().getDisplayMetrics().density;
@@ -403,6 +410,7 @@ public final class EnclaveViews {
         public static final int PASSED = 1;
         public static final int FAILED = 2;
         public static final int STOPPED = 3;
+        public static final int IDLE = 4;
 
         static final int STIMULI = 3;
 
@@ -508,6 +516,46 @@ public final class EnclaveViews {
                 path.lineTo(cx + dp(c, 13), cy);
             }
             canvas.drawPath(path, glyph);
+        }
+    }
+
+    /** Pulse brand wordmark: "p" + coral ECG heartbeat line + "lse" (matches web Wordmark.tsx). */
+    public static final class PulseWordmarkView extends View {
+        public PulseWordmarkView(Context c) {
+            super(c);
+            setContentDescription("Pulse");
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            setMeasuredDimension((int) dp(getContext(), 92), (int) dp(getContext(), 28));
+        }
+    }
+
+    /** Three-step progress bar (Ready · Checking · Verdict) matching the web Verify stepper. */
+    public static final class StepperView extends View {
+        private int activeStep = 0;
+        private boolean passed = false;
+        private String[] labels = {"Ready", "Checking", "Verdict"};
+
+        public StepperView(Context c) {
+            super(c);
+        }
+
+        public void setStep(int step, String s0, String s1, String s2) {
+            activeStep = Math.max(0, Math.min(2, step));
+            labels = new String[]{s0, s1, s2};
+            invalidate();
+        }
+
+        public void setPassed(boolean isPassed) {
+            passed = isPassed;
+            invalidate();
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            setMeasuredDimension(MeasureSpec.getSize(widthSpec), (int) dp(getContext(), 34));
         }
     }
 }
