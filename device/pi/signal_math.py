@@ -165,7 +165,11 @@ def analyse_pulse(t_ms, v) -> PulseReading:
 # likeness of 0.6, and a longer one 0.4 (the pulses recorded gave runs of 7 to 19, at 0.47 or more).
 # Six clean beats still count, which is what is left after a jolt in the middle of the 12 s.
 # The hand unit's own firmware asks for six beats and has no likeness test yet.
-CONTACT_WINDOW_MS = 12_000
+# Was 12 s. With 20 s a pulse that comes and goes has more chances to show six even beats: measured on
+# the recordings of 2026-12-06, strong pulses 71 of 71 windows (69 before), faint ones 14 of 102 (8 before),
+# and still none from recordings without a pulse or from made-up noise. Looser evenness or likeness was
+# tried too: no gain on real pulses, and noise on the Pi's power then passed as "104 beats a minute".
+CONTACT_WINDOW_MS = 20_000
 CONTACT_MIN_BEATS = 6
 CONTACT_GAP_TOLERANCE = 0.25  # each gap within a quarter of the run's average gap so far
 # Sensor counts. Was 4.0: this sensor's pulse wanders between about 3 and 10 counts on some fingers, and

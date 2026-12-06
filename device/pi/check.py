@@ -16,7 +16,7 @@ import signal_math as sm
 
 # Face tasks (the judging thresholds are in signal_math.py, next to the other face rules).
 TASK_COUNT = 2
-TASK_FIRST_MS = 1_500  # first instruction, after the subject settles
+TASK_FIRST_MS = 7_500  # first instruction; six quiet seconds first, so the pulse has 20 s in all to be read
 TASK_GAP_MS = 600  # between one instruction's window and the next instruction
 TASK_SETTLE_MS = 150  # frames reach the check a little late, so a window is judged this long after it closes
 

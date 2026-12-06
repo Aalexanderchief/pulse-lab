@@ -39,8 +39,9 @@ static const float KNOCK_MIN_MG = 30.0f;       // a smaller peak than this is no
 static const uint32_t SAMPLE_EVERY_MS = 10; // 100 samples a second
 static const uint32_t SEND_EVERY_MS = 20;   // 50 sent a second
 // The first stimulus lands at a random moment in this range after start (no camera, so no face tasks).
-static const uint32_t FIRST_MIN_MS = 9000;
-static const uint32_t FIRST_MAX_MS = 12000;
+// Six seconds longer than before (9 to 12 s): the pulse now has 20 s to show itself.
+static const uint32_t FIRST_MIN_MS = 15000;
+static const uint32_t FIRST_MAX_MS = 18000;
 static const uint32_t GAP_MIN_MS = 3500;
 static const uint32_t GAP_MAX_MS = 7000;
 static const uint32_t REACT_MIN_MS = 100; // a press sooner than this was a guess
@@ -91,8 +92,8 @@ static void buzzer(bool on) {
 
 // ---- Beat detection -------------------------------------------------------------------------
 
-// The smoothed wave of the last 12.8 s, 50 values a second, kept to ask whether it repeats.
-static const int WAVE_N = 640;
+// The smoothed wave of the last 20.5 s, 50 values a second, kept to ask whether it repeats.
+static const int WAVE_N = 1024;
 
 // Finds the beats in the pulse sensor's wave.
 struct BeatDetector {
@@ -194,7 +195,7 @@ static bool readPulse(const BeatDetector &d, uint32_t now, int &bpm) {
   uint32_t recent[MAX_BEATS];
   int n = 0;
   for (int i = 0; i < d.beatCount; i++) {
-    if (now - d.beats[i] <= 12000) recent[n++] = d.beats[i];
+    if (now - d.beats[i] <= 20000) recent[n++] = d.beats[i]; // 20 s, as in pi/signal_math.py
   }
   bpm = 0;
   if (n < PULSE_MIN_BEATS) return false;
